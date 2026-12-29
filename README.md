@@ -12,11 +12,12 @@ EmeraldStrata is THOX.ai's Emerald-language rewrite of [RustingStrata](https://g
 
 ## Status — read this first
 
-**Rewrite in progress. There is no working Emerald engine yet, and no working Emerald compiler yet.**
+**Rewrite in progress. There is no working Emerald engine yet.**
 
-- The upstream Rust engine (v1.9.1) is fully present and unchanged: on branch `rust-oracle-v1.9.1` (pinned at upstream HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`) and, in this pass, also on `main` alongside the new Emerald tree.
-- The Emerald rewrite lives in [`emerald/`](emerald/). Phase 1 starter ports: the package manifest, the CLI command surface, `config` and `sampling`. They are **syntax-spec-only**: the Blood/Emerald toolchain was not available in the build environment, so no Emerald file has passed `blood check` or `blood lint`, and none of them runs a model.
-- Emerald is THOX's fork-track of Blood 0.0.26, which is pre-alpha. Phase 1 Emerald syntax is Blood syntax exactly.
+- The upstream Rust engine (v1.9.1) is fully present and unchanged: on branch `rust-oracle-v1.9.1` (pinned at upstream HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`) and, in this pass, also on `main` alongside the new Emerald tree. `cargo check` on the Rust tree passes (2026-12-29).
+- The Emerald rewrite lives in [`emerald/`](emerald/). Landed ports: the package manifest, the CLI command surface (`main`), `config` (complete, including Mellum validation), `sampling` (complete) and the `gguf` parsing core. As of Phase 2 (2026-12-29) every landed port is **compiler-checked and unit-tested** with the real Blood 0.0.26 toolchain: `blood check` OK, `blood test` 24/24 passing, `blood lint` clean apart from expected not-yet-wired warnings. Verification runs over a scratch copy with `.blood` file names (the toolchain's expected names); the `.emerald` files here are byte-identical to the checked copies.
+- That is verification of the ported modules, not a working engine: 3 of 138 Rust modules are fully ported, 1 is core-ported, the CLI bodies are NOT PORTED stubs, and nothing in `emerald/` loads or runs a model.
+- Emerald is THOX's fork-track of Blood 0.0.26, which is pre-alpha. Emerald syntax is Blood 0.0.26 syntax exactly.
 - The full module map, rewrite phases and parity gates are in [docs/EMERALD_REWRITE_SPEC.md](docs/EMERALD_REWRITE_SPEC.md).
 
 ## Preview
@@ -51,10 +52,10 @@ cargo build --release             # Rust 2024 edition, rust >= 1.95
 ./target/release/rustingstrata --model /path/to/model.gguf chat
 # Full upstream usage: docs/USAGE.md (oracle reference)
 
-# --- Emerald rewrite (inspection only for now) ---
-ls emerald/ emerald/src/          # package.emerald, main.emerald, config.emerald, sampling.emerald
-# When a Blood 0.0.26 toolchain is installed, the Phase 1 finish gate is:
-#   blood check + blood lint over the emerald/ tree (not yet run; see spec)
+# --- Emerald rewrite (ports verified, engine not runnable yet) ---
+ls emerald/ emerald/src/          # package.emerald, main, config, sampling, gguf
+# The module gate (Blood 0.0.26; run over a scratch copy with .blood names):
+#   blood check + blood lint + blood test   # last run 2026-12-29: check OK, 24/24 tests
 ```
 
 Emerald-focused guides: [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/USER_GUIDE.md](docs/USER_GUIDE.md).

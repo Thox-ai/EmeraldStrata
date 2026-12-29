@@ -1,13 +1,17 @@
 # EmeraldStrata — Emerald Rewrite Specification
 
-**Status:** Rewrite in progress. Phase 1 starter ports landed; no working Emerald engine yet.
+**Status:** Rewrite in progress. Phase 1 starter ports landed; Phase 2 in progress (GGUF parsing core ported, config completed, all landed ports compiler-checked and unit-tested under Blood 0.0.26); no working Emerald engine yet.
 **Upstream oracle:** RustingStrata v1.9.1, upstream HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`, preserved on branch `rust-oracle-v1.9.1`.
 **Original author:** Vasyl Trefilov / RustingStudio. **License:** RustingStrata License 1.0 (see `LICENSE.md`, `NOTICE.md`).
-**Emerald language:** THOX fork-track of Blood 0.0.26 (pre-alpha). Phase 1 syntax is Blood syntax exactly; commands run as `blood` until the Phase 2 compiler rename. There is NO working Emerald compiler yet.
+**Emerald language:** THOX fork-track of Blood 0.0.26 (pre-alpha). Emerald syntax is Blood 0.0.26 syntax exactly; commands run as `blood` until the compiler rename lands.
 
 ## Toolchain state for this spec
 
-**Syntax-spec-only.** The `blood` toolchain is not installed in the build environment used for Phase 1, so no ported file has passed `blood check` or `blood lint`. Every Phase 1 file header states this. When the toolchain is available, the finish gate per module is `blood check` + `blood lint` (and `blood test` for modules with in-language tests); until then a module's status is "syntax-spec-only", never "verified".
+**Installed and verified (2026-12-29, Phase 2).** Blood 0.0.26 (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`) is installed user-local on the build Mac (mac-tommy) at `~/.local/blood-0.0.26/`, from the official `anomalyco/blood` release tarball `blood-0.0.26-macos-arm64.tar.gz`, SHA-256 verified against the release's SHA256SUMS.txt (`d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028`) before extraction; the tarball contents were inspected first (binaries, std store, docs; no install script). The finish gate per module is `blood check` + `blood lint` + `blood test`.
+
+Verification method: the toolchain reads `.blood` file names, so the gate runs over a scratch copy of `emerald/` with files renamed `.emerald` → `.blood` (package manifest included). The `.emerald` files in this repo are byte-identical to the checked copies. Current gate result over all landed ports (package, main, config, sampling, gguf): `blood check` OK; `blood test` 24 picked, 24 passed, 0 failed; `blood lint` reports only `unwired_export` warnings (public library functions not yet reached from a runnable entry point — expected mid-port) and one `bool_param_flag` advice on `preload_ple_should_start`, whose two-bool signature mirrors the Rust oracle and is kept deliberately.
+
+Phase 1's ports were written against a skill summary of Blood syntax, not the compiler; several constructs were invented and did not parse. Phase 2 rewrote all Phase 1 ports into verified Blood 0.0.26 syntax against the real toolchain and the installed `blood guide`. One real bug was found and fixed in the process: Phase 1's `config.emerald` OWN_ARCHS list carried module names instead of the oracle's `general.architecture` strings (for example `spark` instead of `kazet`, `inkling2` instead of `inkling2_loop`); the corrected values are verified against `src/config.rs` and covered by tests.
 
 ## Rewrite method
 
@@ -60,8 +64,8 @@ Note: group totals are computed over the `src/` tree; submodules are counted in 
 ## Rewrite phases and gates
 
 - **Phase 0 — Preservation (done in this pass).** Branch `rust-oracle-v1.9.1` pinned at upstream HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`; upstream files untouched on `main`.
-- **Phase 1 — Pure-logic starter ports (this pass, syntax-spec-only).** `emerald/package.emerald`, `emerald/src/main.emerald` (command surface), `emerald/src/config.emerald` (summarised-but-faithful; elisions listed in its header), `emerald/src/sampling.emerald` (complete). Gate to advance: `blood check` + `blood lint` clean once a toolchain is available, `blood test` green for sampling and config test blocks.
-- **Phase 2 — GGUF + tokenizer + model core.** Port `gguf.rs`, `tokenizer.rs`, `weights.rs`, `quant/`, `ops*`, `model*`. Gate: fixture parity exact (metadata, token ids), kernel tolerances met.
+- **Phase 1 — Pure-logic starter ports (done; superseded by the Phase 2 syntax rewrite).** `emerald/package.emerald`, `emerald/src/main.emerald` (command surface), `emerald/src/config.emerald` (summarised-but-faithful), `emerald/src/sampling.emerald` (complete). All four were rewritten into verified Blood 0.0.26 syntax in Phase 2; the Phase 1 drafts did not parse under the real compiler.
+- **Phase 2 — GGUF + tokenizer + model core (in progress).** Port `gguf.rs`, `tokenizer.rs`, `weights.rs`, `quant/`, `ops*`, `model*`. Gate: fixture parity exact (metadata, token ids), kernel tolerances met. Landed so far: `gguf.rs` pure parsing core (see coverage table; file IO / mmap / PLE substitution / safetensors conversion are loud NOT PORTED stubs), `config.rs` completed (all Phase 1 elisions ported, including `mellum/config.rs`), `sampling.rs` and the `main.rs` command surface verified. Rust oracle health: `cargo check` on the untouched Rust tree passes (5 pre-existing upstream warnings, 2026-12-29). Next in order: `tokenizer.rs`, `weights.rs`, `quant/mod.rs`.
 - **Phase 3 — CPU engine.** Port `cpu_moe*`, `cpu_worker.rs`, `expert_cache*`, `memory*`. Gate: token-exact greedy fixtures.
 - **Phase 4 — GPU backends + GPU runtime.** Port `backend.rs`, `cuda/`, `vulkan/`, `gpu_model*`, `gpu_arena/`, then `hip/`. Gate: logits parity on named hardware per backend.
 - **Phase 5 — Model families.** One family at a time in oracle-test order, DeepSeek first (largest test surface). Gate: per-family forward test token-exact.
@@ -212,17 +216,21 @@ Priority key: P0 = Phase 1 (done or starter), P1 = Phase 2, P2 = Phase 3, P3 = P
 | `src/weights.rs` | 1422 |
 TOTAL 138 files
 
-## Phase 1 port coverage detail
+## Port coverage detail (Phases 1–2, as of 2026-12-29)
 
-| Emerald file | Rust oracle | Coverage |
-|---|---|---|
-| `emerald/package.emerald` | `Cargo.toml` | Manifest equivalent: name `emeraldstrata`, license, attribution, upstream link |
-| `emerald/src/main.emerald` | `src/main.rs` (10,853) | Command surface only: `Cli`, `Engine` flag set with oracle defaults, `Cmd` (14 subcommands), `CalibrateSub::Spec`, `range(...)` validators. Bodies are loud NOT PORTED stubs |
-| `emerald/src/config.emerald` | `src/config.rs` (586) | Summarised-but-faithful: all structs/fields, arch table, Hadamard rotation math + 2 of 3 oracle tests, support predicates, `from_gguf` read path. Elided: `Hadamard::from_gguf` body, MiniCPM5 shape loop, mHC/phys_layer derivation, Mellum validation |
-| `emerald/src/sampling.emerald` | `src/sampling.rs` (237) | Complete: all logic and all 8 oracle test cases with identical expected values |
+All rows below are verified with Blood 0.0.26 (`blood check` OK, `blood test` green) via the renamed scratch copy described in the toolchain section.
+
+| Emerald file | Rust oracle | Emerald LOC | Tests | Coverage |
+|---|---|---:|---:|---|
+| `emerald/package.emerald` | `Cargo.toml` | 24 | — | Real Blood 0.0.26 manifest (`Package { name, version, entry }`); metadata the format has no fields for lives in README/NOTICE (see file header) |
+| `emerald/src/main.emerald` | `src/main.rs` (10,853) | 460 | 3 | Command surface only: `Cli`, `Engine` flag set with oracle defaults, `Cmd` (14 subcommands), `CalibrateSub::Spec`, `range(...)` validators, hand-rolled number parsers. Bodies, `parse_cli` (clap) and the env-reading chunk helpers are loud NOT PORTED stubs |
+| `emerald/src/config.emerald` | `src/config.rs` (586) + `src/mellum/config.rs` (139) | 1,399 | 7 | Complete: arch table (OWN_ARCHS values corrected against the oracle in Phase 2), `ModelConfig::from_gguf`, full `Hadamard::from_gguf`, MiniCPM5 shape validation, mHC/phys-layer derivation, Mellum layout + YaRN validation, Eagle3/DFlash configs, support predicates. All 3 oracle Hadamard/config tests + the MiniCPM5 load-rejection test ported |
+| `emerald/src/sampling.emerald` | `src/sampling.rs` (237) | 294 | 8 | Complete: all logic and all 8 oracle test cases with identical expected values |
+| `emerald/src/gguf.emerald` | `src/gguf.rs` (1,781) | 681 | 6 | Pure parsing core complete: `Value` accessors, header/KV/tensor parsing (`gguf_parse`), tensor info, MoE options, PLE preload page-range logic, FNV-1a header hash, safetensors codebook helpers, GGUF byte writers used by the test fixtures. NOT PORTED (loud stubs, reasons in header): file open/mmap/split shards, PLE substitution and preload threads, expert ranges, the safetensors conversion subsystem, per-tensor truncation check (needs `quant` row_bytes) |
 
 ## Honest boundaries
 
-- No Emerald file in this repo has been compiled or run. Emerald/Blood is pre-alpha; THOX has no working Emerald compiler yet.
+- The landed Emerald ports have been compiler-checked and unit-tested with the real Blood 0.0.26 toolchain (24 in-language tests, all passing, 2026-12-29), via a scratch copy with `.blood` file names; the `.emerald` files in this repo are byte-identical to the checked copies. Emerald/Blood is pre-alpha.
+- There is still no working Emerald engine: 3 of 138 Rust modules are fully ported (`config.rs`, `sampling.rs`, `mellum/config.rs`), 1 is core-ported (`gguf.rs` parsing core), the `main.rs` command surface is declared with NOT PORTED bodies, and 134 modules are untouched. Nothing in `emerald/` loads or runs a model.
 - No benchmark in this repo is an Emerald result. Upstream Rust numbers quoted in the README are labelled as upstream Rust results.
 - EmeraldStrata may not be sold as an inference engine under the RustingStrata License 1.0 (see README and NOTICE).

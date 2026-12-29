@@ -18,11 +18,13 @@ Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, C
 
 1. Repository forked to the Thox-ai GitHub organisation as `Thox-ai/EmeraldStrata`; repository description, topics and front-door documentation rewritten for the EmeraldStrata identity (THOX Repository Creation Standard v1.0 pass).
 2. Branch `rust-oracle-v1.9.1` created to preserve the unmodified upstream Rust engine as the parity oracle.
-3. New `emerald/` tree: the start of a rewrite of the engine in the Emerald language (THOX fork-track of Blood 0.0.26, pre-alpha; Phase 1 syntax is Blood syntax exactly).
-   - `emerald/package.emerald` — package manifest.
+3. New `emerald/` tree: the start of a rewrite of the engine in the Emerald language (THOX fork-track of Blood 0.0.26, pre-alpha; Emerald syntax is Blood syntax exactly).
+   - `emerald/package.emerald` — package manifest (real Blood 0.0.26 manifest format as of Phase 2).
    - `emerald/src/main.emerald` — CLI command surface ported from `src/main.rs` (bodies not ported; loud stubs).
-   - `emerald/src/config.emerald` — summarised-but-faithful port of `src/config.rs`; elisions are listed in the file header.
+   - `emerald/src/config.emerald` — port of `src/config.rs` (summarised in Phase 1; completed in Phase 2, including `src/mellum/config.rs`).
    - `emerald/src/sampling.emerald` — complete port of `src/sampling.rs`, including its test cases.
+   - `emerald/src/gguf.emerald` — (Phase 2) pure parsing core of `src/gguf.rs`; file-IO and conversion parts are loud NOT PORTED stubs, listed in the file header.
+   - Phase 2 (2026-12-29) also rewrote all Phase 1 Emerald files into verified Blood 0.0.26 syntax (the Phase 1 drafts did not parse under the real compiler) and corrected the supported-architecture list in `config.emerald` to the oracle's exact `general.architecture` strings. All landed ports pass `blood check` and `blood test` (24 tests) under Blood 0.0.26; see `docs/EMERALD_REWRITE_SPEC.md` for the toolchain record.
 4. New documentation: `docs/EMERALD_REWRITE_SPEC.md` (module map, phases, parity gates), `docs/USER_GUIDE.md`, `docs/QUICKSTART.md`, `docs/DEVELOPMENT.md`, `docs/previews/README.md`, `.agents/HANDOFF.md`, and a framing note at the top of `docs/README.md` marking the retained upstream docs as oracle reference.
 5. No upstream Rust source file has been modified in this pass. The Rust tree on `main` is byte-identical to the oracle branch.
 
