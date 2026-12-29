@@ -1,0 +1,813 @@
+// EmeraldStrata — emerald/src/weights.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/weights.rs
+// (1,422 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 3): the PURE CORE is ported completely, in real Blood
+// 0.0.26 syntax, verified with the Blood 0.0.26 toolchain via a
+// `.blood`-renamed scratch copy of this package:
+//   - Tensor (owned data instead of a borrowed map slice): row_bytes,
+//     row / row_of (dequant_row + the per-tensor scale), expert, to_f32,
+//     matvec and matmul (sequential; results identical, the oracle's
+//     rayon chunking is a scheduling detail), and the F32 fast path as
+//     tensor_f32_values.
+//   - Weights construction (weights_new): the ModelConfig setup and all
+//     of the oracle's synthesized-tensor splits — qkv_gate, ssm_beta_alpha,
+//     the ssm_ba group regroup, the hc down/inject splits, and the
+//     standalone DFlash and EAGLE3 aux-file remaps (their name mappings
+//     are the pure functions dflash_dst_name / eagle3_dst_name).
+//   - weights_get (built -> main file -> aux file, with the architecture
+//     alias fallback and the NVFP4 `<stem>.scale` lookup) and
+//     weights_layer (phys_layer aware).
+//   - weights_validate (unknown quant types refused outside the nextn
+//     layers), weights_repack_ptq1_0, weights_clear_baked and
+//     split_qkv_gate.
+//   - The pure mountinfo logic: mount_line_in, fs_type_in, net_fs_in,
+//     btrfs_compressed_in, with the oracle's own tests, and
+//     preload_threads_for with its oracle test.
+//
+// What is NOT PORTED (loud stubs / absent, reasons stated):
+//   - Page-cache and OS facilities: driver_memory, madvise, mlock /
+//     munlock, trim_working_set, will_need, preload / preload_file /
+//     spawn_file_preload, PreloadHandle / PreloadPermit, the affinity
+//     helpers, DirectRows (O_DIRECT pread), warn_compressed_fs's file
+//     reading, mlock_experts_asked / on (env vars), fits_ram / ram_budget
+//     / mapped_bytes (atomics + the memory module, unported) and
+//     uncompressed_file (ioctl). Blood 0.0.26's std exposes none of the
+//     FFI / atomic / thread surface these need.
+//   - bake_lora: needs the model module's Lora type (unported) and the
+//     memory module's available_ram. weights_clear_baked IS ported (it
+//     only walks the lora_baked set, which stays empty until bake_lora
+//     lands).
+//   - matmul_tiled: needs the oracle's sgemm_nt kernel, which sums in a
+//     different order than matmul; it fails NotPorted rather than
+//     silently substituting matmul.
+//
+// Representational adaptations (declared, not silent):
+//   - weights_repack_ptq1_0 and weights_clear_baked take the Weights by
+//     value and return it (the oracle mutates through &mut self; Blood
+//     has no &mut struct borrows across calls here).
+//   - Tensor owns its bytes (Vec<u8>); the oracle borrows the map. The
+//     oracle's leaked / boxed storage for synthesized tensors is just the
+//     built map here.
+//   - Weights holds the aux Gguf as Option<Gguf> instead of an optional
+//     borrow; aliases / phys_layer are copied out of ModelConfig.
+//   - Paths are str; the mountinfo helpers take the file's text, exactly
+//     like the oracle's *_in functions take the mounts text (the oracle's
+//     own tests call those).
+
+namespace emeraldstrata
+
+pub enum WeightsError {
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+// ---------------------------------------------------------------------------
+// Tensor.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Tensor {
+    pub ty: GgmlType,
+    // Elements per row (GGUF dims[0]).
+    pub cols: u64,
+    // Product of the remaining dims; for 3-D expert tensors this is
+    // out_rows * n_expert.
+    pub rows: u64,
+    pub data: Vec<u8>,
+    // Optional per-tensor post-dequant multiplier (e.g. NVFP4
+    // `<stem>.scale` F32 scalar, else `1.0`).
+    pub scale: f32,
+}
+
+pub fn tensor_row_bytes(t: Tensor) -> u64 {
+    ggml_row_bytes(t.ty, t.cols)
+}
+
+// Dequantize row `r` of `t` (the oracle's Tensor::row).
+pub fn tensor_row(t: Tensor, r: u64) -> Vec<f32> {
+    let rb = tensor_row_bytes(t)
+    tensor_row_of(t, t.data.slice(r * rb, r * rb + rb))
+}
+
+// A row of this tensor from `bytes`, its bytes read elsewhere
+// (`DirectRows` in the oracle).
+pub fn tensor_row_of(t: Tensor, bytes: [u8]) -> Vec<f32> {
+    let out = dequant_row(t.ty, bytes, t.cols)
+    if t.scale != 1.0 {
+        for i in 0..out.len() { out[i] = out[i] * t.scale }
+    }
+    out
+}
+
+// The native F32 values when the tensor needs no conversion (the oracle's
+// as_f32 fast path; an owned copy here). Absent for any other type, a
+// non-1 scale, or a data length that is not whole rows.
+pub fn tensor_f32_values(t: Tensor) -> Option<Vec<f32>> {
+    if t.ty != .F32 || t.scale != 1.0 { return .None }
+    if t.data.len() != t.rows * t.cols * 4 { return .None }
+    let out: Vec<f32> = Vec.new()
+    for i in 0..(t.rows * t.cols) {
+        let bits = t.data[4 * i].to_u32() | (t.data[4 * i + 1].to_u32() << 8) | (t.data[4 * i + 2].to_u32() << 16) | (t.data[4 * i + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+    .Some(out)
+}
+
+priv fn dotf(a: [f32], b: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..a.len() { s = s + a[i] * b[i] }
+    s
+}
+
+// y[r] = row_r . x for all rows (the oracle's Tensor::matvec, sequential).
+pub fn tensor_matvec(t: Tensor, x: [f32]) -> Vec<f32> {
+    let y: Vec<f32> = Vec.filled(t.rows, 0.0)
+    if tensor_f32_values(t) is .Some(w) {
+        for r in 0..t.rows {
+            y[r] = dotf(w.slice(r * t.cols, r * t.cols + t.cols), x)
+        }
+        return y
+    }
+    for r in 0..t.rows {
+        y[r] = dotf(tensor_row(t, r), x)
+    }
+    y
+}
+
+// out[t][r] = row_r . x[t] for all rows and tokens. `x` is
+// `n_tokens * cols`, `out` is `n_tokens * rows` (the oracle's
+// Tensor::matmul, sequential: each weight row is decoded once, in a
+// by-row buffer, exactly as the oracle's row-outer loop).
+pub fn tensor_matmul(t: Tensor, x: [f32], n_tokens: u64) -> Vec<f32> {
+    if n_tokens <= 1 {
+        if n_tokens == 1 { return tensor_matvec(t, x) }
+        return Vec.new()
+    }
+    let by_row: Vec<f32> = Vec.filled(n_tokens * t.rows, 0.0)
+    for r in 0..t.rows {
+        let w = tensor_row(t, r)
+        for tok in 0..n_tokens {
+            by_row[r * n_tokens + tok] = dotf(w, x[tok * t.cols..tok * t.cols + t.cols])
+        }
+    }
+    let out: Vec<f32> = Vec.filled(n_tokens * t.rows, 0.0)
+    for tok in 0..n_tokens {
+        for r in 0..t.rows {
+            out[tok * t.rows + r] = by_row[r * n_tokens + tok]
+        }
+    }
+    out
+}
+
+// NOT PORTED: matmul_tiled sums through the oracle's sgemm_nt kernel in
+// another order than matmul; no silent substitution.
+pub fn tensor_matmul_tiled(t: Tensor, x: [f32], n_tokens: u64) -> Vec<f32> fails { WeightsError } {
+    fail .NotPorted { what: "tensor_matmul_tiled (sgemm_nt kernel unported)" }
+}
+
+// Rows belonging to expert `e` of an [cols, out, n_expert] tensor.
+pub fn tensor_expert(t: Tensor, e: u64, n_expert: u64) -> Tensor {
+    let rows = t.rows / n_expert
+    let rb = tensor_row_bytes(t)
+    Tensor { ty: t.ty, cols: t.cols, rows: rows, data: t.data.slice(e * rows * rb, (e + 1) * rows * rb), scale: t.scale }
+}
+
+pub fn tensor_to_f32(t: Tensor) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(t.rows * t.cols, 0.0)
+    for r in 0..t.rows {
+        let row = tensor_row(t, r)
+        for i in 0..t.cols { v[r * t.cols + i] = row[i] }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Weights.
+// ---------------------------------------------------------------------------
+
+pub struct Weights {
+    pub g: Gguf,
+    pub aux_g: Option<Gguf>,
+    pub aliases: Vec<(str, str)>,
+    pub phys_layer: Vec<u64>,
+    // Loader-owned overrides: synthesized `ssm_beta`/`ssm_alpha` and
+    // LoRA-baked tensors.
+    pub built: Map<str, Tensor>,
+    pub lora_baked: Set<str>,
+}
+
+priv fn prod_rest(dims: [u64]) -> u64 {
+    let p: u64 = 1
+    for d in dims[1..dims.len()] { p = p * d }
+    p
+}
+
+priv fn tensor_of(g: Gguf, t: TensorInfo) -> Tensor fails { WeightsError } {
+    let ty = try {
+        ggml_from_u32(t.ty.to_u64())?
+    } catch {
+        QuantError.Msg { msg } => fail .Msg { msg: "tensor ${t.name}: ${msg}" },
+    }
+    let data = try {
+        gguf_bytes(g, t)?
+    } catch {
+        GgufError.Msg { msg } => fail .Msg { msg: msg },
+        GgufError.Truncated => fail .Msg { msg: "GGUF truncated" },
+        GgufError.NotPorted { what } => fail .NotPorted { what: what },
+    }
+    // The NVFP4 `<stem>.scale` companion, when it is an F32 scalar.
+    let scale = tensor_scale_of(g, t)
+    Tensor { ty: ty, cols: t.dims[0], rows: prod_rest(t.dims), data: data, scale: scale }
+}
+
+priv fn tensor_scale_of(g: Gguf, t: TensorInfo) -> f32 {
+    if !t.name.ends_with(".weight") { return 1.0 }
+    let stem = t.name[0..t.name.len() - 7]
+    let st = g.tensors.lookup("${stem}.scale") ?? return 1.0
+    if st.ty != 0 { return 1.0 }
+    let b = try {
+        gguf_bytes(g, st)?
+    } catch {
+        GgufError.Msg { .. } => return 1.0,
+        GgufError.Truncated => return 1.0,
+        GgufError.NotPorted { .. } => return 1.0,
+    }
+    if b.len() != 4 { return 1.0 }
+    std.f32.from_bits(b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24))
+}
+
+priv fn find_in(w: Weights, g: Gguf, name: str) -> Option<TensorInfo> {
+    if g.tensors.lookup(name) is .Some(t) { return .Some(t) }
+    for a in w.aliases {
+        if name.ends_with(a.0) {
+            let cand = "${name[0..name.len() - a.0.len()]}${a.1}"
+            if g.tensors.lookup(cand) is .Some(t) { return .Some(t) }
+        }
+    }
+    .None
+}
+
+// `name` with the architecture's alias for a canonical suffix tried
+// second. (Rust oracle: `Weights::get`.)
+pub fn weights_get(w: Weights, name: str) -> Tensor fails { WeightsError } {
+    if w.built.lookup(name) is .Some(t) { return t.clone() }
+    if find_in(w, w.g, name) is .Some(t) { return tensor_of(w.g, t)? }
+    if w.aux_g is .Some(ag) {
+        if find_in(w, ag, name) is .Some(t) { return tensor_of(ag, t)? }
+    }
+    fail .Msg { msg: "missing tensor ${name}" }
+}
+
+pub fn weights_layer(w: Weights, il: u64, suffix: str) -> Tensor fails { WeightsError } {
+    let p = if il < w.phys_layer.len() { w.phys_layer[il] } else { il }
+    if p != il {
+        if get_or_none(w, "blk.${il}.${suffix}") is .Some(t) { return t }
+    }
+    weights_get(w, "blk.${p}.${suffix}")?
+}
+
+priv fn weights_fail_if(cond: bool, msg: str) -> () fails { WeightsError } {
+    if cond { fail .Msg { msg: msg.clone() } }
+}
+
+// ---------------------------------------------------------------------------
+// Construction (the oracle's Weights::new_with_aux).
+// ---------------------------------------------------------------------------
+
+priv fn get_or_none(w: Weights, name: str) -> Option<Tensor> {
+    try {
+        .Some(weights_get(w, name)?)
+    } catch {
+        WeightsError.Msg { .. } => .None,
+        WeightsError.NotPorted { .. } => .None,
+    }
+}
+
+priv fn layer_or_none(w: Weights, il: u64, suffix: str) -> Option<Tensor> {
+    try {
+        .Some(weights_layer(w, il, suffix)?)
+    } catch {
+        WeightsError.Msg { .. } => .None,
+        WeightsError.NotPorted { .. } => .None,
+    }
+}
+
+// Whether an error is the oracle's "missing tensor " prefix (only an
+// absent tensor is skipped in the hc split loop; a type or shape error
+// stops the load).
+priv fn is_missing(e: WeightsError) -> bool {
+    match e {
+        .Msg { msg } => msg.starts_with("missing tensor "),
+        .NotPorted { .. } => false,
+    }
+}
+
+pub fn weights_new(move g: Gguf, move aux_g: Option<Gguf>) -> Weights fails { WeightsError } {
+    let c = try {
+        model_config_from_gguf(g)?
+    } catch {
+        ConfigError.Unsupported { msg } => fail .Msg { msg: msg },
+        ConfigError.Missing { msg } => fail .Msg { msg: msg },
+    }
+    let w = Weights {
+        g: g, aux_g: aux_g, aliases: c.aliases.clone(), phys_layer: c.phys_layer.clone(),
+        built: Map.new(), lora_baked: Set.new(),
+    }
+    // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk
+    // beta rows, then r alpha rows.
+    for il in 0..c.n_layer {
+        let p = if il < c.phys_layer.len() { c.phys_layer[il] } else { il }
+        if p != il { continue }
+        if layer_or_none(w, il, "attn_qkv_gate.weight") is .Some(qkvg) {
+            let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state
+            let rb = tensor_row_bytes(qkvg)
+            weights_fail_if(qkvg.rows != channels + c.ssm_d_inner,
+                "blk.${il}.attn_qkv_gate: ${qkvg.rows} rows, expected ${channels + c.ssm_d_inner}")?
+            let split_at = channels * rb
+            w.built.insert("blk.${il}.attn_qkv.weight", Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: channels, data: qkvg.data.slice(0, split_at), scale: qkvg.scale })
+            w.built.insert("blk.${il}.attn_gate.weight", Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: c.ssm_d_inner, data: qkvg.data.slice(split_at, qkvg.data.len()), scale: qkvg.scale })
+        }
+        if layer_or_none(w, il, "ssm_beta_alpha.weight") is .Some(ba) {
+            let nv = c.ssm_dt_rank
+            let rb = tensor_row_bytes(ba)
+            weights_fail_if(!(nv > 0 && ba.rows == 2 * nv), "blk.${il}.ssm_beta_alpha: ${ba.rows} rows for ${nv}")?
+            let split_at = nv * rb
+            w.built.insert("blk.${il}.ssm_beta.weight", Tensor { ty: ba.ty, cols: ba.cols, rows: nv, data: ba.data.slice(0, split_at), scale: ba.scale })
+            w.built.insert("blk.${il}.ssm_alpha.weight", Tensor { ty: ba.ty, cols: ba.cols, rows: nv, data: ba.data.slice(split_at, ba.data.len()), scale: ba.scale })
+        }
+        let ba_opt = layer_or_none(w, il, "ssm_ba.weight")
+        if ba_opt is .Some(ba) {
+            let (nk, nv, rb) = (c.ssm_n_group, c.ssm_dt_rank, tensor_row_bytes(ba))
+            weights_fail_if(!(nk > 0 && nv > 0 && nv % nk == 0 && ba.rows == 2 * nv && ba.data.len() == ba.rows * rb),
+                "blk.${il}.ssm_ba: ${ba.rows} rows, ${ba.data.len()} bytes for group_count ${nk}, time_step_rank ${nv}")?
+            let r = nv / nk
+            let bdata: Vec<u8> = Vec.new()
+            let adata: Vec<u8> = Vec.new()
+            let chunk = 2 * r * rb
+            let off: u64 = 0
+            while off < ba.data.len() {
+                bdata.push_bytes(ba.data.slice(off, off + r * rb))
+                adata.push_bytes(ba.data.slice(off + r * rb, off + chunk))
+                off = off + chunk
+            }
+            w.built.insert("blk.${il}.ssm_beta.weight", Tensor { ty: ba.ty, cols: ba.cols, rows: ba.rows / 2, data: bdata, scale: ba.scale })
+            w.built.insert("blk.${il}.ssm_alpha.weight", Tensor { ty: ba.ty, cols: ba.cols, rows: ba.rows / 2, data: adata, scale: ba.scale })
+        }
+    }
+    // Qwen4 (qwen4exp) converters merge the hyper-connection down and
+    // inject matmuls: hc_rank hc_down rows, then hc_n hc_inject rows. The
+    // nextn block has them too; a standalone MTP draft GGUF holds the
+    // block in the companion file.
+    let hc_layers = c.n_layer + (if c.n_nextn > 1 { c.n_nextn } else { 1 })
+    for il in 0..hc_layers {
+        for m in ["attn", "ffn"] {
+            if hc_tensor(w, il, m)? is .Some(di) {
+                weights_fail_if(!(c.hc_n > 0 && di.rows == c.hc_rank + c.hc_n),
+                    "blk.${il}.hc_${m}_down_inject: ${di.rows} rows, expected ${c.hc_rank + c.hc_n}")?
+                let split_at = c.hc_rank * tensor_row_bytes(di)
+                w.built.insert("blk.${il}.hc_${m}_down.weight", Tensor { ty: di.ty, cols: di.cols, rows: c.hc_rank, data: di.data.slice(0, split_at), scale: di.scale })
+                w.built.insert("blk.${il}.hc_${m}_inject.weight", Tensor { ty: di.ty, cols: di.cols, rows: c.hc_n, data: di.data.slice(split_at, di.data.len()), scale: di.scale })
+            }
+        }
+    }
+    // Standalone llama.cpp DFlash / DFlash2 GGUF and standalone EAGLE3
+    // draft GGUF remaps.
+    let aux_copy = w.aux_g.clone()
+    if aux_copy is .Some(ag) {
+        return weights_new_aux_remap(w, ag, c)
+    }
+    w
+}
+
+// The hc down/inject tensor of a layer, absent when it is simply missing
+// (other architectures); any other error stops the load, as in the oracle.
+priv fn hc_tensor(w: Weights, il: u64, m: str) -> Option<Tensor> fails { WeightsError } {
+    try {
+        .Some(weights_layer(w, il, "hc_${m}_down_inject.weight")?)
+    } catch {
+        WeightsError.Msg { msg } => if msg.starts_with("missing tensor ") { .None } else { fail .Msg { msg: msg } },
+        WeightsError.NotPorted { what } => fail .NotPorted { what: what },
+    }
+}
+
+priv fn aux_arch(ag: Gguf) -> Option<str> {
+    let v = ag.meta.lookup("general.architecture") ?? return .None
+    v.as_str()
+}
+
+priv fn weights_new_aux_remap(move w: Weights, ag: Gguf, c: ModelConfig) -> Weights {
+    let arch = aux_arch(ag)
+    // DFlash: the aux file is a dflash file and does not already carry
+    // the prefixed names.
+    if arch == .Some("dflash") && ag.tensors.lookup("dflash.fc.weight").is_none() {
+        for k in ag.tensors.keys_view() {
+            let t = ag.tensors.lookup(k) ?? continue
+            let dst = dflash_dst_name(t.name) ?? continue
+            if t.dims.len() == 0 { continue }
+            let built_t = try {
+                tensor_of(ag, t)?
+            } catch {
+                WeightsError.Msg { .. } => continue,
+                WeightsError.NotPorted { .. } => continue,
+            }
+            w.built.insert(dst, built_t)
+        }
+    }
+    // EAGLE3: the aux file holds an fc.weight and is not a dflash file.
+    if ag.tensors.lookup("fc.weight").is_some() && arch != .Some("dflash") {
+        let nl = c.n_layer
+        for k in ag.tensors.keys_view() {
+            let t = ag.tensors.lookup(k) ?? continue
+            if t.name == "d2t" || t.name == "t2d" || t.name == "token_embd.weight" { continue }
+            let dst = eagle3_dst_name(t.name, nl) ?? continue
+            let built_t = try {
+                tensor_of(ag, t)?
+            } catch {
+                WeightsError.Msg { .. } => continue,
+                WeightsError.NotPorted { .. } => continue,
+            }
+            w.built.insert(dst, built_t)
+        }
+    }
+    w
+}
+
+// The DFlash destination name for an unprefixed aux tensor name (the
+// oracle's DFlash remap in new_with_aux).
+pub fn dflash_dst_name(name: str) -> Option<str> {
+    match name {
+        "fc.weight" => return .Some("dflash.fc.weight"),
+        "enc.output_norm.weight" => return .Some("dflash.hidden_norm.weight"),
+        "output_norm.weight" => return .Some("dflash.norm.weight"),
+        "markov_w1.weight" => return .Some("dflash.markov_w1.weight"),
+        "markov_w2.weight" => return .Some("dflash.markov_w2.weight"),
+        "conf_proj.weight" => return .Some("dflash.conf_proj.weight"),
+        "conf_proj.bias" => return .Some("dflash.conf_proj.bias"),
+        "selector_hidden.weight" => return .Some("dflash.selector.hidden_proj.weight"),
+        "selector_predecessor.weight" => return .Some("dflash.selector.pred_codebook.weight"),
+        "selector_successor.weight" => return .Some("dflash.selector.succ_codebook.weight"),
+        _ => { },
+    }
+    if name.starts_with("blk.") {
+        if name.ends_with("_base") {
+            let s = name[0..name.len() - 5].clone()
+            return .Some("dflash.${s.replace(".ffn_conv", ".mlp_conv")}_base.weight")
+        }
+        let rest = name[4..name.len()].clone()
+        return .Some("dflash.blk.${rest.replace(".ffn_conv", ".mlp_conv")}")
+    }
+    .None
+}
+
+// The EAGLE3 destination name for an aux tensor name, remapping layer-0
+// draft weights onto blk.{n_layer} (the oracle's EAGLE3 remap).
+pub fn eagle3_dst_name(name: str, nl: u64) -> Option<str> {
+    match name {
+        "fc.weight" => return .Some("blk.${nl}.eagle3.fc.weight"),
+        "output.weight" => return .Some("blk.${nl}.eagle3.output.weight"),
+        "output_norm.weight" => return .Some("blk.${nl}.nextn.shared_head_norm.weight"),
+        "blk.0.attn_norm.weight" => return .Some("blk.${nl}.nextn.enorm.weight"),
+        "blk.0.attn_norm_2.weight" => return .Some("blk.${nl}.nextn.hnorm.weight"),
+        "blk.0.ffn_norm.weight" => return .Some("blk.${nl}.post_attention_norm.weight"),
+        _ => { },
+    }
+    if name.starts_with("blk.0.") {
+        let rest = name[6..name.len()].clone()
+        return .Some("blk.${nl}.${rest}")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// validate / repack / baked overrides.
+// ---------------------------------------------------------------------------
+
+priv fn blk_layer_of(name: str) -> Option<u64> {
+    if !name.starts_with("blk.") { return .None }
+    let n: u64 = 0
+    let seen: bool = false
+    let i: u64 = 4
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 46 { return if seen { .Some(n) } else { .None } }
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+        seen = true
+        i = i + 1
+    }
+    .None
+}
+
+// Refuse files containing quant types this engine does not implement,
+// except in the MTP (nextn) layers, blocks `n_layer` on: false if one of
+// those has such a type, so that the model loads without MTP.
+// (Rust oracle: `Weights::validate`.)
+pub fn weights_validate(w: Weights, n_layer: u64) -> bool fails { WeightsError } {
+    let nextn: bool = true
+    let names: Vec<str> = Vec.new()
+    for k in w.g.tensors.keys_view() { names.push(k.clone()) }
+    if w.aux_g is .Some(ag) {
+        for k in ag.tensors.keys_view() { names.push(k.clone()) }
+    }
+    for name in names {
+        if name == "d2t" || name == "t2d" { continue }
+        let t = lookup_any_tensor(w, name) ?? continue
+        if type_known(t.ty.to_u64()) { continue }
+        if blk_layer_of(name) is .Some(il) && il >= n_layer {
+            nextn = false
+            continue
+        }
+        let qmsg = type_error_msg(t.ty.to_u64())
+        fail .Msg { msg: "tensor ${name}: ${qmsg}" }
+    }
+    nextn
+}
+
+priv fn type_known(id: u64) -> bool {
+    try {
+        ggml_from_u32(id)?
+        true
+    } catch {
+        QuantError.Msg { .. } => false,
+    }
+}
+
+priv fn type_error_msg(id: u64) -> str {
+    try {
+        ggml_from_u32(id)?
+        ""
+    } catch {
+        QuantError.Msg { msg } => msg,
+    }
+}
+
+priv fn lookup_any_tensor(w: Weights, name: str) -> Option<TensorInfo> {
+    if w.g.tensors.lookup(name) is .Some(t) { return .Some(t) }
+    if w.aux_g is .Some(ag) {
+        if ag.tensors.lookup(name) is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+// Every PTQ1_0 tensor but the token embedding (a row lookup, never a
+// matvec) as a PTQ1_0R heap copy for the CPU integer kernels. Returns the
+// bytes copied. (Rust oracle: `Weights::repack_ptq1_0`, sequential here.)
+pub fn weights_repack_ptq1_0(move w: Weights) -> (u64, Weights) {
+    let names: Vec<str> = Vec.new()
+    for k in w.g.tensors.keys_view() { names.push(k.clone()) }
+    for k in w.built.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let total: u64 = 0
+    let prev: str = ""
+    for name in names {
+        if name == prev { continue }
+        prev = name.clone()
+        if name == "token_embd.weight" || w.lora_baked.contains(name) { continue }
+        let t = get_or_none(w, name) ?? continue
+        if t.ty != .PTQ1_0 || t.data.len() % 28 != 0 { continue }
+        let bytes = repack_ptq1_0(t.data.view_of())
+        total = total + bytes.len()
+        w.built.insert(name.clone(), Tensor { ty: .PTQ1R, cols: t.cols, rows: t.rows, data: bytes, scale: t.scale })
+    }
+    (total, w)
+}
+
+// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv`
+// and `attn_gate` (preserving their row split).
+priv fn split_qkv_gate(move w: Weights, prefix: str, move qkvg: Tensor) -> Weights {
+    let qkv_name = "${prefix}.attn_qkv.weight".clone()
+    let gate_name = "${prefix}.attn_gate.weight".clone()
+    let qkv = w.built.lookup(qkv_name) ?? return w
+    let gate = w.built.lookup(gate_name) ?? return w
+    if qkvg.rows != qkv.rows + gate.rows { return w }
+    let split_at = qkv.rows * tensor_row_bytes(qkvg)
+    w.built.insert(qkv_name, Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: qkv.rows, data: qkvg.data.slice(0, split_at), scale: qkvg.scale })
+    w.built.insert(gate_name, Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: gate.rows, data: qkvg.data.slice(split_at, qkvg.data.len()), scale: qkvg.scale })
+    w
+}
+
+// Drop the LoRA-baked overrides and the heap copies they point into;
+// synthesized `ssm_*` tensors stay. (Rust oracle: `Weights::clear_baked`;
+// the baked byte store is the built map itself here.)
+pub fn weights_clear_baked(move w: Weights) -> Weights {
+    let names: Vec<str> = Vec.new()
+    for n in w.lora_baked.items_view() { names.push(n.clone()) }
+    w.lora_baked = Set.new()
+    for name in names {
+        w.built.remove(name)
+        if name.ends_with(".attn_qkv_gate.weight") {
+            let prefix = name[0..name.len() - ".attn_qkv_gate.weight".len()]
+            if get_or_none(w, name) is .Some(orig) {
+                w = split_qkv_gate(w, prefix, orig)
+            }
+        }
+    }
+    w
+}
+
+// NOT PORTED: bake_lora needs the model module's Lora type and the memory
+// module's available_ram (both unported).
+pub fn weights_bake_lora(mut w: Weights) -> () fails { WeightsError } {
+    fail .NotPorted { what: "weights_bake_lora (model::Lora and memory::available_ram unported)" }
+}
+
+// ---------------------------------------------------------------------------
+// The mountinfo logic (the oracle's pure *_in functions; paths are str).
+// ---------------------------------------------------------------------------
+
+priv fn path_starts_with(p: str, m: str) -> bool {
+    // Component-wise, like std::path::Path::starts_with: "/mnt/nasty"
+    // does not start with "/mnt/nas".
+    if m == "/" { return p.starts_with("/") }
+    p == m || p.starts_with("${m}/")
+}
+
+priv fn split_once2(s: str, pat: str) -> Option<(str, str)> {
+    let i = try {
+        s.find(pat)?
+    } catch {
+        NotFound => return .None,
+    }
+    .Some((s[0..i].clone(), s[i + pat.len()..s.len()].clone()))
+}
+
+// The mountinfo line of `p`'s mount: the longest mount point that is a
+// prefix of `p` decides. (A mount point with a space is written with \040
+// and does not match, so the mount above it decides — the oracle's note.)
+pub fn mount_line_in(p: str, mounts: str) -> Option<str> {
+    let best: Option<str> = .None
+    let best_len: u64 = 0
+    for l in mounts.lines() {
+        if split_once2(l, " - ") is .Some(hr) {
+            let fields = hr.0.split(" ")
+            if fields.len() >= 5 {
+                let m = fields[4]
+                if path_starts_with(p, m) && m.len() >= best_len {
+                    best = .Some(l.clone())
+                    best_len = m.len()
+                }
+            }
+        }
+    }
+    best
+}
+
+// The file system type of `p` in the text of a mountinfo file.
+pub fn fs_type_in(p: str, mounts: str) -> Option<str> {
+    let line = mount_line_in(p, mounts) ?? return .None
+    let (_head, rest) = split_once2(line, " - ") ?? return .None
+    let fields = rest.split(" ")
+    if fields.len() == 0 { return .None }
+    .Some(fields[0].clone())
+}
+
+// `net_fs` for the text of a mountinfo file.
+pub fn net_fs_in(p: str, mounts: str) -> bool {
+    let t = fs_type_in(p, mounts) ?? return false
+    t == "cifs" || t == "smb3" || t == "smbfs" || t == "nfs" || t == "nfs4" || t == "9p" || t == "ceph" || t == "glusterfs" || t.starts_with("fuse.")
+}
+
+// `p` is on a btrfs mount with `compress` or `compress-force` (the
+// CachyOS default).
+pub fn btrfs_compressed_in(p: str, mounts: str) -> bool {
+    let line = mount_line_in(p, mounts) ?? return false
+    let (_head, rest) = split_once2(line, " - ") ?? return false
+    let fields = rest.split(" ")
+    if fields.len() < 3 { return false }
+    if fields[0] != "btrfs" { return false }
+    for o in fields[2].split(",") {
+        if o.starts_with("compress") { return true }
+    }
+    false
+}
+
+// Worker thread count for file-backed page-cache preloading on Linux.
+// Bounded to 4 by default so synchronous `read_at` saturates NVMe /
+// compressed-FS reads without flooding all `blk_mq` tags and starving
+// foreground startup reads (`token_embd`, GPU upload).
+// `STRATA_PRELOAD_THREADS=<n>` overrides (clamped to `1..=avail`).
+pub fn preload_threads_for(avail: u64, env_override: Option<str>) -> u64 {
+    let a = if avail < 1 { 1 } else { avail }
+    if env_override is .Some(s) {
+        let parsed = try {
+            std.num.parse_u64(s)?
+        } catch {
+            Malformed => 0,
+            std.Overflow => 0,
+        }
+        if parsed > 0 { return if parsed < a { parsed } else { a } }
+    }
+    if a < 4 { a } else { 4 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's pure weights tests (the mountinfo pair and the
+// preload thread count), plus added tests for the ported core (tensor
+// rows / matvec over a GGUF built in memory, the name mappings, validate,
+// and the PTQ repack). The oracle's DirectRows file test needs O_DIRECT
+// and is not ported, like DirectRows itself.
+// ---------------------------------------------------------------------------
+
+test "net fs reads mountinfo" {
+    let m = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n40 22 0:35 / /mnt/nas rw,relatime shared:20 - cifs //nas/models rw,vers=3.1.1\n41 40 8:17 / /mnt/nas/local rw - xfs /dev/sdb1 rw\n42 22 0:40 / /home/u/remote rw,nosuid - fuse.sshfs u@host:/ rw\n43 22 8:33 / /mnt/win rw - fuseblk /dev/sdc1 rw\n"
+    assert net_fs_in("/mnt/nas/a.gguf", m) && net_fs_in("/home/u/remote/a.gguf", m)
+    assert !net_fs_in("/mnt/nas/local/a.gguf", m) && !net_fs_in("/mnt/nasty/a.gguf", m) && !net_fs_in("/home/u/a.gguf", m) && !net_fs_in("/mnt/win/a.gguf", m)
+}
+
+test "btrfs compression reads super options" {
+    let m = "22 1 0:30 /@ / rw,noatime - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,subvol=/@\n23 22 0:31 /@m /mnt/m rw - btrfs /dev/nvme1n1p1 rw,ssd,subvol=/@m\n24 22 0:32 / /mnt/x rw - xfs /dev/sdb1 rw,compress\n25 22 0:33 /@f /mnt/f rw - btrfs /dev/sdc1 rw,compress-force=zstd\n"
+    assert btrfs_compressed_in("/home/u/a.gguf", m) && btrfs_compressed_in("/mnt/f/a.gguf", m)
+    assert !btrfs_compressed_in("/mnt/m/a.gguf", m) && !btrfs_compressed_in("/mnt/x/a.gguf", m)
+}
+
+test "preload threads clamps default and override" {
+    assert preload_threads_for(16, .None) == 4
+    assert preload_threads_for(2, .None) == 2
+    assert preload_threads_for(1, .None) == 1
+    assert preload_threads_for(16, .Some("2")) == 2
+    assert preload_threads_for(4, .Some("16")) == 4
+    assert preload_threads_for(8, .Some("0")) == 4
+    assert preload_threads_for(8, .Some("bad")) == 4
+}
+
+test "aux name mappings match the oracle" {
+    // Added for this port: the DFlash / EAGLE3 remap tables.
+    assert dflash_dst_name("fc.weight") == .Some("dflash.fc.weight")
+    assert dflash_dst_name("enc.output_norm.weight") == .Some("dflash.hidden_norm.weight")
+    assert dflash_dst_name("selector_predecessor.weight") == .Some("dflash.selector.pred_codebook.weight")
+    assert dflash_dst_name("blk.2.ffn_conv.weight") == .Some("dflash.blk.2.mlp_conv.weight")
+    assert dflash_dst_name("blk.2.ffn_conv_base") == .Some("dflash.blk.2.mlp_conv_base.weight")
+    assert dflash_dst_name("other.weight") == .None
+    assert eagle3_dst_name("fc.weight", 40) == .Some("blk.40.eagle3.fc.weight")
+    assert eagle3_dst_name("blk.0.attn_norm.weight", 40) == .Some("blk.40.nextn.enorm.weight")
+    assert eagle3_dst_name("blk.0.ffn_down.weight", 40) == .Some("blk.40.ffn_down.weight")
+    assert eagle3_dst_name("blk.1.attn_q.weight", 40) == .None
+}
+
+priv fn build_weights_gguf() -> Gguf fails { GgufError } {
+    // An F32 token_embd [4, 1] of 1..16 and a Q4_0 blk.0.ffn_gate_exps
+    // [32, 1], laid out like the gguf port's quant fixture.
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(2)
+    b.push_u64_le(1)
+    push_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8)
+    push_gguf_str(mut b, "qwen3")
+    push_gguf_str(mut b, "token_embd.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(4)
+    b.push_u64_le(1)
+    b.push_u32_le(0)
+    b.push_u64_le(0)
+    push_gguf_str(mut b, "blk.0.ffn_gate_exps.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(32)
+    b.push_u64_le(1)
+    b.push_u32_le(2)
+    b.push_u64_le(16)
+    if b.len() % 32 != 0 { b.resize_u8(((b.len() + 31) / 32) * 32, 0) }
+    let target = b.len() + 16 + 18
+    // token_embd values 1..16 as f32, then the Q4_0 block (d = 1.0, codes 0..).
+    for i in 1..5 {
+        let bits = std.f32.to_bits(i.to_f32())
+        b.push((bits & 0xff).to_u8())
+        b.push(((bits >> 8) & 0xff).to_u8())
+        b.push(((bits >> 16) & 0xff).to_u8())
+        b.push((bits >> 24).to_u8())
+    }
+    b.push_u16_le(0x3c00)
+    for i in 0..16 { b.push((i % 16).to_u8() | (((i + 1) % 16).to_u8() << 4)) }
+    if b.len() < target { b.resize_u8(target, 0) }
+    gguf_parse(b)?
+}
+
+test "tensor rows and matvec over an in memory gguf" {
+    let g = build_weights_gguf()?
+    let w = Weights {
+        g: g, aux_g: .None, aliases: Vec.new(), phys_layer: Vec.new(),
+        built: Map.new(), lora_baked: Set.new(),
+    }
+    let embd = weights_get(w, "token_embd.weight")?
+    assert embd.ty == .F32 && embd.cols == 4 && embd.rows == 1
+    assert tensor_row(embd, 0) == [1.0, 2.0, 3.0, 4.0]
+    assert tensor_matvec(embd, [1.0, 0.0, 0.0, 0.0]) == [1.0]
+    let exps = weights_get(w, "blk.0.ffn_gate_exps.weight")?
+    assert exps.ty == .Q4_0 && tensor_row_bytes(exps) == 18
+    let row = tensor_row(exps, 0)
+    // Q4_0 with d = 1: codes are (nibble - 8), low nibbles first.
+    assert row[0] == -8.0 && row[1] == -7.0 && row[16] == -7.0
+    assert weights_validate(w, 0)?
+    let missing = try {
+        weights_get(w, "blk.9.attn_q.weight")?
+        false
+    } catch {
+        WeightsError.Msg { .. } => true,
+        WeightsError.NotPorted { .. } => true,
+    }
+    assert missing
+}
