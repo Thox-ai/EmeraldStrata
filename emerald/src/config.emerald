@@ -1,0 +1,520 @@
+// EmeraldStrata — emerald/src/config.emerald
+//
+// Emerald (Blood-syntax, Phase 1) port of upstream RustingStrata src/config.rs
+// (586 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status: SUMMARISED-BUT-FAITHFUL. This file is NOT a complete port.
+// What is ported completely:
+//   - LayerKind, Eagle3Config, DFlashConfig (all fields, exact names/types)
+//   - The per-architecture table `arch(...)`: every architecture name and its
+//     hybrid / q_gate / k_interleave flags and tensor-alias lists, verbatim
+//   - Hadamard: the FWHT rotation, unrotate, rotate_ssm_out and ssm_out_perm
+//     logic, plus both Rust unit tests as in-language test blocks
+//   - ModelConfig: every field, exact names and types
+//   - OWN_ARCHS, is_supported_arch, supports_gpu_arch, is_supported_arch_for,
+//     is_moe, supports_gpu, ensure_gpu_supported, is_moe_layer, ssm_dv
+//   - ModelConfig.from_gguf: the field-by-field metadata reads, defaults and
+//     the headline validations (expert cap 512, dense-lead cap, sliding-window
+//     check, DeltaNet ssm dimension check, missing-epsilon failure)
+// What is ELIDED (present in the Rust oracle, not expanded here; do not treat
+// this file as their port):
+//   - Hadamard.from_gguf: the full prism.hadamard metadata validation and
+//     sign-table construction (summarised to its contract + failure modes)
+//   - The MiniCPM5 per-layer tensor-shape validation loop in from_gguf
+//   - The SenseNova-Loop mHC layer-kind derivation and the looped-layer
+//     phys_layer reconstruction in from_gguf (fields are declared; the
+//     derivation is Phase 2 work, tracked in docs/EMERALD_REWRITE_SPEC.md)
+//   - Mellum rope validation (mellum::validate_and_parse / validate_config)
+// Toolchain state: SYNTAX-SPEC-ONLY. No working Emerald/Blood compiler is
+//   available in this environment (`blood` is not installed), so this file has
+//   NOT passed `blood check` / `blood lint`. Do not claim otherwise.
+//
+// Model hyperparameters read from GGUF metadata, plus the per-architecture table.
+
+pub enum LayerKind { Delta, Attn }
+
+// Standalone EAGLE3 1-layer draft head parameters.
+pub struct Eagle3Config {
+    pub extract_layers: [u64; 3],
+    pub n_ff: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_rot: u64,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub draft_vocab: u64,
+    pub norm_before_residual: bool,
+    pub rope_neox: bool,
+    pub d2t: [i32],
+}
+
+// Standalone DFlash parallel block-diffusion draft model parameters.
+pub struct DFlashConfig {
+    pub target_layer_ids: [u64],
+    pub block_size: u64,
+    pub mask_token_id: u32,
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_ff: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_rot: u64,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub sliding_window: u64,
+    pub layer_swa: [bool],
+    pub input_embedding_scale: f32,
+    pub output_multiplier: f32,
+    pub conv_kernel_size: u64,
+    pub conv_group_size: u64,
+    pub selector_rank: u64,
+    pub selector_top_k: u64,
+    pub sample_from_anchor: bool,
+}
+
+pub fn dflash_is_dflash2(c: DFlashConfig) -> bool { c.selector_rank > 0 }
+
+// What differs between the supported architectures; everything else comes
+// from GGUF metadata.
+priv struct Arch {
+    // DeltaNet layers with full attention every `full_attention_interval`
+    // layers; otherwise all attention.
+    hybrid: bool,
+    // `attn_q` is [query | sigmoid output gate] per head (2 * head_dim wide).
+    q_gate: bool,
+    // DeltaNet value head h reads key head h / (nv / nk) (llama.cpp qwen3next),
+    // not h % nk.
+    k_interleave: bool,
+    // Canonical tensor suffix to this architecture's suffix.
+    aliases: [(str, str)],
+}
+
+priv const FFN_NORM: [(str, str)] = [("post_attention_norm.weight", "ffn_norm.weight")]
+
+priv const SENSENOVA_LOOP: [(str, str)] = [
+    ("mhc_attn.weight", "hc_attn_fn.weight"),
+    ("mhc_attn.bias", "hc_attn_fn.bias"),
+    ("mhc_ffn.weight", "hc_ffn_fn.weight"),
+    ("mhc_ffn.bias", "hc_ffn_fn.bias"),
+]
+
+priv fn arch(name: str) -> Arch? {
+    match name {
+        "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: [] },
+        // SenseNova-Loop: Qwen3.5 hybrid DeltaNet/Attn with shared-weight
+        // looped middle layers and mHC Sinkhorn routing.
+        "sensenova_loop" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: SENSENOVA_LOOP },
+        // Qwen3.8-Flash-Next: qwen35-style DeltaNet pairing, plus
+        // hyper-connections and PLE read from metadata.
+        "qwen4exp" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: [] },
+        "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: [] },
+        // Recursive Flint: Qwen-style attention with sliding windows,
+        // per-head QK norms and attention sinks.
+        "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen3" | "qwen3moe" | "mellum" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        _ => none,
+    }
+}
+
+// `prism.hadamard.*`: matrices stored as `W diag(s) H^T` over blocks of
+// `block` input columns (H the normalized Sylvester-Walsh-Hadamard matrix,
+// s a vector of +1 and -1), so their input x has to become `H (s x)` first.
+pub struct Hadamard {
+    pub block: u64,
+    priv signs: [[f32]],
+    pub dense: bool,
+    priv gdn_v_grouped: bool,
+}
+
+// Hadamard.from_gguf — CONTRACT ONLY in this port (see header elision note).
+// Rust oracle behaviour: returns absent when no `prism.hadamard.version`
+// key exists; otherwise validates version 1|2, the tied_output/version
+// pairing, transform == "normalized-sylvester-walsh-hadamard",
+// axis == "input-last-dimension", a power-of-two block_size > 1 that divides
+// every rotated input width, the exact rotated-tensor name set (routed
+// experts for Gyro files; every rotatable matrix except the plain MTP draft
+// block for dense Bonsai files), and sign_mode "identity" | "explicit" with
+// consistent sign_widths/sign_values of +/-1. Any violation fails the load.
+pub fn hadamard_from_gguf(g: Gguf) -> Hadamard? fails { ConfigError } {
+    fail ConfigError.Unsupported("hadamard_from_gguf: summarised in Phase 1 port; use the Rust oracle")
+}
+
+// The input of `ssm_out` (value heads in the tiled order of `nk` key heads,
+// `nv` value heads of `hd` values) becomes `H (s x)`, first regrouped when
+// the file says so.
+pub fn hadamard_rotate_ssm_out(h: Hadamard, x: mut [f32], nk: u64, nv: u64) {
+    if let some(p) = hadamard_ssm_out_perm(h, x.len(), nk, nv) {
+        let y = x.copy()
+        for (o, i) in zip(mut x, p) { o = y[i] }
+    }
+    hadamard_rotate(h, mut x)
+}
+
+// Where entry j of the regrouped `ssm_out` input comes from (absent: no
+// reorder). The tiled order has entry h + hd (k + nk r), the grouped one
+// h + hd (r + rep k).
+pub fn hadamard_ssm_out_perm(h: Hadamard, n: u64, nk: u64, nv: u64) -> [u32]? {
+    let rep = nv / nk
+    if !h.gdn_v_grouped || rep <= 1 { return none }
+    let hd = n / nv
+    (0..n).map(fn (j) {
+        let hh = j % hd
+        let r = j / hd % rep
+        let k = j / hd / rep
+        (hh + hd * (k + nk * r)) as u32
+    })
+}
+
+// The signs for an input of `n` values. Panics in the Rust oracle when no
+// sign vector of that width exists; kept as a failure here.
+pub fn hadamard_signs(h: Hadamard, n: u64) -> [f32] fails { ConfigError } {
+    h.signs.find(fn (s) { s.len() == n }) ?? fail ConfigError.Missing("no prism.hadamard signs for width ${n}")
+}
+
+// `x` becomes `H (s x)`, block by block.
+pub fn hadamard_rotate(h: Hadamard, x: mut [f32]) fails { ConfigError } {
+    let signs = hadamard_signs(h, x.len())?
+    for (v, s) in zip(mut x, signs) { v = v * s }
+    fwht(mut x, h.block)
+}
+
+// `x` becomes `H x` per `block` values: the fast Walsh-Hadamard transform in
+// natural (Sylvester) order, where entry (r, c) of H is
+// (-1)^popcount(r & c) / sqrt(block).
+priv fn fwht(x: mut [f32], block: u64) {
+    let scale = 1.0 / (block as f32).sqrt()
+    for v in x.chunks_exact_mut(block) {
+        len = 1
+        while len < block {
+            for i in (0..block).step_by(2 * len) {
+                for j in i..i + len {
+                    let a = v[j]
+                    let c = v[j + len]
+                    v[j] = a + c
+                    v[j + len] = a - c
+                }
+            }
+            len = len * 2
+        }
+        for a in mut v { a = a * scale }
+    }
+}
+
+pub fn hadamard_rotated(h: Hadamard, x: [f32]) -> [f32] fails { ConfigError } {
+    y = x.copy()
+    hadamard_rotate(h, mut y)?
+    y
+}
+
+// The inverse of rotate: H is its own inverse, so `x` becomes `s (H x)`.
+pub fn hadamard_unrotate(h: Hadamard, x: mut [f32]) fails { ConfigError } {
+    let signs = hadamard_signs(h, x.len())?
+    fwht(mut x, h.block)
+    for (v, s) in zip(mut x, signs) { v = v * s }
+}
+
+test "hadamard rotation is the matrix product" {
+    let h = Hadamard { block: 8, signs: [(0..16).map(fn (i) { if i % 3 == 0 { -1.0 } else { 1.0 } })], dense: true, gdn_v_grouped: true }
+    let x: [f32] = (0..16).map(fn (i) { (i * i) as f32 - 20.0 })
+    let y = hadamard_rotated(h, x)?
+    for r in 0..16 {
+        want: f32 = (0..8).map(fn (c) {
+            let i = r / 8 * 8 + c
+            let sign = if ((r % 8) & c).count_ones() % 2 == 1 { -1.0 } else { 1.0 }
+            sign * hadamard_signs(h, 16)[i] * x[i]
+        }).sum() / 8.0.sqrt()
+        assert (y[r] - want).abs() < 1e-4
+    }
+    back = y
+    hadamard_unrotate(h, mut back)?
+    assert back.zip(x).all(fn (a, b) { (a - b).abs() < 1e-4 })
+}
+
+test "hadamard ssm out regroups the value heads" {
+    // 2 key heads, 4 value heads of 2 values: tiled order is
+    // (k, r) = (0,0) (1,0) (0,1) (1,1), grouped (0,0) (0,1) (1,0) (1,1).
+    let h = Hadamard { block: 8, signs: [[1.0; 8]], dense: true, gdn_v_grouped: true }
+    assert hadamard_ssm_out_perm(h, 8, 2, 4) == [0, 1, 4, 5, 2, 3, 6, 7]
+    assert hadamard_ssm_out_perm(h, 8, 4, 4).is_none()
+}
+
+// NOTE: the Rust oracle's third Hadamard test
+// (hadamard_dense_draft_block_is_plain) builds synthetic GGUF files on disk
+// and exercises from_gguf; it is not ported because from_gguf is elided in
+// this Phase 1 file (see header).
+
+pub struct ModelConfig {
+    pub mellum_rope: MellumRope?,
+    pub arch: str,
+    pub n_layer: u64,
+    pub n_nextn: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_rot: u64,
+    // Qwen3-VL/3.5 M-RoPE section sizes (sum = n_rot/2); absent uses 1-D RoPE.
+    pub mrope_sections: [u64; 4]?,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub n_vocab: u64,
+    // Dense FFN size (0 for MoE).
+    pub n_ff: u64,
+    pub n_expert: u64,
+    pub n_expert_used: u64,
+    pub n_ff_exp: u64,
+    pub n_ff_shexp: u64,
+    // Leading layers with a dense FFN; the rest are MoE (0 when the whole
+    // model is MoE).
+    pub n_dense: u64,
+    // 0 = no extra scale.
+    pub expert_weights_scale: f32,
+    // Router activation is sigmoid (Flint) instead of softmax.
+    pub router_sigmoid: bool,
+    // The rotation of the routed experts' inputs (Gyro files), if the file
+    // asks for one.
+    pub hadamard: Hadamard?,
+    // Sliding-window width for the layers flagged in `swa` (0 = all layers
+    // are dense).
+    pub n_swa: u64,
+    // Per-layer sliding-window attention (Flint). Empty for architectures
+    // without it.
+    pub swa: [bool],
+    // Per-layer RoPE; Flint's full-attention layers use no positional encoding.
+    pub rope_layer: [bool],
+    // Per-head learned attention sinks (`blk.N.attn_sinks.weight`).
+    pub attn_sinks: bool,
+    // DeltaNet sizes, 0 without DeltaNet layers.
+    pub ssm_d_inner: u64,
+    pub ssm_d_state: u64,
+    pub ssm_n_group: u64,
+    pub ssm_dt_rank: u64,
+    pub ssm_conv: u64,
+    // Hyper-connection residual streams and their low rank (qwen4exp;
+    // 0 = plain residual).
+    pub hc_n: u64,
+    pub hc_rank: u64,
+    // SenseNova-Loop manifold-constrained hyper-connection (mHC) stream count
+    // (0 = none) and per-layer phase flags (0 = plain, 1 = enter, 4 = carry,
+    // 2 = leave, 3 = enter+leave).
+    pub mhc_streams: u64,
+    pub mhc_layer_kinds: [u8],
+    // Physical weight layer index for each virtual execution layer
+    // 0..n_layer (phys_layer[il] == il unless looped).
+    pub phys_layer: [u64],
+    // Per-layer (n-gram) embedding width (qwen4exp; 0 = none).
+    pub n_embd_ple: u64,
+    // QSA sparse attention indexer (qwen4exp): heads, head size, and the
+    // number of cells kept per row (0 = dense attention).
+    pub idx_n_head: u64,
+    pub idx_head_dim: u64,
+    pub idx_top_k: u64,
+    // Mixer of each main layer (MTP layers are attention).
+    pub layers: [LayerKind],
+    pub q_gate: bool,
+    pub k_interleave: bool,
+    pub aliases: [(str, str)],
+    pub eagle3: Eagle3Config?,
+    pub dflash: DFlashConfig?,
+}
+
+// Architectures with their own forward and server outside ModelConfig
+// (src/main.rs dispatches on them). Names are the Rust oracle's constants:
+// cascade::ARCH, hy4::ARCH, kolibri::ARCH, gigachat4::ARCH, inkling2::ARCH,
+// inkling2::ARCH_RUNS, raon::ARCH, nemochonk::ARCH, muse_glimmer::ARCH.
+pub const OWN_ARCHS: [str; 12] = [
+    "cascade", "gemma4", "glm5-next", "deepseek41", "hy4", "kolibri",
+    "gigachat4", "inkling2", "inkling2-runs", "raon", "nemochonk",
+    "muse-glimmer",
+]
+
+// Whether serve / chat / generate can load a model with this
+// general.architecture. (spark::ARCH and spark::ARCH11 are also accepted.)
+pub fn is_supported_arch(name: str) -> bool {
+    arch(name).is_some() || OWN_ARCHS.contains(name) || name == "spark" || name == "spark11"
+}
+
+// Whether name is supported for GPU execution (currently all supported
+// architectures except CPU-only Mellum).
+pub fn supports_gpu_arch(name: str) -> bool {
+    is_supported_arch(name) && name != "mellum"
+}
+
+// Whether name is supported for the requested execution mode.
+pub fn is_supported_arch_for(name: str, gpu: bool) -> bool {
+    if gpu { supports_gpu_arch(name) } else { is_supported_arch(name) }
+}
+
+pub fn config_is_moe(c: ModelConfig) -> bool { c.n_expert > 0 }
+
+// Whether this model architecture can be executed on a GPU backend.
+pub fn config_supports_gpu(c: ModelConfig) -> bool {
+    c.mellum_rope.is_none() && supports_gpu_arch(c.arch)
+}
+
+// Reject GPU execution for CPU-only architectures with an actionable error.
+pub fn config_ensure_gpu_supported(c: ModelConfig) -> () fails { ConfigError } {
+    if !config_supports_gpu(c) {
+        fail ConfigError.Unsupported("Mellum requires CPU execution (omit --gpu) until GPU YaRN is supported")
+    }
+}
+
+// Layer il uses the MoE FFN (dense-lead architectures start with n_dense
+// dense layers).
+pub fn config_is_moe_layer(c: ModelConfig, il: u64) -> bool {
+    c.n_expert > 0 && il >= c.n_dense
+}
+
+// DeltaNet value head size (0 without DeltaNet layers).
+pub fn config_ssm_dv(c: ModelConfig) -> u64 { c.ssm_d_inner / max(c.ssm_dt_rank, 1) }
+
+// ModelConfig.from_gguf — the metadata read path, ported field by field.
+// The MiniCPM5 tensor-shape loop, the mHC derivation and the phys_layer
+// loop reconstruction are ELIDED in this Phase 1 port (see header); where
+// they are elided the identity/default value is used and marked ELIDED.
+pub fn model_config_from_gguf(g: Gguf) -> ModelConfig fails { ConfigError } {
+    let arch_name = g.get_str("general.architecture")?
+    let a = arch(arch_name) ?? {
+        if OWN_ARCHS.contains(arch_name) {
+            fail ConfigError.Unsupported("'${arch_name}' models run with chat, generate, bench and serve only")
+        }
+        fail ConfigError.Unsupported("unsupported architecture '${arch_name}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, mellum, sensenova_loop, minicpm5_moe)")
+    }
+    let opt = fn (k: str) -> u64 { g.meta_u64("${arch_name}.${k}") ?? 0 }
+    let req = fn (k: str) -> u64 fails { ConfigError } {
+        g.meta_u64("${arch_name}.${k}") ?? fail ConfigError.Missing("${arch_name}.${k}: not an integer")
+    }
+    let f = fn (k: str) -> f32? { g.meta_f32("${arch_name}.${k}") }
+
+    let n_nextn = opt("nextn_predict_layers")
+    let n_layer = req("block_count")? - n_nextn
+
+    // Layer mixers: explicit recurrent flags win; hybrid architectures put
+    // full attention every `full_attention_interval` layers (default 4).
+    rec = g.meta_bool_array("${arch_name}.attention.recurrent_layers")
+    layers: [LayerKind] = match rec {
+        some(flags) => flags[..n_layer].map(fn (r) { if r { LayerKind.Delta } else { LayerKind.Attn } }),
+        none => if a.hybrid {
+            let every = match opt("full_attention_interval") { 0 => 4, v => v }
+            (0..n_layer).map(fn (il) { if (il + 1) % every == 0 { LayerKind.Attn } else { LayerKind.Delta } })
+        } else {
+            [LayerKind.Attn; n_layer]
+        },
+    }
+    let has_delta = layers.contains(LayerKind.Delta)
+    let ssm = fn (k: str) -> u64 fails { ConfigError } { if has_delta { req(k)? } else { opt(k) } }
+
+    let n_embd = req("embedding_length")?
+    let n_head = req("attention.head_count")?
+    let head_dim = match opt("attention.key_length") { 0 => n_embd / n_head, v => v }
+    let n_expert = opt("expert_count")
+    if n_expert > 512 { fail ConfigError.Unsupported("${n_expert} experts (at most 512 supported)") }
+    let n_dense = opt("leading_dense_block_count")
+    if n_dense > n_layer { fail ConfigError.Unsupported("${n_dense} leading dense blocks for ${n_layer} layers") }
+    // ELIDED: MiniCPM5 per-layer tensor-shape validation (Rust oracle,
+    // src/config.rs). The headline MiniCPM5 gates are kept:
+    if arch_name == "minicpm5_moe" {
+        if opt("expert_gating_func") != 2 { fail ConfigError.Unsupported("MiniCPM5 requires sigmoid expert gating") }
+        if !(n_expert > 0 && opt("expert_used_count") > 0) { fail ConfigError.Unsupported("MiniCPM5 requires routed experts") }
+    }
+    let mhc_streams = opt("mhc.streams")
+    if !(mhc_streams == 0 || mhc_streams == 2 || mhc_streams == 4) {
+        fail ConfigError.Unsupported("unsupported mhc.streams ${mhc_streams} (expected 2 or 4)")
+    }
+    // ELIDED: mHC layer-kind derivation and phys_layer loop reconstruction.
+    let mhc_layer_kinds: [u8] = g.meta_u64_array("${arch_name}.mhc.layer_kinds") ?? []
+    let phys_layer: [u64] = (0..n_layer).map(fn (il) { il })
+
+    let swa = g.meta_bool_array("${arch_name}.attention.sliding_window_pattern") ?? [false; n_layer]
+    let rope_layer = g.meta_bool_array("${arch_name}.attention.rope_pattern") ?? [true; n_layer]
+    let n_swa = opt("attention.sliding_window")
+    if swa.contains(true) && n_swa == 0 {
+        fail ConfigError.Unsupported("sliding-window layers without attention.sliding_window")
+    }
+    let emb = g.tensor("token_embd.weight") ?? fail ConfigError.Missing("missing tensor token_embd.weight")
+
+    c = ModelConfig {
+        mellum_rope: none, // ELIDED: mellum::validate_and_parse
+        arch: arch_name,
+        n_layer: n_layer,
+        n_nextn: n_nextn,
+        n_embd: n_embd,
+        n_head: n_head,
+        n_head_kv: req("attention.head_count_kv")?,
+        head_dim: head_dim,
+        n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
+        mrope_sections: g.meta_u64_array4("${arch_name}.rope.dimension_sections"),
+        rope_base: f("rope.freq_base") ?? 10000.0,
+        eps: f("attention.layer_norm_rms_epsilon") ?? fail ConfigError.Missing("missing rms epsilon"),
+        n_vocab: emb.dims[1],
+        n_ff: opt("feed_forward_length"),
+        n_expert: n_expert,
+        n_expert_used: opt("expert_used_count"),
+        n_ff_exp: opt("expert_feed_forward_length"),
+        n_ff_shexp: if arch_name == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
+        n_dense: n_dense,
+        expert_weights_scale: f("expert_weights_scale") ?? 0.0,
+        router_sigmoid: (arch_name == "flint" || arch_name == "minicpm5_moe") && opt("expert_gating_func") == 2,
+        hadamard: hadamard_from_gguf(g)?,
+        n_swa: n_swa,
+        swa: swa,
+        rope_layer: rope_layer,
+        attn_sinks: g.has_tensor("blk.0.attn_sinks.weight"),
+        ssm_d_inner: ssm("ssm.inner_size")?,
+        ssm_d_state: ssm("ssm.state_size")?,
+        ssm_n_group: ssm("ssm.group_count")?,
+        ssm_dt_rank: ssm("ssm.time_step_rank")?,
+        ssm_conv: ssm("ssm.conv_kernel")?,
+        hc_n: opt("hyper_connection.count"),
+        hc_rank: opt("hyper_connection.low_rank"),
+        mhc_streams: mhc_streams,
+        mhc_layer_kinds: mhc_layer_kinds,
+        phys_layer: phys_layer,
+        n_embd_ple: opt("embedding_length_per_layer_input"),
+        idx_n_head: opt("attention.indexer.head_count"),
+        idx_head_dim: opt("attention.indexer.key_length"),
+        idx_top_k: opt("attention.indexer.top_k"),
+        layers: layers,
+        q_gate: a.q_gate,
+        k_interleave: a.k_interleave,
+        aliases: a.aliases,
+        eagle3: none,
+        dflash: none,
+    }
+    // Kernels divide by these and index value heads by nv / nk key heads.
+    let nk = c.ssm_n_group
+    let nv = c.ssm_dt_rank
+    if has_delta && !(nk > 0 && nv > 0 && nv % nk == 0 && c.ssm_d_inner % nv == 0) {
+        fail ConfigError.Unsupported("bad ssm dims: group_count ${nk}, time_step_rank ${nv}, inner_size ${c.ssm_d_inner}")
+    }
+    c
+}
+
+test "arch table flags match the rust oracle" {
+    assert arch("qwen35").hybrid && arch("qwen35").q_gate && !arch("qwen35").k_interleave
+    assert arch("qwen3next").k_interleave
+    assert !arch("flint").hybrid && !arch("flint").q_gate
+    assert arch("flint").aliases == FFN_NORM
+    assert arch("sensenova_loop").aliases == SENSENOVA_LOOP
+    assert arch("llama").is_none()
+}
+
+test "supported arch predicates match the rust oracle" {
+    assert is_supported_arch("qwen3")
+    assert is_supported_arch("gemma4")
+    assert !is_supported_arch("llama")
+    assert supports_gpu_arch("qwen3")
+    assert !supports_gpu_arch("mellum")
+    assert is_supported_arch_for("mellum", false)
+    assert !is_supported_arch_for("mellum", true)
+}
+
+test "dflash2 is selector rank above zero" {
+    base = DFlashConfig { target_layer_ids: [], block_size: 0, mask_token_id: 0, n_layer: 0, n_embd: 0, n_ff: 0, n_head: 0, n_head_kv: 0, head_dim: 0, n_rot: 0, rope_base: 0.0, eps: 0.0, sliding_window: 0, layer_swa: [], input_embedding_scale: 0.0, output_multiplier: 0.0, conv_kernel_size: 0, conv_group_size: 0, selector_rank: 0, selector_top_k: 0, sample_from_anchor: false }
+    assert !dflash_is_dflash2(base)
+    base.selector_rank = 8
+    assert dflash_is_dflash2(base)
+}

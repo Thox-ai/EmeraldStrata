@@ -1,0 +1,27 @@
+// EmeraldStrata — emerald/package.emerald
+//
+// Package manifest for the Emerald rewrite of RustingStrata.
+// Naming note (Emerald Phase 1): `package.emerald` is the Phase 2 target
+// name. Today the upstream Blood 0.0.26 toolchain reads `package.blood`;
+// this manifest is written in Blood syntax with Emerald naming, pending the
+// compiler rename. See docs/EMERALD_REWRITE_SPEC.md.
+// Toolchain state: SYNTAX-SPEC-ONLY — not yet checked by a working compiler.
+
+package emeraldstrata {
+    version: "0.1.0-rewrite.1",
+    // The Rust oracle remains upstream v1.9.1 (branch rust-oracle-v1.9.1).
+    // The Emerald package version tracks the rewrite, not the oracle.
+    description: "Emerald-language rewrite of RustingStrata: a pure GGUF LLM inference engine for MoE models bigger than VRAM (CUDA, Vulkan, HIP), with an OpenAI/Anthropic-compatible server.",
+    license: "RustingStrata License 1.0",
+    // RustingStrata License 1.0, Section 3: every distributed copy credits
+    // the original author and is distributed under the same license.
+    attribution: "Uses RustingStrata by Vasyl Trefilov.",
+    upstream: "https://github.com/RustingStudio/RustingStrata",
+    repository: "https://github.com/Thox-ai/EmeraldStrata",
+    entry: "src/main.emerald",
+    modules: [
+        "src/main.emerald",
+        "src/config.emerald",
+        "src/sampling.emerald",
+    ],
+}

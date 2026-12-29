@@ -1,0 +1,293 @@
+// EmeraldStrata — emerald/src/main.emerald
+//
+// Emerald (Blood-syntax, Phase 1) CLI entry mirroring the command surface of
+// upstream RustingStrata src/main.rs (10,853 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0). Original author: Vasyl
+// Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status: COMMAND SURFACE ONLY. This file declares every subcommand,
+// its arguments and defaults exactly as the Rust oracle's clap definitions
+// (`enum Cmd`, `struct Engine`, `struct Cli`, `enum CalibrateSub`), plus the
+// sampling `range(...)` validators with their exact bounds. The command
+// bodies are dispatch stubs marked NOT PORTED: the engine they drive
+// (gpu_model, backends, model families) is not ported yet. Nothing in this
+// file runs a model. See docs/EMERALD_REWRITE_SPEC.md for phase order.
+// Toolchain state: SYNTAX-SPEC-ONLY. No working Emerald/Blood compiler is
+//   available in this environment (`blood` is not installed), so this file
+//   has NOT passed `blood check` / `blood lint`. Do not claim otherwise.
+
+pub struct Cli {
+    // Arm the RAM watchdog and working-set governor (opt-in SSD-wear
+    // protection; default off). When armed, the watchdog hard-exits
+    // (code 3) if available RAM collapses toward the STRATA_RAM_FLOOR_MB
+    // floor (default 2048 MiB) before pagefile spill can wear the SSD.
+    pub watchdog: bool, // --watchdog, global, default false
+    // Without a command, strata serves the chat page on 127.0.0.1:8080 on
+    // the GPU (else the CPU) and opens it in the browser.
+    pub cmd: Cmd?,
+}
+
+// A parser for a sampling number in lo..=hi (lo excluded when open), the
+// ranges serve checks per request: a repeat penalty of 0 or a min-p above 1
+// otherwise ends every reply in "NaN or infinite logits".
+// (Rust oracle: `fn range(lo, hi, open)` in src/main.rs.)
+pub fn range_validator(lo: f32, hi: f32, open: bool, s: str) -> f32 fails { CliError } {
+    let f = parse_f32(s)?
+    let ok = f.is_finite() && (if open { f > lo } else { f >= lo }) && f <= hi
+    if ok { return f }
+    if hi == f32.MAX { fail CliError.BadValue("must be a number >= ${lo}") }
+    fail CliError.BadValue("must be a number in ${if open { "(" } else { "[" }}${lo}, ${hi}]")
+}
+
+pub enum ChunkArg { Dynamic, Fixed(u64) }
+
+pub fn parse_chunk_arg(s: str) -> ChunkArg fails { CliError } {
+    if s.eq_ignore_case("dynamic") { return ChunkArg.Dynamic }
+    match parse_u64(s) { ok(n) => ChunkArg.Fixed(n), err(_) => fail CliError.BadValue("`${s}`: expected a token count or `dynamic`") }
+}
+
+// STRATA_CHUNK_MIN: parsed, kept only when >= 64, default 256, capped at
+// max(ctx, 64). (Rust oracle: `fn auto_min_chunk`.)
+pub fn auto_min_chunk(ctx: u64) needs { std.sys.Env } -> u64 {
+    (std.sys.Env.get("STRATA_CHUNK_MIN") ?? "").parse_u64() ?? 256 |> keep_if_at_least(64) |> min(max(ctx, 64))
+}
+
+// STRATA_CHUNK_MAX: parsed, kept only when >= 64, default 16384.
+// (Rust oracle: `fn auto_max_chunk`.)
+pub fn auto_max_chunk() needs { std.sys.Env } -> u64 {
+    (std.sys.Env.get("STRATA_CHUNK_MAX") ?? "").parse_u64() ?? 16384 |> keep_if_at_least(64)
+}
+
+// The shared engine flags (Rust oracle: `struct Engine`, clap Args).
+// Defaults below are the oracle's clap defaults; sampling fields are absent
+// when not given so GGUF defaults can apply (see sampling.emerald).
+pub struct Engine {
+    pub pretty: bool,               // --pretty, default false
+    pub status_interval_ms: u64?,   // --status-interval, 100..=5000, default 500 when pretty
+    pub graph: bool,                // --graph, requires --pretty
+    pub gpu: bool,                  // --gpu
+    pub fast_cpu: bool,             // --fast-cpu (Q8_K activations; can change logits)
+    pub arena: bool,                // --arena (weights into anonymous RAM)
+    pub pin: bool,                  // --pin (Linux core pinning)
+    pub prefill_cpu: bool,          // --prefill-cpu
+    pub cpu_frac: f64?,             // --cpu-frac, 0..=1
+    pub host_share: i32,            // --host-share, default 0 (disabled); requires --arena
+    pub no_fused: bool,             // --no-fused
+    pub ctx: u64,                   // --ctx, default 4096
+    pub chunk: ChunkArg?,           // --chunk (default: calibrated, else 4096)
+    pub vram_margin: [str],         // --vram-margin, comma list (default 512 MB for expert slots)
+    pub mtp: u64?,                  // --mtp N (bare flag = 1; default: calibrated, else 0)
+    pub mtp_model: str?,            // --mtp-model PATH
+    pub draft_model: str?,          // --draft-model PATH
+    pub spec_type: str,             // --spec-type, default "none" (none|suffix|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-cache)
+    pub spec_draft_n_max: u64,      // --spec-draft-n-max, 1..=16, default 16
+    pub spec_ngram_size_n: u64,     // --spec-ngram-size-n, default 12
+    pub spec_ngram_size_m: u64,     // --spec-ngram-size-m, default 48
+    pub spec_ngram_min_hits: u16,   // --spec-ngram-min-hits, default 1
+    pub lookup_cache_static: str?,  // --lookup-cache-static PATH
+    pub lookup_cache_dynamic: str?, // --lookup-cache-dynamic PATH
+    pub prompt_cache: str?,         // --prompt-cache PATH
+    pub temp: f32?,                 // --temp, range [0, MAX]; default: GGUF general.sampling.temp, else 0
+    pub think_temp: f32?,           // --think-temp, range [0, MAX]
+    pub answer_temp: f32?,          // --answer-temp, range [0, MAX]
+    pub top_k: u64?,                // --top-k; default: GGUF, else 0 (all)
+    pub top_p: f32?,                // --top-p, range (0, 1]; default: GGUF, else 1
+    pub min_p: f32?,                // --min-p, range [0, 1]; default: GGUF, else 0
+    pub presence_penalty: f32,      // --presence-penalty, range [-2, 2], default 0.0
+    pub frequency_penalty: f32,     // --frequency-penalty, range [-2, 2], default 0.0
+    pub repeat_penalty: f32?,       // --repeat-penalty, range (0, 5]; default: GGUF, else 1
+    pub penalty_last_n: i32?,       // --penalty-last-n; default: GGUF, else 64 (0 = off, -1 = whole reply)
+    pub dry_multiplier: f32,        // --dry-multiplier, range [0, 5], default 0.0 (off)
+    pub dry_base: f32,              // --dry-base, range (1, 4], default 1.75
+    pub dry_allowed_length: u64,    // --dry-allowed-length, default 2
+    pub seed: u64?,                 // --seed (default: from the clock)
+    pub force_sampling: bool,       // --force-sampling (serve: ignore request sampling fields)
+    pub threads: u64?,              // --threads (default: calibrated, else physical/logical cores)
+    pub llama_numerics: bool,       // --llama-numerics (parity runs; much slower attention)
+    pub verbose: bool,              // --verbose
+    pub fixed_experts: bool,        // --fixed-experts (parity runs repeat exactly)
+    pub tail_skip: u64,             // --tail-skip R, default 0 (off)
+    pub ple: str?,                  // --ple PATH (n-gram table GGUF)
+    // The oracle's Engine struct carries further flags past --ple
+    // (row-source selection and backend/device/split/KV options shared by
+    // the subcommands). They are part of the surface and are ported with
+    // their owning modules in Phase 2; see docs/EMERALD_REWRITE_SPEC.md.
+}
+
+// The subcommand surface (Rust oracle: `enum Cmd` in src/main.rs).
+pub enum Cmd {
+    // Serve layers of a model to another machine.
+    RpcWorker { model: str, addr: str /* default "127.0.0.1:50052" */, engine: Engine },
+    // Print model config and tensor type histogram.
+    Info { model: str },
+    // Encode text with the model's native GGUF tokenizer; print JSON {"tokens": [...]}.
+    // input "-" reads stdin.
+    Tokenize { model: str, input: str, parse_special: bool },
+    // Teacher-force token ids; print argmax and top-5 logprobs per
+    // continuation position. Input JSON: {"prompt": [ids], "continuation": [ids]}.
+    Score { model: str, input: str, full_logits: str?, engine: Engine },
+    // Interactive chat on stdin (GGUF sampling defaults; greedy if none).
+    Chat { model: str, system: str?, n: u64 /* -n, default 2048 */, image: [str], video: str?, engine: Engine },
+    // Print the tokens serve answered, by model and by API key name.
+    // Alias: statistics.
+    Stats,
+    // Replace this binary with the newest GitHub release (Linux and Windows
+    // x86_64); the old one is kept as <name>.old.
+    Update { check: bool },
+    // OpenAI-compatible HTTP server: POST /v1/chat/completions, GET
+    // /v1/models, Anthropic POST /v1/messages, GET / chat page.
+    Serve {
+        model: str?,
+        models_dir: str?,
+        router: str?,          // --router FILE (conflicts with model)
+        default_model: str?,   // --default-model NAME (requires router)
+        addr: str,             // default "127.0.0.1:8080"
+        open: bool,
+        api_key: str?,         // --api-key (default: $STRATA_API_KEY)
+        mcp: str?,             // --mcp FILE (default: $STRATA_MCP, else mcp.json)
+        engine: Engine,
+    },
+    // Benchmarked search over prefill chunk, MTP drafts and the short-prompt
+    // threshold; writes the best point to the model's calibration file.
+    Calibrate {
+        pretty: bool,
+        status_interval_ms: u64?,
+        graph: bool,
+        model: str?,
+        ctx: u64,              // default 4096
+        vram_margin: [str],
+        backend: str?,
+        device: [u64],         // default [0]
+        split: str?,
+        lora: [str],           // accepted; calibration always uses the base model
+        kv: str,               // default "f16" (f16|q8|q4|q2|turbo4|turbo4-3|turbo4-2|turbo3|turbo2|turbo3-2)
+        mtp_model: str?,
+        draft_model: str?,
+        samples: u64,          // default 24
+        reps: u64,             // default 2, >= 1
+        warmup: u64,           // default 0
+        pp: [u64],             // default [128, 512, 2048]
+        tg: u64,               // default 64
+        chunk_values: [u64]?,  // default search: 256,512,1024,2048,4096
+        dense_stream: bool,
+        resident_layers_values: [u64]?,
+        task: [str],           // user:PATH | coding | prose
+        seed: u64,             // default 1
+        dry_run: bool,
+        timeout: u64,          // seconds per sample, default 0 (no limit)
+        minutes: u64,          // default 30
+        out: str?,
+        sub: CalibrateSub?,
+    },
+    // Check that every Vulkan pipeline this model needs fits the device's
+    // maxComputeSharedMemorySize. SPIR-V plus spec-constant arithmetic only;
+    // no model is loaded. Exits non-zero on overflow.
+    Check { model: str, backend: str?, device: u64 /* default 0 */ },
+    // Speed test: prefill pp tokens of prose, then greedily decode tg more.
+    Bench {
+        model: str,
+        pp: [u64],             // default 512,4096 (32,384 for Spark V1)
+        tg: u64,               // default 128
+        reps: u64,             // default 3, >= 1
+        json_out: str?,        // strata.bench.v1 JSON ("-" rejected)
+        prompt_file: str?,
+        engine: Engine,
+    },
+    // Perplexity over a text file as llama-perplexity computes it.
+    Perplexity { model: str, file: str, ctx_len: u64 /* default 512 */, chunks: u64?, kld_base: str?, engine: Engine },
+    // Ask for the model, the mode and the main settings in the terminal,
+    // then run the command they make.
+    Interface { models_dir: str? },
+    // Text generation (GGUF sampling defaults; greedy if none or --temp 0).
+    Generate { model: str, prompt: str /* "-" reads stdin */, n: u64 /* -n, default 32 */, image: [str], video: str?, engine: Engine },
+}
+
+// `calibrate spec ...`: sweep speculative-decoding settings per task.
+pub enum CalibrateSub {
+    Spec {
+        model: str,
+        tasks: [str],          // default prose,coding
+        spec_types: [str],     // default none,ngram-simple,ngram-mod,ngram-cache
+        draft_max: [u64],      // default 4,8,16
+        ngram_n: [u64],        // default 3,6,12
+        mtp: [u64],            // default 0,2
+        draft_model: str?,
+        backend: str?,
+        device: [u64],         // default [0]
+        ctx: u64,              // default 4096
+        vram_margin: [str],
+        kv: str,               // default "f16"
+        pp: u64,               // default 512
+        tg: u64,               // default 128
+        reps: u64,             // default 3
+        samples: u64,          // default 24
+        seed: u64,             // default 1
+        out: str?,
+        dry_run: bool,
+    },
+}
+
+pub fn command_names() -> [str] {
+    ["rpc-worker", "info", "tokenize", "score", "chat", "stats", "update",
+     "serve", "calibrate", "check", "bench", "perplexity", "interface",
+     "generate"]
+}
+
+// Entry point. Dispatch shape mirrors the Rust oracle's `fn main` ->
+// `start()` match over Cmd. Every arm is a stub until its module is ported;
+// the stub fails loudly instead of pretending to run.
+pub fn main(args: [str]) -> i32 fails { CliError } needs { std.sys.Env, std.io.Stdout } {
+    let cli = parse_cli(args)?
+    if cli.watchdog { enable_ram_guards() }
+    match cli.cmd {
+        none => dispatch_serve_default(),
+        some(Cmd.Stats) => fail CliError.NotPorted("stats: usage accounting lives in serve.rs, not ported yet"),
+        some(Cmd.Update { check }) => fail CliError.NotPorted("update: src/update.rs, not ported yet"),
+        some(Cmd.Info { model }) => fail CliError.NotPorted("info: gguf/config port is Phase 1 partial; model open is not ported yet"),
+        some(Cmd.Tokenize { model, input, parse_special }) => fail CliError.NotPorted("tokenize: src/tokenizer.rs, not ported yet"),
+        some(Cmd.Score { model, input, full_logits, engine }) => fail CliError.NotPorted("score: src/score.rs, not ported yet"),
+        some(Cmd.Generate { model, prompt, n, image, video, engine }) => fail CliError.NotPorted("generate: engine not ported yet"),
+        some(Cmd.Chat { model, system, n, image, video, engine }) => fail CliError.NotPorted("chat: src/chat.rs, not ported yet"),
+        some(Cmd.Serve { model, models_dir, router, default_model, addr, open, api_key, mcp, engine }) => fail CliError.NotPorted("serve: src/serve.rs, not ported yet"),
+        some(Cmd.Bench { model, pp, tg, reps, json_out, prompt_file, engine }) => fail CliError.NotPorted("bench: engine not ported yet"),
+        some(Cmd.Perplexity { model, file, ctx_len, chunks, kld_base, engine }) => fail CliError.NotPorted("perplexity: engine not ported yet"),
+        some(Cmd.Check { model, backend, device }) => fail CliError.NotPorted("check: vulkan preflight, not ported yet"),
+        some(Cmd.Calibrate { sub, .. }) => fail CliError.NotPorted("calibrate: src/calibrate.rs, not ported yet"),
+        some(Cmd.RpcWorker { model, addr, engine }) => fail CliError.NotPorted("rpc-worker: gpu_model/rpc, not ported yet"),
+        some(Cmd.Interface { models_dir }) => fail CliError.NotPorted("interface: src/stream_cli.rs / term, not ported yet"),
+    }
+}
+
+priv fn dispatch_serve_default() -> i32 fails { CliError } {
+    // Oracle behaviour with no subcommand: serve the chat page on
+    // 127.0.0.1:8080 on the GPU (else the CPU) and open it in the browser.
+    fail CliError.NotPorted("default serve: src/serve.rs, not ported yet")
+}
+
+priv fn enable_ram_guards() -> () fails { CliError } {
+    // Oracle: rusting_strata::memory::enable_ram_guards().
+    fail CliError.NotPorted("watchdog: src/memory.rs, not ported yet")
+}
+
+test "command surface lists every oracle subcommand" {
+    let names = command_names()
+    assert names.len() == 14
+    assert names.contains("serve") && names.contains("chat") && names.contains("generate")
+    assert names.contains("calibrate") && names.contains("rpc-worker")
+}
+
+test "range validator keeps the oracle bounds" {
+    assert range_validator(0.0, 1.0, true, "0.5")? == 0.5
+    assert range_validator(0.0, 1.0, true, "0.0").is_err()
+    assert range_validator(0.0, 1.0, false, "0.0")? == 0.0
+    assert range_validator(0.0, 5.0, true, "5.0")? == 5.0
+    assert range_validator(0.0, 5.0, true, "5.5").is_err()
+    assert range_validator(-2.0, 2.0, false, "-1.5")? == -1.5
+}
+
+test "chunk arg parses dynamic and fixed" {
+    assert parse_chunk_arg("dynamic")? == ChunkArg.Dynamic
+    assert parse_chunk_arg("DYNAMIC")? == ChunkArg.Dynamic
+    assert parse_chunk_arg("512")? == ChunkArg.Fixed(512)
+    assert parse_chunk_arg("wide").is_err()
+}
