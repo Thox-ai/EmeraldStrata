@@ -1,0 +1,35 @@
+# NOTICE — EmeraldStrata
+
+## Original work
+
+EmeraldStrata is a modified version of **RustingStrata**.
+
+- Original author: **Vasyl Trefilov**
+- Upstream project: RustingStudio / RustingStrata — https://github.com/RustingStudio/RustingStrata
+- Upstream version forked: v1.9.1, HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`
+- Copyright (c) 2026 Vasyl Trefilov
+- License: RustingStrata License 1.0 — see `LICENSE.md` in this repository, preserved verbatim. EmeraldStrata is distributed under that same license.
+
+> Uses RustingStrata by Vasyl Trefilov.
+
+## THOX modifications
+
+Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, CAO), starting 2026-12-29:
+
+1. Repository forked to the Thox-ai GitHub organisation as `Thox-ai/EmeraldStrata`; repository description, topics and front-door documentation rewritten for the EmeraldStrata identity (THOX Repository Creation Standard v1.0 pass).
+2. Branch `rust-oracle-v1.9.1` created to preserve the unmodified upstream Rust engine as the parity oracle.
+3. New `emerald/` tree: the start of a rewrite of the engine in the Emerald language (THOX fork-track of Blood 0.0.26, pre-alpha; Phase 1 syntax is Blood syntax exactly).
+   - `emerald/package.emerald` — package manifest.
+   - `emerald/src/main.emerald` — CLI command surface ported from `src/main.rs` (bodies not ported; loud stubs).
+   - `emerald/src/config.emerald` — summarised-but-faithful port of `src/config.rs`; elisions are listed in the file header.
+   - `emerald/src/sampling.emerald` — complete port of `src/sampling.rs`, including its test cases.
+4. New documentation: `docs/EMERALD_REWRITE_SPEC.md` (module map, phases, parity gates), `docs/USER_GUIDE.md`, `docs/QUICKSTART.md`, `docs/DEVELOPMENT.md`, `docs/previews/README.md`, `.agents/HANDOFF.md`, and a framing note at the top of `docs/README.md` marking the retained upstream docs as oracle reference.
+5. No upstream Rust source file has been modified in this pass. The Rust tree on `main` is byte-identical to the oracle branch.
+
+## No endorsement
+
+Nothing in this repository implies endorsement by Vasyl Trefilov or RustingStudio of THOX.ai, EmeraldStrata, or any THOX product. The RustingStrata name is used only for attribution and to describe the upstream origin, as the license requires and permits.
+
+## Third-party components
+
+Third-party libraries, tools, models and assets remain subject to their own license terms (RustingStrata License 1.0, Section 7). The Rust oracle's dependency set is recorded in `Cargo.toml` / `Cargo.lock`.
