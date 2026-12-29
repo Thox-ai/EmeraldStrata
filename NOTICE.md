@@ -23,8 +23,12 @@ Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, C
    - `emerald/src/main.emerald` — CLI command surface ported from `src/main.rs` (bodies not ported; loud stubs).
    - `emerald/src/config.emerald` — port of `src/config.rs` (summarised in Phase 1; completed in Phase 2, including `src/mellum/config.rs`).
    - `emerald/src/sampling.emerald` — complete port of `src/sampling.rs`, including its test cases.
-   - `emerald/src/gguf.emerald` — (Phase 2) pure parsing core of `src/gguf.rs`; file-IO and conversion parts are loud NOT PORTED stubs, listed in the file header.
-   - Phase 2 (2026-12-29) also rewrote all Phase 1 Emerald files into verified Blood 0.0.26 syntax (the Phase 1 drafts did not parse under the real compiler) and corrected the supported-architecture list in `config.emerald` to the oracle's exact `general.architecture` strings. All landed ports pass `blood check` and `blood test` (24 tests) under Blood 0.0.26; see `docs/EMERALD_REWRITE_SPEC.md` for the toolchain record.
+   - `emerald/src/gguf.emerald` — (Phase 2) pure parsing core of `src/gguf.rs`; (Phase 3) per-tensor truncation check and single-file expert ranges completed via the quant port; file-IO and conversion parts remain loud NOT PORTED stubs, listed in the file header.
+   - `emerald/src/tokenizer.emerald` — (Phase 3) pure-logic port of `src/tokenizer.rs`; the BPE encode/decode engine is a loud NOT PORTED stub, listed in the file header.
+   - `emerald/src/quant.emerald` — (Phase 3) complete port of `src/quant/mod.rs`, including every dequantizer and the oracle's test cases.
+   - `emerald/src/quant_tables.emerald` — (Phase 3) complete port of `src/quant/tables.rs` and `src/quant/tq_lut.rs` (quantization data tables, converted value-for-value).
+   - `emerald/src/weights.emerald` — (Phase 3) pure-core port of `src/weights.rs`; OS facilities (memory pinning, preload threads) are loud NOT PORTED stubs, listed in the file header.
+   - Phase 2 (2026-12-29) also rewrote all Phase 1 Emerald files into verified Blood 0.0.26 syntax (the Phase 1 drafts did not parse under the real compiler) and corrected the supported-architecture list in `config.emerald` to the oracle's exact `general.architecture` strings. All landed ports pass `blood check` and `blood test` (46 tests as of Phase 3) under Blood 0.0.26; see `docs/EMERALD_REWRITE_SPEC.md` for the toolchain record.
 4. New documentation: `docs/EMERALD_REWRITE_SPEC.md` (module map, phases, parity gates), `docs/USER_GUIDE.md`, `docs/QUICKSTART.md`, `docs/DEVELOPMENT.md`, `docs/previews/README.md`, `.agents/HANDOFF.md`, and a framing note at the top of `docs/README.md` marking the retained upstream docs as oracle reference.
 5. No upstream Rust source file has been modified in this pass. The Rust tree on `main` is byte-identical to the oracle branch.
 

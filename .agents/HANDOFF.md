@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 2 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 3 rewrite lane.
 
 ## Status
 
@@ -13,8 +13,15 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 2 rewrite lane.
   - `gguf.emerald` NEW: pure parsing core of `src/gguf.rs` (681 Emerald LOC vs 1,781 oracle LOC, 6 tests). File IO / mmap / split shards / PLE substitution / preload threads / expert ranges / safetensors conversion are loud NOT PORTED stubs with reasons in the file header.
   - `main.emerald` rewritten in real syntax (command surface; `parse_cli` and env-reading chunk helpers are NOT PORTED stubs with reasons). `package.emerald` rewritten in the real `Package { name, version, entry }` manifest format.
   - Oracle health: `cargo check` on the untouched Rust tree in the Mac clone passes (Finished dev profile; 5 pre-existing upstream warnings). Rust tree remains byte-identical to the oracle branch.
-- Module count: 3 of 138 fully ported (`config.rs`, `sampling.rs`, `mellum/config.rs`), 1 core-ported (`gguf.rs`), `main.rs` surface only, 134 untouched.
-- Next, in spec order: `src/tokenizer.rs` (419 LOC), `src/weights.rs` (1,422 LOC), `src/quant/mod.rs` (970 LOC), then `ops*` and `model*`. `grammar.rs` / `ngram.rs` stay in Phase 6 per the spec.
+- Phase 3 (2026-12-29, this pass):
+  - `tokenizer.emerald` NEW: pure logic of `src/tokenizer.rs` complete (523 Emerald LOC vs 419 oracle LOC, 8 tests). Pre-tokenizer pattern constants byte-for-byte (RAON's `\u{...}` escapes written as the literal UTF-8 chars), GPT-2 byte alphabet, merge filtering, BOS/EOS derivation (gpt2 + gemma4), support predicates incl. the Spark arch gate. NOT PORTED (loud stubs): BPE encode/decode and `from_gguf` construction — tokenizers-crate engine + regex pre-tokenizer + NFC have no Blood std equivalent.
+  - `quant.emerald` + `quant_tables.emerald` NEW: `src/quant/` COMPLETE (1,236 + 1,152 Emerald LOC vs 970 + 14 + 4 oracle LOC, 8 tests). All 38 GgmlTypes with oracle error strings, type geometry incl. `row_bytes`, `dequant_row` for every type, TQ state/stream, PTQ1_0 repack, exact BF16→MXFP8. Tables converted value-for-value by script (~10,048 values). All 7 oracle tests ported; Rust-side parity: `cargo test --release quant::` passes 7/7 and `tokenizer::` 4/4 on the same vectors.
+  - `gguf.emerald` COMPLETED STUBS: `gguf_bytes` now bounds-checks via quant `row_bytes`, `gguf_validate_truncation` ports the oracle's open-time check with its exact message, `gguf_expert_ranges`/`gguf_expert_tensors` ported in single-file form (file offsets, not mapped addresses — declared). 814 LOC, 7 tests. Remaining stubs: file open/mmap/split shards, PLE substitution, preload threads, safetensors conversion.
+  - `weights.emerald` NEW: pure core of `src/weights.rs` (813 Emerald LOC vs 1,422 oracle LOC, 5 tests). Owned Tensor + views, sequential matvec/matmul, full `weights_new` construction incl. synthesised splits and DFlash/EAGLE3 aux remaps, lookup/validate/repack, mountinfo parsing + preload heuristic (oracle tests ported). NOT PORTED (declared): OS facilities (madvise/mlock/preload/DirectRows/RAM probes), LoRA bake, tiled matmul.
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 46 picked, 46 passed, 0 failed (24 prior + 8 tokenizer + 8 quant + 1 gguf + 5 weights); `blood lint` only `unwired_export` warnings (expected mid-port) + the one kept `bool_param_flag`.
+  - Blood 0.0.26 gaps hit this pass (all declared in the ports): stored closures cannot capture (the oracle's `unpack_*` emit-closure pattern is impossible; decoders write the output row directly), no `std.bf16` (decoded via `f32.from_bits(bits << 16)`), no `f32.is_sign_negative` (bit test), `is` is a keyword, slices have no `.slice()` method (range syntax instead), variable shifts must match the base type width.
+- Module count: 6 of 138 fully ported (`config.rs`, `sampling.rs`, `mellum/config.rs`, `quant/mod.rs`, `quant/tables.rs`, `quant/tq_lut.rs`), 3 core-ported (`gguf.rs`, `tokenizer.rs`, `weights.rs`), `main.rs` surface only, 128 untouched.
+- Next, in spec order: `src/ops.rs` (1,036 LOC), `src/ops/reductions.rs` (405 LOC), `src/model.rs` (3,122 LOC), then the `model/` group. `grammar.rs` / `ngram.rs` stay in Phase 6 per the spec.
 - In progress: nothing running.
 - Founder [THOX Report] email + SharePoint archive for this repo are handled by Sadie outside this lane (still owed as of this pass).
 
@@ -23,7 +30,11 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 2 rewrite lane.
 | File | Role |
 |---|---|
 | `emerald/package.emerald` | Emerald package manifest (real Blood 0.0.26 format; name `emeraldstrata`) |
-| `emerald/src/gguf.emerald` | Parsing-core port of `src/gguf.rs`; IO parts are NOT PORTED stubs |
+| `emerald/src/gguf.emerald` | Port of `src/gguf.rs`: parsing core + truncation check + expert ranges; file IO/mmap parts are NOT PORTED stubs |
+| `emerald/src/tokenizer.emerald` | Pure-logic port of `src/tokenizer.rs`; BPE engine is a NOT PORTED stub |
+| `emerald/src/quant.emerald` | Complete port of `src/quant/mod.rs` (all dequantizers) |
+| `emerald/src/quant_tables.emerald` | Complete port of `src/quant/tables.rs` + `src/quant/tq_lut.rs` (data tables) |
+| `emerald/src/weights.emerald` | Pure-core port of `src/weights.rs`; OS facilities are NOT PORTED stubs |
 | `emerald/src/config.emerald` | Complete port of `src/config.rs` + `src/mellum/config.rs` |
 | `emerald/src/sampling.emerald` | Complete port of `src/sampling.rs` |
 | `emerald/src/main.emerald` | CLI command surface port of `src/main.rs`; bodies are NOT PORTED stubs |
