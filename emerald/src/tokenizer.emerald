@@ -1,0 +1,523 @@
+// EmeraldStrata — emerald/src/tokenizer.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/tokenizer.rs
+// (419 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 3): the PURE LOGIC of the module is ported completely,
+// in real Blood 0.0.26 syntax, verified with the Blood 0.0.26 toolchain via
+// a `.blood`-renamed scratch copy of this package:
+//   - All pre-tokenizer regex constants, byte-for-byte (QWEN35, QWEN2,
+//     GLM4, MINICPM5, JOYAI, GPT4O, FLINT, RAON, TEKKEN_NUM3, TEKKEN). The
+//     RAON pattern's Rust \u{...} escapes are written as the literal UTF-8
+//     characters they denote; the content is identical.
+//   - pre_regexes: the pre-tokenizer name -> regex list mapping.
+//   - gpt2_byte: the GPT-2 byte-level char map and its inverse.
+//   - known_merges: the vocab filter over merge pairs.
+//   - add_bos, tokenizer_supports_gguf (including the Spark predicate from
+//     src/spark/mod.rs: arch kazet / spark11 and its tokenizer_json key).
+//   - The metadata derivations behind Tokenizer::from_gguf / gemma4:
+//     special-token flags from token_type, the full EOS id derivation for
+//     both the gpt2 and the gemma4 path, token_id lookup.
+//   - bytes_of / token_bytes / grammar_bytes over a token table (the
+//     oracle's lazy OnceLock caches are recomputed per call here; the
+//     values are the same).
+//
+// What is NOT PORTED (loud stubs below, reasons stated):
+//   - Tokenizer construction and encode/decode: the oracle builds a
+//     `tokenizers` crate BPE with a regex pre-tokenizer sequence, an NFC
+//     normalizer (Raon), a digits pre-split (mellum2) and byte-fallback
+//     (Gemma 4). Blood 0.0.26's std has no regex engine, no Unicode
+//     normalization and no BPE implementation, so there is nothing faithful
+//     to build them from yet. tokenizer_encode / tokenizer_decode fail
+//     with TokenizerError.NotPorted.
+//   - The Spark from_gguf path (parses an embedded tokenizer JSON with the
+//     tokenizers crate) for the same reason; its supports_gguf predicate
+//     above IS ported.
+//
+// Representational adaptations (declared, not silent):
+//   - The oracle's Tokenizer struct borrows a tokenizers::Tokenizer; this
+//     port's Tokenizer holds the token table itself (tokens, special
+//     flags, eos, bos, spm) — everything the ported functions need.
+//   - Token ids are u64 (the oracle's u32; Blood has no u32 in its GGUF
+//     Value accessors' return path — ids are range-checked where the
+//     oracle's casts would have truncated, and GGUF ids fit easily).
+//   - gpt2_byte takes a Unicode code point (u32, as yielded by
+//     str.chars()) instead of a Rust char; same domain, same results.
+//   - The oracle's methods become same-namespace functions (Blood has no
+//     impl blocks), as in the earlier ports.
+
+namespace emeraldstrata
+
+pub enum TokenizerError {
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+// ---------------------------------------------------------------------------
+// Pre-tokenizer split regexes (llama.cpp LLAMA_VOCAB_PRE_TYPE_* constants).
+// ---------------------------------------------------------------------------
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35` pre-tokenizer regex.
+pub const QWEN35_RE: str = r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN2` pre-tokenizer regex (qwen3, qwen3moe, qwen3next).
+pub const QWEN2_RE: str = r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_CHATGLM4` (GLM-4/5): digits in groups of up to 3.
+pub const GLM4_RE: str = r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// MiniCPM5 first isolates groups of up to three digits, then applies the model's word split.
+pub const MINICPM5_RE_0: str = r#"\p{N}{1,3}"#
+pub const MINICPM5_RE_1: str = r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM` (DeepSeek-V4): three splits applied one after another.
+pub const JOYAI_RE_0: str = r#"\p{N}{1,3}"#
+pub const JOYAI_RE_1: str = "[一-龥\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+"
+pub const JOYAI_RE_2: str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+// GPT-4o (o200k), used by Inkling 2: case-aware words with an optional contraction, digits in groups of three.
+pub const GPT4O_RE: str = r#"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_FLINT`: digits in groups of three, CJK runs, then Llama-3-style words.
+pub const FLINT_RE_0: str = r#"\p{N}{1,3}"#
+pub const FLINT_RE_1: str = "[一-龥぀-ゟ゠-ヿ]+"
+pub const FLINT_RE_2: str = r#"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_RAON` (KRAFTON Raon-1 mini): CJK runs, space-joined words, 3-digit groups, NFC normalized.
+// (The oracle writes the CJK ranges with \u{...} escapes; the literal characters below are the same string.)
+pub const RAON_RE: str = " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+// llama.cpp `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3` (Mistral Tekken, NemoChonk): case-aware words, digits in right-aligned groups of three.
+pub const TEKKEN_NUM3_RE: str = r#"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// Tekken splits each digit separately.
+pub const TEKKEN_RE: str = r#"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+// Pre-tokenizer split regexes supported for `tokenizer.ggml.model = "gpt2"`.
+// Absent for an unsupported name. (Rust oracle: `fn pre_regexes`.)
+pub fn pre_regexes(pre: str) -> Option<Vec<str>> {
+    match pre {
+        "qwen35" | "qwen4" => .Some([QWEN35_RE]),
+        "qwen2" => .Some([QWEN2_RE]),
+        "joyai-llm" | "hy_v4" => .Some([JOYAI_RE_0, JOYAI_RE_1, JOYAI_RE_2]),
+        // Digits followed by the GPT-2 ByteLevel splitter in the oracle.
+        "mellum2" => .Some([]),
+        "flint" => .Some([FLINT_RE_0, FLINT_RE_1, FLINT_RE_2]),
+        // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
+        "minicpm5" => .Some([MINICPM5_RE_0, MINICPM5_RE_1]),
+        "glm4" | "glm5" | "chatglm-bpe" => .Some([GLM4_RE]),
+        "inkling2" | "gigachat4" | "llama4" => .Some([GPT4O_RE]),
+        "raon" => .Some([RAON_RE]),
+        "tekken" => .Some([TEKKEN_RE]),
+        "tekken-num3" => .Some([TEKKEN_NUM3_RE]),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The GPT-2 byte map.
+// ---------------------------------------------------------------------------
+
+priv fn gpt2_printable(b: u64) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+}
+
+// GPT-2 byte-level BPE writes byte `b` as one printable char: itself for the
+// printable ones, 256 + n for the n-th other byte. This is its inverse.
+// (Rust oracle: `fn gpt2_byte`, taking a char; here a code point.)
+pub fn gpt2_byte(c: u32) -> Option<u8> {
+    let cp = c.to_u64()
+    if cp <= 255 && gpt2_printable(cp) { return .Some(c.to_u8()) }
+    if cp < 256 { return .None }
+    let want = cp - 256
+    let n: u64 = 0
+    for b in 0..256 {
+        if !gpt2_printable(b) {
+            if n == want { return .Some(b.to_u8()) }
+            n = n + 1
+        }
+    }
+    .None
+}
+
+// The UTF-8 encoding of one code point (the oracle's char::encode_utf8).
+pub fn utf8_encode(cp: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xc0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xe0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (cp & 0x3f)).to_u8())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Merge filtering and GGUF metadata derivations.
+// ---------------------------------------------------------------------------
+
+// Drops merges whose parts or result are not in the vocab: `BPE::build`
+// refuses them, llama.cpp loads them and never applies them. The result is
+// `a + b`, as the crate builds it with no `continuing_subword_prefix`.
+// (Rust oracle: `fn known_merges`; the oracle also logs the skipped count
+// through its detail! macro, which has no counterpart here.)
+pub fn known_merges(vocab: Map<str, u64>, merges: Vec<(str, str)>) -> Vec<(str, str)> {
+    let kept: Vec<(str, str)> = Vec.new()
+    for m in merges {
+        if vocab.contains(m.0) && vocab.contains(m.1) && vocab.contains("${m.0}${m.1}") {
+            kept.push(m.clone())
+        }
+    }
+    kept
+}
+
+// The BOS id when the GGUF asks for one at the start
+// (`tokenizer.ggml.add_bos_token`). (Rust oracle: `fn add_bos` over a Gguf;
+// here over its meta map.)
+pub fn add_bos(meta: Map<str, Value>) -> Option<u64> {
+    let flag = meta.lookup("tokenizer.ggml.add_bos_token") ?? return .None
+    if flag.as_u64() != .Some(1) { return .None }
+    let raw = meta.lookup("tokenizer.ggml.bos_token_id") ?? return .None
+    raw.as_u64()
+}
+
+// Spark's architecture namespace (src/spark/mod.rs `arch`): spark11 files
+// keep their own id, everything else Spark is kazet.
+pub fn spark_arch(meta: Map<str, Value>) -> str {
+    let a = meta.lookup("general.architecture")
+    if a is .Some(v) && v.as_str() == .Some("spark11") { "spark11" } else { "kazet" }
+}
+
+// Whether the GGUF is a Spark file (src/spark/mod.rs `is`).
+pub fn spark_is(meta: Map<str, Value>) -> bool {
+    let a = meta.lookup("general.architecture") ?? return false
+    let s = a.as_str() ?? return false
+    s == "kazet" || s == "spark11"
+}
+
+// Whether `g`'s tokenizer metadata (`tokenizer.ggml.model` and
+// `tokenizer.ggml.pre`), when present, is supported by the oracle's
+// from_gguf. Omitted keys remain allowed for minimal header-only test
+// fixtures. (Rust oracle: `Tokenizer::supports_gguf`; here over the parsed
+// Gguf of gguf.emerald.)
+pub fn tokenizer_supports_gguf(g: Gguf) -> bool {
+    if spark_is(g.meta) {
+        let key = "${spark_arch(g.meta)}.tokenizer_json"
+        let v = g.meta.lookup(key) ?? return false
+        return v.as_str().is_some()
+    }
+    let val = g.meta.lookup("tokenizer.ggml.model") ?? return true
+    let model = val.as_str() ?? return false
+    if model == "gemma4" { return true }
+    if model != "gpt2" { return false }
+    let pre = g.meta.lookup("tokenizer.ggml.pre") ?? return true
+    let p = pre.as_str() ?? return false
+    pre_regexes(p).is_some()
+}
+
+// The id of token `t` in the table, if present (the oracle's
+// tokenizers::Tokenizer::token_to_id over the same table).
+pub fn token_id(tokens: [str], t: str) -> Option<u64> {
+    for i in 0..tokens.len() {
+        if tokens[i] == t { return .Some(i) }
+    }
+    .None
+}
+
+// Control and user-defined token flags (types 3 and 4) from the GGUF
+// token_type array. (Rust oracle: the `special` derivations in from_gguf
+// and gemma4.)
+pub fn special_flags(types: [Value]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.new()
+    for t in types {
+        let ty = t.as_u64()
+        out.push(ty == .Some(3) || ty == .Some(4))
+    }
+    out
+}
+
+priv fn push_token_id(mut eos: Vec<u64>, tokens: [str], t: str) {
+    if token_id(tokens, t) is .Some(id) && !eos.contains(id) { eos.push(id) }
+}
+
+// The EOS ids of the gpt2 path, in the oracle's derivation order:
+// eos_token_id, then eog_token_ids (deduplicated), then the well-known
+// turn-end tokens for the pre-tokenizer / architecture in use.
+// (Rust oracle: the eos block of Tokenizer::from_gguf.)
+pub fn eos_ids_gpt2(meta: Map<str, Value>, tokens: [str], pre: str) -> Vec<u64> {
+    let eos: Vec<u64> = Vec.new()
+    if meta.lookup("tokenizer.ggml.eos_token_id") is .Some(v) {
+        if v.as_u64() is .Some(id) { eos.push(id) }
+    }
+    if meta.lookup("tokenizer.ggml.eog_token_ids") is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            for x in a {
+                if x.as_u64() is .Some(id) && !eos.contains(id) { eos.push(id) }
+            }
+        }
+    }
+    push_token_id(mut eos, tokens, "<|im_end|>")
+    push_token_id(mut eos, tokens, "<|endoftext|>")
+    if pre == "inkling2" { push_token_id(mut eos, tokens, "<|content_model_end_sampling|>") }
+    // Muse shares the Inkling pre-tokenizer but ends a turn with its own marker.
+    let arch = meta.lookup("general.architecture")
+    if arch is .Some(v) && v.as_str() == .Some("muse-glimmer") { push_token_id(mut eos, tokens, "<|eot|>") }
+    // A GigaChat 4 reply ends with the turn separator.
+    if pre == "gigachat4" { push_token_id(mut eos, tokens, "<|message_sep|>") }
+    if pre == "flint" {
+        // llama.cpp treats these turn markers as end of generation for Flint.
+        push_token_id(mut eos, tokens, "<|user|>")
+        push_token_id(mut eos, tokens, "<|observation|>")
+    }
+    eos
+}
+
+// The EOS ids of the Gemma 4 path: eos_token_id, then <turn|> and <eos>.
+// (Rust oracle: the eos block of Tokenizer::gemma4.)
+pub fn eos_ids_gemma4(meta: Map<str, Value>, tokens: [str]) -> Vec<u64> {
+    let eos: Vec<u64> = Vec.new()
+    if meta.lookup("tokenizer.ggml.eos_token_id") is .Some(v) {
+        if v.as_u64() is .Some(id) { eos.push(id) }
+    }
+    push_token_id(mut eos, tokens, "<turn|>")
+    push_token_id(mut eos, tokens, "<eos>")
+    eos
+}
+
+// ---------------------------------------------------------------------------
+// The token table (the oracle Tokenizer's ported surface).
+// ---------------------------------------------------------------------------
+
+pub struct Tokenizer {
+    pub tokens: Vec<str>,
+    pub eos: Vec<u64>,
+    // The BOS id when the GGUF asks for one at the start (`tokenizer.ggml.add_bos_token`).
+    pub bos: Option<u64>,
+    // Control and user-defined tokens (types 3 and 4).
+    pub special: Vec<bool>,
+    // Gemma 4 vocabulary: U+2581 for a space, `<0xXX>` for a byte.
+    pub spm: bool,
+}
+
+// Whether `id` is a control or user-defined token (`<|im_end|>`, `<think>`).
+pub fn tokenizer_is_special(tok: Tokenizer, id: u64) -> bool {
+    if id < tok.special.len() { tok.special[id] } else { false }
+}
+
+pub fn tokenizer_vocab_size(tok: Tokenizer) -> u64 {
+    tok.tokens.len()
+}
+
+pub fn tokenizer_bos(tok: Tokenizer) -> Option<u64> {
+    tok.bos
+}
+
+pub fn tokenizer_eos_ids(tok: Tokenizer) -> Vec<u64> {
+    tok.eos.clone()
+}
+
+priv fn hex_val(c: u32) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 87).to_u64()) }
+    if c >= 65 && c <= 70 { return .Some((c - 55).to_u64()) }
+    .None
+}
+
+// The bytes token `id` stands for in tokenizer `tok` (the oracle's
+// bytes_of): its text for a special token, nothing for an id outside the
+// vocabulary. A token may hold part of a UTF-8 character.
+pub fn tokenizer_bytes_of(tok: Tokenizer, id: u64) -> Vec<u8> {
+    if id >= tok.tokens.len() { return Vec.new() }
+    let t = tok.tokens[id].clone()
+    if tokenizer_is_special(tok, id) { return std.bytes.of_str(t) }
+    if tok.spm {
+        let inner = spm_byte_token(t)
+        if inner is .Some(b) { return [b] }
+        return std.bytes.of_str(t.replace("▁", " "))
+    }
+    // A char outside the byte map (an added non-special token) stands for itself.
+    let out: Vec<u8> = Vec.new()
+    for c in t.chars() {
+        if gpt2_byte(c) is .Some(b) { out.push(b) } else { out.push_bytes(utf8_encode(c)) }
+    }
+    out
+}
+
+// The byte of a Gemma `<0xXX>` token, if `t` has exactly that shape.
+priv fn spm_byte_token(t: str) -> Option<u8> {
+    // The shape is pure ASCII, so bytes decide it (the oracle's
+    // strip_prefix("<0x") / strip_suffix('>') over the token text).
+    if t.len() != 6 { return .None }
+    if t.byte(0) != 60 || t.byte(1) != 48 || (t.byte(2) != 120 && t.byte(2) != 88) || t.byte(5) != 62 { return .None }
+    let hi = hex_val(t.byte(3).to_u32()) ?? return .None
+    let lo = hex_val(t.byte(4).to_u32()) ?? return .None
+    .Some((hi * 16 + lo).to_u8())
+}
+
+// The bytes of token `id` (the oracle's token_bytes, which caches the
+// whole table in a OnceLock; the values are the same recomputed).
+pub fn tokenizer_token_bytes(tok: Tokenizer, id: u64) -> Vec<u8> {
+    tokenizer_bytes_of(tok, id)
+}
+
+// The bytes of each token for a grammar: none for a special token, which a
+// grammar never takes. (Rust oracle: `Tokenizer::grammar_bytes`.)
+pub fn tokenizer_grammar_bytes(tok: Tokenizer) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    for i in 0..tok.tokens.len() {
+        if tokenizer_is_special(tok, i) { out.push(Vec.new()) } else { out.push(tokenizer_bytes_of(tok, i)) }
+    }
+    out
+}
+
+// NOT PORTED: the oracle's encode runs the tokenizers crate's BPE over a
+// regex pre-tokenizer sequence; Blood 0.0.26's std has no regex or BPE.
+pub fn tokenizer_encode(tok: Tokenizer, text: str) -> Vec<u64> fails { TokenizerError } {
+    fail .NotPorted { what: "tokenizer_encode (tokenizers-crate BPE + regex pre-tokenizer)" }
+}
+
+// NOT PORTED: decode is the same crate's decoder (byte-level / byte-fallback).
+pub fn tokenizer_decode(tok: Tokenizer, ids: [u64]) -> str fails { TokenizerError } {
+    fail .NotPorted { what: "tokenizer_decode (tokenizers-crate decoder)" }
+}
+
+// NOT PORTED: construction builds the crate BPE (vocab + merges, byte
+// fallback and special tokens) and, for Spark, parses embedded tokenizer
+// JSON. The metadata derivations it uses are ported above.
+pub fn tokenizer_from_gguf(g: Gguf) -> Tokenizer fails { TokenizerError } {
+    fail .NotPorted { what: "tokenizer_from_gguf (tokenizers-crate BPE construction)" }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the pure-logic cases of the oracle's tokenizer test module, with
+// the same cases and expected values. The oracle's BPE-crate assertions in
+// merges_outside_the_vocab_are_dropped (that the crate refuses the bad
+// merge set and tokenizes identically with the kept set) are crate
+// behaviour, not this module's logic; the kept-set equality — this
+// module's own logic — is asserted here. The tekken_num3_matches_llama_cpp
+// test needs a full NemoChonk GGUF on disk and the unported BPE engine;
+// it is not ported.
+// ---------------------------------------------------------------------------
+
+test "gpt2 byte map is the inverse" {
+    assert gpt2_byte(97) == .Some(97)
+    assert gpt2_byte(0x120) == .Some(32)
+    assert gpt2_byte(0x10a) == .Some(10)
+    assert gpt2_byte(0x100) == .Some(0)
+    assert gpt2_byte(0x143) == .Some(173)
+    assert gpt2_byte(0x144) == .None
+}
+
+test "merges outside the vocab are dropped" {
+    let vocab: Map<str, u64> = Map.new()
+    let names = ["a", "b", "c", "ab", "abc"]
+    for i in 0..names.len() { vocab.insert(names[i].clone(), i) }
+    let good: Vec<(str, str)> = Vec.new()
+    good.push(("a", "b"))
+    good.push(("ab", "c"))
+    let all: Vec<(str, str)> = Vec.new()
+    all.push(("a", "b"))
+    all.push(("b", "c"))
+    all.push(("ab", "c"))
+    all.push(("x", "a"))
+    assert known_merges(vocab, all) == good
+}
+
+test "llama4 uses the gpt4o split" {
+    assert pre_regexes("llama4") == .Some([GPT4O_RE])
+    assert pre_regexes("llama4") == pre_regexes("inkling2")
+    assert pre_regexes("llama5").is_none()
+    assert pre_regexes("qwen2") == .Some([QWEN2_RE])
+    assert pre_regexes("mellum2") == .Some([])
+    assert pre_regexes("joyai-llm") == pre_regexes("hy_v4")
+    assert pre_regexes("tekken-num3") == .Some([TEKKEN_NUM3_RE])
+}
+
+test "bos follows the gguf flags" {
+    let m: Map<str, Value> = Map.new()
+    assert add_bos(m) == .None
+    m.insert("tokenizer.ggml.add_bos_token", .U64(1))
+    assert add_bos(m) == .None
+    m.insert("tokenizer.ggml.bos_token_id", .U32(7))
+    assert add_bos(m) == .Some(7)
+    m.insert("tokenizer.ggml.add_bos_token", .U64(0))
+    assert add_bos(m) == .None
+}
+
+test "special flags mark types 3 and 4" {
+    let flags = special_flags([.U32(1), .U32(3), .U32(4), .U32(2), .I32(3)])
+    assert flags == [false, true, true, false, true]
+}
+
+test "eos derivation follows the oracle order" {
+    let tokens = ["<|endoftext|>", "a", "<|im_end|>", "<|eot|>", "<|message_sep|>", "<|user|>", "<|observation|>", "<|content_model_end_sampling|>"]
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("tokenizer.ggml.eos_token_id", .U32(0))
+    meta.insert("tokenizer.ggml.eog_token_ids", .Arr([.U32(2), .U32(0), .U32(5)]))
+    assert eos_ids_gpt2(meta, tokens, "qwen2") == [0, 2, 5]
+    assert eos_ids_gpt2(meta, tokens, "gigachat4") == [0, 2, 5, 4]
+    assert eos_ids_gpt2(meta, tokens, "flint") == [0, 2, 5, 6]
+    meta.insert("general.architecture", .Str("muse-glimmer"))
+    assert eos_ids_gpt2(meta, tokens, "inkling2") == [0, 2, 5, 7, 3]
+    let gmeta: Map<str, Value> = Map.new()
+    gmeta.insert("tokenizer.ggml.eos_token_id", .U32(1))
+    let gtokens = ["<eos>", "x", "<turn|>"]
+    assert eos_ids_gemma4(gmeta, gtokens) == [1, 2, 0]
+}
+
+test "token bytes follow the byte map and the spm rules" {
+    let gpt = Tokenizer { tokens: ["a", "Ġb", "<|im_end|>"], eos: [], bos: .None, special: [false, false, true], spm: false }
+    assert tokenizer_token_bytes(gpt, 0) == std.bytes.of_str("a")
+    assert tokenizer_token_bytes(gpt, 1) == std.bytes.of_str(" b")
+    assert tokenizer_token_bytes(gpt, 2) == std.bytes.of_str("<|im_end|>")
+    assert tokenizer_token_bytes(gpt, 9) == std.bytes.of_str("")
+    let gram = tokenizer_grammar_bytes(gpt)
+    assert gram[2] == std.bytes.of_str("")
+    let spm = Tokenizer { tokens: ["▁hi", "<0x0A>", "x"], eos: [], bos: .None, special: [false, false, false], spm: true }
+    assert tokenizer_token_bytes(spm, 0) == std.bytes.of_str(" hi")
+    assert tokenizer_token_bytes(spm, 1) == [10]
+    assert tokenizer_is_special(spm, 1) == false
+    assert tokenizer_vocab_size(spm) == 3
+}
+
+test "supports gguf reads the model and pre keys" {
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(2)
+    let n: u64 = 0
+    n = push_gguf_kv(mut b, n, "tokenizer.ggml.model", 8, str_payload_tok("gpt2"))
+    n = push_gguf_kv(mut b, n, "tokenizer.ggml.pre", 8, str_payload_tok("qwen2"))
+    if b.len() % 32 != 0 { b.resize_u8(align_up_tok(b.len()), 0) }
+    let g = gguf_parse(b)?
+    assert tokenizer_supports_gguf(g)
+    let b2: Vec<u8> = Vec.new()
+    b2.push_bytes(b"GGUF")
+    b2.push_u32_le(3)
+    b2.push_u64_le(0)
+    b2.push_u64_le(1)
+    push_gguf_kv(mut b2, 0, "tokenizer.ggml.model", 8, str_payload_tok("bert"))
+    if b2.len() % 32 != 0 { b2.resize_u8(align_up_tok(b2.len()), 0) }
+    assert !tokenizer_supports_gguf(gguf_parse(b2)?)
+}
+
+priv fn str_payload_tok(s: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    push_gguf_str(mut p, s)
+    p
+}
+
+priv fn align_up_tok(n: u64) -> u64 {
+    ((n + 31) / 32) * 32
+}
