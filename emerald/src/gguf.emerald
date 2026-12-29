@@ -23,6 +23,12 @@
 //   - is_expert, page_range, merge_ranges, fnv1a64 (+ the iterator form
 //     folded into it), PLE_PRELOAD_MARGIN, preload_ple_fits,
 //     preload_ple_should_start
+//   - (Phase 3, with the quant module landed) gguf_bytes (the oracle's
+//     Gguf.bytes, sized by GgmlType.row_bytes), the per-tensor truncation
+//     validation of open_one (gguf_validate_truncation), and
+//     gguf_expert_ranges / gguf_expert_tensors in single-file form (the
+//     oracle's ranges are absolute mapped addresses; this port's are file
+//     offsets in the one held file, page-aligned the same way)
 //   - push_gguf_str / push_gguf_kv (the GGUF byte-writer helpers)
 //   - StTensor, swapped_rows, codebook_needs_transpose (the safetensors
 //     codebook helpers, which carry oracle unit tests)
@@ -47,13 +53,9 @@
 //     pages, weights::* RAM accounting. These need mmap, threads, env vars
 //     and OS page-cache control; Blood 0.0.26's std does not expose them.
 //     gguf_open and gguf_write_file below are loud NOT PORTED stubs.
-//   - Gguf.bytes (tensor data by type): needs quant::GgmlType::row_bytes
-//     (the quant module, later in Phase 2). Stubbed as gguf_bytes.
-//   - The per-tensor truncation validation in open_one: also needs
-//     GgmlType::row_bytes; elided for the same reason.
-//   - expert_ranges / expert_tensors: need GgmlType::row_bytes and mapped
-//     file addresses; not ported. (page_range / merge_ranges, their pure
-//     helpers, are ported and tested.)
+//   - (Phase 3) The multi-shard forms of expert_ranges / mlock_experts:
+//     gguf_expert_ranges below is the single-file form; mlock itself is
+//     FFI page locking and stays with the weights module's NOT PORTED set.
 //   - The safetensors conversion subsystem: parse_safetensors,
 //     convert_st_tensor, convert_safetensors_eagle3_to_gguf,
 //     convert_safetensors_dflash_to_gguf, is_dflash_config. (The two pure
@@ -384,10 +386,85 @@ pub fn gguf_raw_bytes(g: Gguf, t: TensorInfo, byte_len: u64) -> Vec<u8> fails { 
     g.data.slice(o, o + byte_len)
 }
 
-// NOT PORTED: the oracle's Gguf.bytes sizes a tensor with
-// quant::GgmlType::row_bytes, which lands with the quant module.
+// The tensor's bytes, sized by its GGML type (the oracle's Gguf.bytes).
+// The oracle slices the map (and panics out of range); this port fails
+// cleanly through gguf_raw_bytes instead.
 pub fn gguf_bytes(g: Gguf, t: TensorInfo) -> Vec<u8> fails { GgufError } {
-    fail .NotPorted { what: "gguf_bytes (needs quant GgmlType row_bytes)" }
+    let ty = try {
+        ggml_from_u32(t.ty.to_u64())?
+    } catch {
+        QuantError.Msg { msg } => fail .Msg { msg: msg },
+    }
+    let rows: u64 = 1
+    for d in t.dims[1..t.dims.len()] { rows = rows * d }
+    gguf_raw_bytes(g, t, ggml_row_bytes(ty, t.dims[0]) * rows)?
+}
+
+// The per-tensor truncation validation of the oracle's open_one: a
+// cut-off download keeps a valid header; catch it here, not as a slice
+// panic in gguf_bytes. Tensors of unknown type are skipped (the weights
+// module's validate reports them). `path` is only for the message.
+pub fn gguf_validate_truncation(g: Gguf, path: str) -> () fails { GgufError } {
+    let avail = if g.data.len() > g.data_offset { g.data.len() - g.data_offset } else { 0 }
+    for k in g.tensors.keys_view() {
+        let t = g.tensors.lookup(k) ?? continue
+        let ty = try {
+            ggml_from_u32(t.ty.to_u64())?
+        } catch {
+            QuantError.Msg { .. } => continue,
+        }
+        let n: u64 = ggml_row_bytes(ty, if t.dims.len() > 0 { t.dims[0] } else { 0 })
+        let overflow = false
+        for d in t.dims[1..t.dims.len()] {
+            if n > std.u64.MAX / (if d == 0 { 1 } else { d }) && d != 0 { overflow = true }
+            n = n * d
+        }
+        if overflow || n > std.u64.MAX - t.offset || t.offset + n > avail {
+            fail .Msg { msg: "${path}: GGUF truncated (tensor ${t.name} lies past the end of the file; re-download it)" }
+        }
+    }
+}
+
+// The byte ranges of the routed-expert tensors in the held file:
+// (file index 0, byte offset, length), page-aligned outward, merged.
+// The oracle's form is over mapped addresses of possibly several shards.
+pub fn gguf_expert_ranges(g: Gguf) -> Vec<(u64, u64, u64)> {
+    let rs: Vec<(u64, u64, u64)> = Vec.new()
+    for k in g.tensors.keys_view() {
+        let t = g.tensors.lookup(k) ?? continue
+        if !is_expert(t.name) { continue }
+        let ty = try {
+            ggml_from_u32(t.ty.to_u64())?
+        } catch {
+            QuantError.Msg { .. } => continue,
+        }
+        let rows: u64 = 1
+        for d in t.dims[1..t.dims.len()] { rows = rows * d }
+        let n = ggml_row_bytes(ty, if t.dims.len() > 0 { t.dims[0] } else { 0 }) * rows
+        if n == 0 { continue }
+        let (start, end) = page_range(g.data_offset + t.offset, n)
+        rs.push((0, start, end - start))
+    }
+    merge_ranges(rs)
+}
+
+// The bytes of each routed-expert tensor in the held file (the oracle's
+// expert_tensors; owned copies here, borrowed slices there).
+pub fn gguf_expert_tensors(g: Gguf) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    for k in g.tensors.keys_view() {
+        let t = g.tensors.lookup(k) ?? continue
+        if !is_expert(t.name) { continue }
+        let b = try {
+            gguf_bytes(g, t)?
+        } catch {
+            GgufError.Msg { .. } => continue,
+            GgufError.Truncated => continue,
+            GgufError.NotPorted { .. } => continue,
+        }
+        if b.len() > 0 { out.push(b) }
+    }
+    out
 }
 
 // Whether a tensor name is one of the routed experts' matrices
@@ -678,4 +755,60 @@ priv fn i32_payload(v: i32) -> Vec<u8> {
     let p: Vec<u8> = Vec.new()
     p.push_u32_le(v.to_u32())
     p
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 tests (added with the quant module): gguf_bytes sizing, the
+// truncation validation and the expert ranges, over an in-memory file
+// with a Q4_0 expert tensor (row_bytes(32) = 18) and an F32 dense tensor.
+// ---------------------------------------------------------------------------
+
+priv fn build_quant_gguf(data_bytes: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(2)
+    b.push_u64_le(0)
+    // blk.0.ffn_gate_exps.weight: Q4_0 (type 2), dims [32, 2], offset 0.
+    push_gguf_str(mut b, "blk.0.ffn_gate_exps.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(32)
+    b.push_u64_le(2)
+    b.push_u32_le(2)
+    b.push_u64_le(0)
+    // token_embd.weight: F32 (type 0), dims [4, 1], offset 36.
+    push_gguf_str(mut b, "token_embd.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(4)
+    b.push_u64_le(1)
+    b.push_u32_le(0)
+    b.push_u64_le(36)
+    if b.len() % 32 != 0 { b.resize_u8(next_multiple_of(b.len(), 32) ?? b.len(), 0) }
+    let target = b.len() + data_bytes
+    if b.len() < target { b.resize_u8(target, 0) }
+    b
+}
+
+test "tensor bytes are sized by quant row bytes" {
+    // 36 bytes of expert data + 16 bytes of F32 data = 52.
+    let g = gguf_parse(build_quant_gguf(52))?
+    gguf_validate_truncation(g, "test.gguf")?
+    let exps = g.tensors.lookup("blk.0.ffn_gate_exps.weight") ?? fail GgufError.Truncated
+    assert gguf_bytes(g, exps)?.len() == 36
+    let embd = g.tensors.lookup("token_embd.weight") ?? fail GgufError.Truncated
+    assert gguf_bytes(g, embd)?.len() == 16
+    let ranges = gguf_expert_ranges(g)
+    assert ranges.len() == 1 && ranges[0].0 == 0 && ranges[0].2 == 4096
+    assert gguf_expert_tensors(g).len() == 1
+    // The same header with a cut-off data area fails validation.
+    let cut = gguf_parse(build_quant_gguf(20))?
+    let failed = try {
+        gguf_validate_truncation(cut, "test.gguf")?
+        false
+    } catch {
+        GgufError.Msg { .. } => true,
+        GgufError.Truncated => true,
+        GgufError.NotPorted { .. } => true,
+    }
+    assert failed
 }
