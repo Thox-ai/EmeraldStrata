@@ -1,40 +1,70 @@
 // EmeraldStrata — emerald/src/config.emerald
 //
-// Emerald (Blood-syntax, Phase 1) port of upstream RustingStrata src/config.rs
-// (586 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Emerald (Blood-syntax) port of upstream RustingStrata src/config.rs
+// (586 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0),
+// plus the Mellum validation it calls into (src/mellum/config.rs, 139
+// lines, same upstream version).
 // Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
 //
-// Port status: SUMMARISED-BUT-FAITHFUL. This file is NOT a complete port.
-// What is ported completely:
-//   - LayerKind, Eagle3Config, DFlashConfig (all fields, exact names/types)
-//   - The per-architecture table `arch(...)`: every architecture name and its
-//     hybrid / q_gate / k_interleave flags and tensor-alias lists, verbatim
-//   - Hadamard: the FWHT rotation, unrotate, rotate_ssm_out and ssm_out_perm
-//     logic, plus both Rust unit tests as in-language test blocks
-//   - ModelConfig: every field, exact names and types
-//   - OWN_ARCHS, is_supported_arch, supports_gpu_arch, is_supported_arch_for,
-//     is_moe, supports_gpu, ensure_gpu_supported, is_moe_layer, ssm_dv
-//   - ModelConfig.from_gguf: the field-by-field metadata reads, defaults and
-//     the headline validations (expert cap 512, dense-lead cap, sliding-window
-//     check, DeltaNet ssm dimension check, missing-epsilon failure)
-// What is ELIDED (present in the Rust oracle, not expanded here; do not treat
-// this file as their port):
+// Port status: COMPLETE. Phase 1's four declared elisions are all ported
+// in Phase 2, and the whole file was rewritten in real Blood 0.0.26 syntax
+// and verified with the Blood 0.0.26 toolchain (check + lint + test) via a
+// `.blood`-renamed scratch copy of this package:
 //   - Hadamard.from_gguf: the full prism.hadamard metadata validation and
-//     sign-table construction (summarised to its contract + failure modes)
+//     sign-table construction (hadamard_from_gguf below)
 //   - The MiniCPM5 per-layer tensor-shape validation loop in from_gguf
 //   - The SenseNova-Loop mHC layer-kind derivation and the looped-layer
-//     phys_layer reconstruction in from_gguf (fields are declared; the
-//     derivation is Phase 2 work, tracked in docs/EMERALD_REWRITE_SPEC.md)
-//   - Mellum rope validation (mellum::validate_and_parse / validate_config)
-// Toolchain state: SYNTAX-SPEC-ONLY. No working Emerald/Blood compiler is
-//   available in this environment (`blood` is not installed), so this file has
-//   NOT passed `blood check` / `blood lint`. Do not claim otherwise.
+//     phys_layer reconstruction in from_gguf
+//   - Mellum validation: mellum_validate_and_parse / mellum_validate_config
+//     and MellumRope, ported from src/mellum/config.rs (final section)
 //
-// Model hyperparameters read from GGUF metadata, plus the per-architecture table.
+// Corrections to the Phase 1 port found while re-porting from source:
+// OWN_ARCHS in Phase 1 listed module names ("cascade", "hy4", "inkling2",
+// "inkling2-runs", ...) where the oracle's constants are the architecture
+// strings "nemotron_h_moe", "hy_v4_flash", "inkling2_loop", "inkling2",
+// and spark's ARCH is "kazet", not "spark". The values below are the
+// oracle's, verified against src/cascade/mod.rs, src/hy4/mod.rs,
+// src/kolibri/mod.rs, src/gigachat4/mod.rs, src/inkling2/mod.rs,
+// src/raon/mod.rs, src/nemochonk/mod.rs, src/muse_glimmer/mod.rs and
+// src/spark/mod.rs.
+//
+// Declared representational notes (not silent):
+//   - hadamard_signs fails with ConfigError.Missing where the oracle
+//     panics ("no prism.hadamard signs for width {n}").
+//   - The MiniCPM5 expert-bias type check compares the raw GGUF type id
+//     against F32 (0) / F16 (1) instead of quant::GgmlType::from_u32; an
+//     unknown type id therefore reports "must be F32 or F16" where the
+//     oracle reports the quant module's unknown-type error. The quant
+//     module lands later in Phase 2.
+//   - Error messages are the oracle's strings (ConfigError carries them);
+//     a few anyhow context prefixes are simplified.
+//   - The oracle's methods become same-namespace functions (Blood has no
+//     impl blocks): model_config_from_gguf, config_is_moe, and so on.
+//
+// Oracle tests ported: all 3 config.rs tests (the two Hadamard rotation
+// tests and hadamard_dense_draft_block_is_plain — the last adapted: the
+// oracle writes temp GGUF files and calls Gguf::open; here the identical
+// bytes are built in memory and parsed with gguf_parse), plus the Phase 1
+// port's own arch-table / support-predicate / DFlash tests (kept, with
+// OWN_ARCHS expectations corrected), plus the MiniCPM5 load-rejection test
+// from the oracle's gguf.rs test module, whose subject is
+// model_config_from_gguf.
+//
+// Model hyperparameters read from GGUF metadata, plus the per-architecture
+// table.
 
+namespace emeraldstrata
+
+pub enum ConfigError {
+    Unsupported { msg: str },
+    Missing { msg: str },
+}
+
+@derive(Copy, Eq, Show)
 pub enum LayerKind { Delta, Attn }
 
 // Standalone EAGLE3 1-layer draft head parameters.
+@derive(Eq, Show)
 pub struct Eagle3Config {
     pub extract_layers: [u64; 3],
     pub n_ff: u64,
@@ -47,12 +77,13 @@ pub struct Eagle3Config {
     pub draft_vocab: u64,
     pub norm_before_residual: bool,
     pub rope_neox: bool,
-    pub d2t: [i32],
+    pub d2t: Vec<i32>,
 }
 
 // Standalone DFlash parallel block-diffusion draft model parameters.
+@derive(Eq, Show)
 pub struct DFlashConfig {
-    pub target_layer_ids: [u64],
+    pub target_layer_ids: Vec<u64>,
     pub block_size: u64,
     pub mask_token_id: u32,
     pub n_layer: u64,
@@ -65,7 +96,7 @@ pub struct DFlashConfig {
     pub rope_base: f32,
     pub eps: f32,
     pub sliding_window: u64,
-    pub layer_swa: [bool],
+    pub layer_swa: Vec<bool>,
     pub input_embedding_scale: f32,
     pub output_multiplier: f32,
     pub conv_kernel_size: u64,
@@ -83,171 +114,386 @@ priv struct Arch {
     // DeltaNet layers with full attention every `full_attention_interval`
     // layers; otherwise all attention.
     hybrid: bool,
-    // `attn_q` is [query | sigmoid output gate] per head (2 * head_dim wide).
+    // `attn_q` is [query | sigmoid output gate] per head (2 * head_dim
+    // wide).
     q_gate: bool,
-    // DeltaNet value head h reads key head h / (nv / nk) (llama.cpp qwen3next),
-    // not h % nk.
+    // DeltaNet value head h reads key head h / (nv / nk) (llama.cpp
+    // qwen3next), not h % nk.
     k_interleave: bool,
     // Canonical tensor suffix to this architecture's suffix.
-    aliases: [(str, str)],
+    aliases: Vec<(str, str)>,
 }
 
-priv const FFN_NORM: [(str, str)] = [("post_attention_norm.weight", "ffn_norm.weight")]
+priv fn pairs_of(a: [(str, str)]) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = Vec.new()
+    for p in a { v.push((p.0.clone(), p.1.clone())) }
+    v
+}
 
-priv const SENSENOVA_LOOP: [(str, str)] = [
+priv const FFN_NORM: [(str, str); 1] = [("post_attention_norm.weight", "ffn_norm.weight")]
+
+priv const SENSENOVA_LOOP: [(str, str); 4] = [
     ("mhc_attn.weight", "hc_attn_fn.weight"),
     ("mhc_attn.bias", "hc_attn_fn.bias"),
     ("mhc_ffn.weight", "hc_ffn_fn.weight"),
     ("mhc_ffn.bias", "hc_ffn_fn.bias"),
 ]
 
-priv fn arch(name: str) -> Arch? {
+priv fn arch(name: str) -> Option<Arch> {
     match name {
-        "qwen35" | "qwen35moe" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: [] },
+        "qwen35" | "qwen35moe" => .Some(Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: Vec.new() }),
         // SenseNova-Loop: Qwen3.5 hybrid DeltaNet/Attn with shared-weight
         // looped middle layers and mHC Sinkhorn routing.
-        "sensenova_loop" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: SENSENOVA_LOOP },
+        "sensenova_loop" => .Some(Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: pairs_of(SENSENOVA_LOOP) }),
         // Qwen3.8-Flash-Next: qwen35-style DeltaNet pairing, plus
         // hyper-connections and PLE read from metadata.
-        "qwen4exp" => Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: [] },
-        "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: [] },
+        "qwen4exp" => .Some(Arch { hybrid: true, q_gate: true, k_interleave: false, aliases: Vec.new() }),
+        "qwen3next" => .Some(Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: Vec.new() }),
         // Recursive Flint: Qwen-style attention with sliding windows,
         // per-head QK norms and attention sinks.
-        "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" | "mellum" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        _ => none,
+        "flint" => .Some(Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: pairs_of(FFN_NORM) }),
+        "qwen3" | "qwen3moe" | "mellum" | "minicpm5_moe" => .Some(Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: pairs_of(FFN_NORM) }),
+        _ => .None,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hadamard (the oracle's `Hadamard` in src/config.rs).
+//
 // `prism.hadamard.*`: matrices stored as `W diag(s) H^T` over blocks of
 // `block` input columns (H the normalized Sylvester-Walsh-Hadamard matrix,
 // s a vector of +1 and -1), so their input x has to become `H (s x)` first.
+// agentionai's Gyro files rotate only the routed experts: the layer input
+// before gate and up, the SwiGLU output before down; the router and the
+// shared expert see the unrotated values. PrismML's Ternary Bonsai files
+// (`dense`) rotate every matrix but `ssm_alpha` / `ssm_beta` and the output
+// head (tied or not), and store the token embedding rotated (a looked-up
+// row z becomes `s (H z)`); with `gdn_v_grouped` the input of `ssm_out` is
+// first reordered from the tiled value-head order [hd, nk, rep] to the
+// grouped one [hd, rep, nk].
+// ---------------------------------------------------------------------------
+
 pub struct Hadamard {
     pub block: u64,
-    priv signs: [[f32]],
+    priv signs: Vec<Vec<f32>>,
     pub dense: bool,
     priv gdn_v_grouped: bool,
 }
 
-// Hadamard.from_gguf — CONTRACT ONLY in this port (see header elision note).
-// Rust oracle behaviour: returns absent when no `prism.hadamard.version`
-// key exists; otherwise validates version 1|2, the tied_output/version
-// pairing, transform == "normalized-sylvester-walsh-hadamard",
-// axis == "input-last-dimension", a power-of-two block_size > 1 that divides
-// every rotated input width, the exact rotated-tensor name set (routed
-// experts for Gyro files; every rotatable matrix except the plain MTP draft
-// block for dense Bonsai files), and sign_mode "identity" | "explicit" with
-// consistent sign_widths/sign_values of +/-1. Any violation fails the load.
-pub fn hadamard_from_gguf(g: Gguf) -> Hadamard? fails { ConfigError } {
-    fail ConfigError.Unsupported("hadamard_from_gguf: summarised in Phase 1 port; use the Rust oracle")
+priv fn had_key(g: Gguf, k: str) -> Option<Value> {
+    g.meta.lookup("prism.hadamard.${k}")
 }
 
-// The input of `ssm_out` (value heads in the tiled order of `nk` key heads,
-// `nv` value heads of `hd` values) becomes `H (s x)`, first regrouped when
-// the file says so.
-pub fn hadamard_rotate_ssm_out(h: Hadamard, x: mut [f32], nk: u64, nv: u64) {
-    if let some(p) = hadamard_ssm_out_perm(h, x.len(), nk, nv) {
-        let y = x.copy()
-        for (o, i) in zip(mut x, p) { o = y[i] }
+priv fn had_text(g: Gguf, k: str) -> str {
+    if had_key(g, k) is .Some(v) {
+        if v.as_str() is .Some(s) { s } else { "" }
+    } else {
+        ""
     }
-    hadamard_rotate(h, mut x)
+}
+
+priv fn had_arr(g: Gguf, k: str) -> Vec<Value> {
+    let out: Vec<Value> = Vec.new()
+    if had_key(g, k) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            for x in a { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+priv fn had_flag(g: Gguf, k: str) -> bool {
+    if had_key(g, k) is .Some(v) { v is .Bool(true) } else { false }
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+// The layer index of a `blk.<i>.` tensor name, when it has one.
+priv fn blk_index(name: str) -> Option<u64> {
+    if !name.starts_with("blk.") { return .None }
+    let rest = name[4..]
+    let n: u64 = 0
+    let seen = false
+    for ch in rest.chars() {
+        if ch >= 48 && ch <= 57 {
+            n = n * 10 + (ch - 48).to_u64()
+            seen = true
+        } else {
+            break
+        }
+    }
+    if seen { .Some(n) } else { .None }
+}
+
+priv fn routed_expert_name(n: str) -> bool {
+    n.ends_with(".ffn_gate_exps.weight") || n.ends_with(".ffn_up_exps.weight") || n.ends_with(".ffn_down_exps.weight")
+}
+
+priv const HAD_KINDS: [str; 10] = ["attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "ssm_out"]
+
+priv fn foldable_name(n: str) -> bool {
+    if n == "output.weight" { return true }
+    if !n.starts_with("blk.") { return false }
+    for k in HAD_KINDS {
+        if n.ends_with(".${k}.weight") { return true }
+    }
+    false
+}
+
+pub fn hadamard_from_gguf(g: Gguf) -> Option<Hadamard> fails { ConfigError } {
+    let version = had_key(g, "version") ?? return .None
+    let tied = had_flag(g, "tied_output")
+    let block = if had_key(g, "block_size") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let version_num = version.as_u64()
+    let head_ok = (version_num == .Some(1) || version_num == .Some(2))
+        && ((version_num == .Some(2)) == tied)
+        && had_text(g, "transform") == "normalized-sylvester-walsh-hadamard"
+        && had_text(g, "axis") == "input-last-dimension"
+        && block > 1 && is_power_of_two(block)
+    if !head_ok {
+        fail .Unsupported { msg: "unsupported prism.hadamard metadata (version ${std.text.show(version)}, tied_output ${tied}, transform ${had_text(g, "transform")}, axis ${had_text(g, "axis")}, block_size ${block})" }
+    }
+    let named: Vec<str> = Vec.new()
+    for v in had_arr(g, "weight_names") {
+        if v.as_str() is .Some(s) { named.push(s) }
+    }
+    named.sort()
+    let inverse: Vec<str> = Vec.new()
+    for v in had_arr(g, "inverse_weight_names") {
+        if v.as_str() is .Some(s) { inverse.push(s) }
+    }
+    let want: Vec<str> = Vec.new()
+    for n in g.tensors.keys_view() {
+        if routed_expert_name(n) { want.push(n.clone()) }
+    }
+    let dense = inverse.len() > 0
+    if dense {
+        // ponytail (oracle comment): all of a dense file rotated or none
+        // (true for the Bonsai files); a per-tensor table if a file ever
+        // mixes, and the MoE shared expert / router rules if a rotated
+        // dense file has experts. The one exception is the MTP draft block
+        // (the last nextn_predict_layers blocks): Ternary Bonsai 2.5's
+        // -mtp files store it plain (Q4_0 beside the ternary trunk), and
+        // the forward runs it without the rotation.
+        if !(inverse.len() == 1 && inverse[0] == "token_embd.weight" && want.len() == 0) {
+            fail .Unsupported { msg: "unsupported prism.hadamard.inverse_weight_names ${std.text.show(inverse)} (only token_embd.weight of a dense model)" }
+        }
+        let arch_name = if g.meta.lookup("general.architecture") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let nextn = meta_u64_or0(g, arch_name, "nextn_predict_layers")
+        let block_count = meta_u64_or0(g, arch_name, "block_count")
+        let first_draft: u64 = if nextn > 0 {
+            if block_count >= nextn { block_count - nextn } else { 0 }
+        } else {
+            std.u64.MAX
+        }
+        for n in named {
+            if blk_index(n) is .Some(b) {
+                if b >= first_draft {
+                    fail .Unsupported { msg: "prism.hadamard.weight_names lists matrices of the MTP draft block: only a plain draft block is supported" }
+                }
+            }
+        }
+        want.clear()
+        for n in g.tensors.keys_view() {
+            let is_draft = if blk_index(n) is .Some(b) { b >= first_draft } else { false }
+            if foldable_name(n) && !is_draft { want.push(n.clone()) }
+        }
+    } else {
+        if tied {
+            fail .Unsupported { msg: "prism.hadamard.tied_output needs a rotated token_embd.weight" }
+        }
+    }
+    want.sort()
+    if named != want {
+        let kind = if dense { "rotatable matrices" } else { "routed expert tensors" }
+        fail .Unsupported { msg: "prism.hadamard.weight_names lists ${named.len()} tensors, the file has ${want.len()} ${kind}: only files with all of them rotated are supported" }
+    }
+    if tied && g.tensors.contains("output.weight") {
+        fail .Unsupported { msg: "prism.hadamard.tied_output with an output.weight" }
+    }
+    let widths0: Vec<u64> = Vec.new()
+    for n in want { push_width(mut widths0, g, n)? }
+    for n in inverse { push_width(mut widths0, g, n)? }
+    widths0.sort()
+    let widths = dedup_u64(widths0)
+    for w in widths {
+        if w % block != 0 {
+            fail .Unsupported { msg: "prism.hadamard.block_size ${block} does not divide the input widths ${show_dims(widths)}" }
+        }
+    }
+    let signs: Vec<Vec<f32>> = match had_text(g, "sign_mode") {
+        "identity" => {
+            let out: Vec<Vec<f32>> = Vec.new()
+            for w in widths { out.push(Vec.filled(w, 1.0)) }
+            out
+        },
+        "explicit" => explicit_signs(g, widths)?,
+        mode => fail .Unsupported { msg: "unsupported prism.hadamard.sign_mode ${mode}" },
+    }
+    .Some(Hadamard { block: block, signs: signs, dense: dense, gdn_v_grouped: had_flag(g, "gdn_v_grouped") })
+}
+
+priv fn push_width(mut widths: Vec<u64>, g: Gguf, n: str) fails { ConfigError } {
+    let t = g.tensors.lookup(n) ?? fail .Missing { msg: "missing tensor ${n}" }
+    widths.push(t.dims[0])
+}
+
+priv fn dedup_u64(v: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for x in v {
+        if out.len() == 0 || out[out.len() - 1] != x { out.push(x) }
+    }
+    out
+}
+
+priv fn explicit_signs(g: Gguf, widths: [u64]) -> Vec<Vec<f32>> fails { ConfigError } {
+    let sw: Vec<u64> = Vec.new()
+    for v in had_arr(g, "sign_widths") {
+        if v.as_u64() is .Some(n) { sw.push(n) }
+    }
+    let sv: Vec<f32> = Vec.new()
+    for v in had_arr(g, "sign_values") {
+        sv.push(match v {
+            .I8(x) => x.to_f32(),
+            .I16(x) => x.to_f32(),
+            .I32(x) => x.to_f32(),
+            .I64(x) => x.to_f32(),
+            _ => v.as_f32() ?? 0.0,
+        })
+    }
+    let total: u64 = 0
+    for w in sw { total = total + w }
+    let all_abs_one = true
+    for x in sv {
+        if std.f32.abs(x) != 1.0 { all_abs_one = false }
+    }
+    if total != sv.len() || !all_abs_one {
+        fail .Unsupported { msg: "prism.hadamard sign_widths / sign_values are inconsistent" }
+    }
+    let all: Vec<Vec<f32>> = Vec.new()
+    let at: u64 = 0
+    for w in sw {
+        all.push(sv.slice(at, at + w))
+        at = at + w
+    }
+    for w in widths {
+        let found = false
+        for s in all {
+            if s.len() == w { found = true }
+        }
+        if !found {
+            fail .Unsupported { msg: "prism.hadamard has no sign vector for one of the widths ${show_dims(widths)}" }
+        }
+    }
+    all
+}
+
+// Rust's `{:?}` formatting of a dims vector: "[64, 64]".
+priv fn show_dims(dims: [u64]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for d in dims { parts.push(std.text.show(d)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn meta_u64_or0(g: Gguf, arch_name: str, k: str) -> u64 {
+    if g.meta.lookup("${arch_name}.${k}") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}
+
+// The input of `ssm_out` (value heads in the tiled order of `nk` key
+// heads, `nv` value heads of `hd` values) becomes `H (s x)`, first
+// regrouped when the file says so.
+pub fn hadamard_rotate_ssm_out(h: Hadamard, mut x: Vec<f32>, nk: u64, nv: u64) fails { ConfigError } {
+    if hadamard_ssm_out_perm(h, x.len(), nk, nv) is .Some(p) {
+        let y = x.clone()
+        for o in 0..x.len() { x[o] = y[p[o].to_u64()] }
+    }
+    hadamard_rotate(h, mut x)?
 }
 
 // Where entry j of the regrouped `ssm_out` input comes from (absent: no
 // reorder). The tiled order has entry h + hd (k + nk r), the grouped one
 // h + hd (r + rep k).
-pub fn hadamard_ssm_out_perm(h: Hadamard, n: u64, nk: u64, nv: u64) -> [u32]? {
+pub fn hadamard_ssm_out_perm(h: Hadamard, n: u64, nk: u64, nv: u64) -> Option<Vec<u32>> {
     let rep = nv / nk
-    if !h.gdn_v_grouped || rep <= 1 { return none }
+    if !h.gdn_v_grouped || rep <= 1 { return .None }
     let hd = n / nv
-    (0..n).map(fn (j) {
+    let out: Vec<u32> = Vec.new()
+    for j in 0..n {
         let hh = j % hd
         let r = j / hd % rep
         let k = j / hd / rep
-        (hh + hd * (k + nk * r)) as u32
-    })
+        out.push((hh + hd * (k + nk * r)).to_u32())
+    }
+    .Some(out)
 }
 
-// The signs for an input of `n` values. Panics in the Rust oracle when no
-// sign vector of that width exists; kept as a failure here.
+// The signs for an input of `n` values. The oracle panics when no sign
+// vector of that width exists; this port fails instead (declared in the
+// header).
 pub fn hadamard_signs(h: Hadamard, n: u64) -> [f32] fails { ConfigError } {
-    h.signs.find(fn (s) { s.len() == n }) ?? fail ConfigError.Missing("no prism.hadamard signs for width ${n}")
+    for s in h.signs {
+        if s.len() == n { return s.view_of() }
+    }
+    fail .Missing { msg: "no prism.hadamard signs for width ${n}" }
 }
 
 // `x` becomes `H (s x)`, block by block.
-pub fn hadamard_rotate(h: Hadamard, x: mut [f32]) fails { ConfigError } {
+pub fn hadamard_rotate(h: Hadamard, mut x: Vec<f32>) fails { ConfigError } {
     let signs = hadamard_signs(h, x.len())?
-    for (v, s) in zip(mut x, signs) { v = v * s }
+    for i in 0..x.len() { x[i] = x[i] * signs[i] }
     fwht(mut x, h.block)
 }
 
-// `x` becomes `H x` per `block` values: the fast Walsh-Hadamard transform in
-// natural (Sylvester) order, where entry (r, c) of H is
+// `x` becomes `H x` per `block` values: the fast Walsh-Hadamard transform
+// in natural (Sylvester) order, where entry (r, c) of H is
 // (-1)^popcount(r & c) / sqrt(block).
-priv fn fwht(x: mut [f32], block: u64) {
-    let scale = 1.0 / (block as f32).sqrt()
-    for v in x.chunks_exact_mut(block) {
-        len = 1
-        while len < block {
-            for i in (0..block).step_by(2 * len) {
-                for j in i..i + len {
-                    let a = v[j]
-                    let c = v[j + len]
-                    v[j] = a + c
-                    v[j + len] = a - c
+priv fn fwht(mut x: Vec<f32>, block: u64) {
+    let scale = 1.0 / std.f32.sqrt(block.to_f32())
+    let base: u64 = 0
+    while base + block <= x.len() {
+        let span: u64 = 1
+        while span < block {
+            let i: u64 = 0
+            while i < block {
+                let j = i
+                while j < i + span {
+                    let a = x[base + j]
+                    let c = x[base + j + span]
+                    x[base + j] = a + c
+                    x[base + j + span] = a - c
+                    j = j + 1
                 }
+                i = i + 2 * span
             }
-            len = len * 2
+            span = span * 2
         }
-        for a in mut v { a = a * scale }
+        for j in 0..block { x[base + j] = x[base + j] * scale }
+        base = base + block
     }
 }
 
-pub fn hadamard_rotated(h: Hadamard, x: [f32]) -> [f32] fails { ConfigError } {
-    y = x.copy()
+pub fn hadamard_rotated(h: Hadamard, x: [f32]) -> Vec<f32> fails { ConfigError } {
+    let y: Vec<f32> = Vec.new()
+    for i in 0..x.len() { y.push(x[i]) }
     hadamard_rotate(h, mut y)?
     y
 }
 
-// The inverse of rotate: H is its own inverse, so `x` becomes `s (H x)`.
-pub fn hadamard_unrotate(h: Hadamard, x: mut [f32]) fails { ConfigError } {
+// The inverse of `rotate`: H is its own inverse, so `x` becomes `s (H x)`.
+pub fn hadamard_unrotate(h: Hadamard, mut x: Vec<f32>) fails { ConfigError } {
     let signs = hadamard_signs(h, x.len())?
     fwht(mut x, h.block)
-    for (v, s) in zip(mut x, signs) { v = v * s }
+    for i in 0..x.len() { x[i] = x[i] * signs[i] }
 }
 
-test "hadamard rotation is the matrix product" {
-    let h = Hadamard { block: 8, signs: [(0..16).map(fn (i) { if i % 3 == 0 { -1.0 } else { 1.0 } })], dense: true, gdn_v_grouped: true }
-    let x: [f32] = (0..16).map(fn (i) { (i * i) as f32 - 20.0 })
-    let y = hadamard_rotated(h, x)?
-    for r in 0..16 {
-        want: f32 = (0..8).map(fn (c) {
-            let i = r / 8 * 8 + c
-            let sign = if ((r % 8) & c).count_ones() % 2 == 1 { -1.0 } else { 1.0 }
-            sign * hadamard_signs(h, 16)[i] * x[i]
-        }).sum() / 8.0.sqrt()
-        assert (y[r] - want).abs() < 1e-4
-    }
-    back = y
-    hadamard_unrotate(h, mut back)?
-    assert back.zip(x).all(fn (a, b) { (a - b).abs() < 1e-4 })
-}
-
-test "hadamard ssm out regroups the value heads" {
-    // 2 key heads, 4 value heads of 2 values: tiled order is
-    // (k, r) = (0,0) (1,0) (0,1) (1,1), grouped (0,0) (0,1) (1,0) (1,1).
-    let h = Hadamard { block: 8, signs: [[1.0; 8]], dense: true, gdn_v_grouped: true }
-    assert hadamard_ssm_out_perm(h, 8, 2, 4) == [0, 1, 4, 5, 2, 3, 6, 7]
-    assert hadamard_ssm_out_perm(h, 8, 4, 4).is_none()
-}
-
-// NOTE: the Rust oracle's third Hadamard test
-// (hadamard_dense_draft_block_is_plain) builds synthetic GGUF files on disk
-// and exercises from_gguf; it is not ported because from_gguf is elided in
-// this Phase 1 file (see header).
+// ---------------------------------------------------------------------------
+// ModelConfig (the oracle's `ModelConfig` in src/config.rs).
+// ---------------------------------------------------------------------------
 
 pub struct ModelConfig {
-    pub mellum_rope: MellumRope?,
+    pub mellum_rope: Option<MellumRope>,
     pub arch: str,
     pub n_layer: u64,
     pub n_nextn: u64,
@@ -256,8 +502,9 @@ pub struct ModelConfig {
     pub n_head_kv: u64,
     pub head_dim: u64,
     pub n_rot: u64,
-    // Qwen3-VL/3.5 M-RoPE section sizes (sum = n_rot/2); absent uses 1-D RoPE.
-    pub mrope_sections: [u64; 4]?,
+    // Qwen3-VL/3.5 M-RoPE section sizes (sum = `n_rot/2`); absent uses 1-D
+    // RoPE.
+    pub mrope_sections: Option<[u64; 4]>,
     pub rope_base: f32,
     pub eps: f32,
     pub n_vocab: u64,
@@ -276,15 +523,16 @@ pub struct ModelConfig {
     pub router_sigmoid: bool,
     // The rotation of the routed experts' inputs (Gyro files), if the file
     // asks for one.
-    pub hadamard: Hadamard?,
+    pub hadamard: Option<Hadamard>,
     // Sliding-window width for the layers flagged in `swa` (0 = all layers
     // are dense).
     pub n_swa: u64,
     // Per-layer sliding-window attention (Flint). Empty for architectures
     // without it.
-    pub swa: [bool],
-    // Per-layer RoPE; Flint's full-attention layers use no positional encoding.
-    pub rope_layer: [bool],
+    pub swa: Vec<bool>,
+    // Per-layer RoPE; Flint's full-attention layers use no positional
+    // encoding.
+    pub rope_layer: Vec<bool>,
     // Per-head learned attention sinks (`blk.N.attn_sinks.weight`).
     pub attn_sinks: bool,
     // DeltaNet sizes, 0 without DeltaNet layers.
@@ -297,14 +545,14 @@ pub struct ModelConfig {
     // 0 = plain residual).
     pub hc_n: u64,
     pub hc_rank: u64,
-    // SenseNova-Loop manifold-constrained hyper-connection (mHC) stream count
-    // (0 = none) and per-layer phase flags (0 = plain, 1 = enter, 4 = carry,
-    // 2 = leave, 3 = enter+leave).
+    // SenseNova-Loop manifold-constrained hyper-connection (mHC) stream
+    // count (0 = none) and per-layer phase flags (`0` = plain, `1` =
+    // enter, `4` = carry, `2` = leave, `3` = enter+leave).
     pub mhc_streams: u64,
-    pub mhc_layer_kinds: [u8],
+    pub mhc_layer_kinds: Vec<u8>,
     // Physical weight layer index for each virtual execution layer
-    // 0..n_layer (phys_layer[il] == il unless looped).
-    pub phys_layer: [u64],
+    // `0..n_layer` (`phys_layer[il] == il` unless looped).
+    pub phys_layer: Vec<u64>,
     // Per-layer (n-gram) embedding width (qwen4exp; 0 = none).
     pub n_embd_ple: u64,
     // QSA sparse attention indexer (qwen4exp): heads, head size, and the
@@ -313,37 +561,47 @@ pub struct ModelConfig {
     pub idx_head_dim: u64,
     pub idx_top_k: u64,
     // Mixer of each main layer (MTP layers are attention).
-    pub layers: [LayerKind],
+    pub layers: Vec<LayerKind>,
     pub q_gate: bool,
     pub k_interleave: bool,
-    pub aliases: [(str, str)],
-    pub eagle3: Eagle3Config?,
-    pub dflash: DFlashConfig?,
+    pub aliases: Vec<(str, str)>,
+    pub eagle3: Option<Eagle3Config>,
+    pub dflash: Option<DFlashConfig>,
 }
 
-// Architectures with their own forward and server outside ModelConfig
-// (src/main.rs dispatches on them). Names are the Rust oracle's constants:
-// cascade::ARCH, hy4::ARCH, kolibri::ARCH, gigachat4::ARCH, inkling2::ARCH,
-// inkling2::ARCH_RUNS, raon::ARCH, nemochonk::ARCH, muse_glimmer::ARCH.
+// Architectures with their own forward and server outside `ModelConfig`
+// (`src/main.rs` dispatches on them). The values are the oracle's ARCH
+// constants (see the header's correction note).
 pub const OWN_ARCHS: [str; 12] = [
-    "cascade", "gemma4", "glm5-next", "deepseek41", "hy4", "kolibri",
-    "gigachat4", "inkling2", "inkling2-runs", "raon", "nemochonk",
-    "muse-glimmer",
+    "nemotron_h_moe", "gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1",
+    "gigachat4", "inkling2_loop", "inkling2", "raon1", "nemochonk", "muse-glimmer",
 ]
 
-// Whether serve / chat / generate can load a model with this
-// general.architecture. (spark::ARCH and spark::ARCH11 are also accepted.)
-pub fn is_supported_arch(name: str) -> bool {
-    arch(name).is_some() || OWN_ARCHS.contains(name) || name == "spark" || name == "spark11"
+// spark::ARCH and spark::ARCH11.
+priv const SPARK_ARCH: str = "kazet"
+priv const SPARK_ARCH11: str = "spark11"
+
+priv fn own_arch_contains(name: str) -> bool {
+    for a in OWN_ARCHS {
+        if a == name { return true }
+    }
+    false
 }
 
-// Whether name is supported for GPU execution (currently all supported
+// Whether `serve` / `chat` / `generate` can load a model with this
+// `general.architecture`.
+pub fn is_supported_arch(name: str) -> bool {
+    arch(name).is_some() || own_arch_contains(name) || name == SPARK_ARCH || name == SPARK_ARCH11
+}
+
+// Whether `name` is supported for GPU execution (currently all supported
 // architectures except CPU-only Mellum).
 pub fn supports_gpu_arch(name: str) -> bool {
-    is_supported_arch(name) && name != "mellum"
+    is_supported_arch(name) && name != MELLUM_ARCH
 }
 
-// Whether name is supported for the requested execution mode.
+// Whether `name` is supported for the requested execution mode
+// (`gpu == true` requires GPU support).
 pub fn is_supported_arch_for(name: str, gpu: bool) -> bool {
     if gpu { supports_gpu_arch(name) } else { is_supported_arch(name) }
 }
@@ -355,156 +613,721 @@ pub fn config_supports_gpu(c: ModelConfig) -> bool {
     c.mellum_rope.is_none() && supports_gpu_arch(c.arch)
 }
 
-// Reject GPU execution for CPU-only architectures with an actionable error.
+// Reject GPU execution for CPU-only architectures with an actionable
+// error.
 pub fn config_ensure_gpu_supported(c: ModelConfig) -> () fails { ConfigError } {
     if !config_supports_gpu(c) {
-        fail ConfigError.Unsupported("Mellum requires CPU execution (omit --gpu) until GPU YaRN is supported")
+        fail .Unsupported { msg: "Mellum requires CPU execution (omit --gpu) until GPU YaRN is supported" }
     }
 }
 
-// Layer il uses the MoE FFN (dense-lead architectures start with n_dense
-// dense layers).
+// Layer `il` uses the MoE FFN (dense-lead architectures start with
+// `n_dense` dense layers).
 pub fn config_is_moe_layer(c: ModelConfig, il: u64) -> bool {
     c.n_expert > 0 && il >= c.n_dense
 }
 
 // DeltaNet value head size (0 without DeltaNet layers).
-pub fn config_ssm_dv(c: ModelConfig) -> u64 { c.ssm_d_inner / max(c.ssm_dt_rank, 1) }
+pub fn config_ssm_dv(c: ModelConfig) -> u64 {
+    c.ssm_d_inner / if c.ssm_dt_rank > 1 { c.ssm_dt_rank } else { 1 }
+}
 
-// ModelConfig.from_gguf — the metadata read path, ported field by field.
-// The MiniCPM5 tensor-shape loop, the mHC derivation and the phys_layer
-// loop reconstruction are ELIDED in this Phase 1 port (see header); where
-// they are elided the identity/default value is used and marked ELIDED.
+// ---------------------------------------------------------------------------
+// ModelConfig.from_gguf (the oracle's `ModelConfig::from_gguf`).
+// ---------------------------------------------------------------------------
+
+priv fn cfg_opt(g: Gguf, arch_name: str, k: str) -> u64 {
+    meta_u64_or0(g, arch_name, k)
+}
+
+priv fn cfg_req(g: Gguf, arch_name: str, k: str) -> u64 fails { ConfigError } {
+    let key = "${arch_name}.${k}"
+    if g.meta.lookup(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Missing { msg: "${key}: not an integer" } }
+    } else {
+        fail .Missing { msg: "missing GGUF key ${key}" }
+    }
+}
+
+priv fn cfg_f(g: Gguf, arch_name: str, k: str) -> Option<f32> {
+    if g.meta.lookup("${arch_name}.${k}") is .Some(v) { v.as_f32() } else { .None }
+}
+
+// The oracle's `flags` closure: a per-layer boolean metadata array, at
+// least n_layer entries, Booleans read directly and anything else by
+// as_u64 != 0.
+priv fn cfg_flags(g: Gguf, arch_name: str, k: str, n_layer: u64) -> Option<Vec<bool>> fails { ConfigError } {
+    let key = "${arch_name}.${k}"
+    let v = g.meta.lookup(key) ?? return .None
+    let a = if v.as_arr() is .Some(arr) { arr } else { fail .Missing { msg: "${key}: not an array" } }
+    if a.len() < n_layer {
+        fail .Unsupported { msg: "${key} has ${a.len()} entries for ${n_layer} layers" }
+    }
+    let out: Vec<bool> = Vec.new()
+    for i in 0..n_layer {
+        out.push(match a[i] {
+            .Bool(b) => b,
+            _ => (a[i].as_u64() ?? 0) != 0,
+        })
+    }
+    .Some(out)
+}
+
+priv fn cfg_has_blk(g: Gguf, il: u64) -> bool {
+    g.tensors.contains("blk.${il}.attn_norm.weight") || g.tensors.contains("blk.${il}.hc_attn_norm.weight")
+}
+
 pub fn model_config_from_gguf(g: Gguf) -> ModelConfig fails { ConfigError } {
-    let arch_name = g.get_str("general.architecture")?
-    let a = arch(arch_name) ?? {
-        if OWN_ARCHS.contains(arch_name) {
-            fail ConfigError.Unsupported("'${arch_name}' models run with chat, generate, bench and serve only")
+    let arch_value = g.meta.lookup("general.architecture") ?? fail .Missing { msg: "missing GGUF key general.architecture" }
+    let arch_str = arch_value.as_str() ?? fail .Missing { msg: "general.architecture" }
+    let a = arch(arch_str) ?? {
+        if own_arch_contains(arch_str) {
+            fail .Unsupported { msg: "'${arch_str}' models run with chat, generate, bench and serve only" }
         }
-        fail ConfigError.Unsupported("unsupported architecture '${arch_name}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, mellum, sensenova_loop, minicpm5_moe)")
+        fail .Unsupported { msg: "unsupported architecture '${arch_str}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, mellum, sensenova_loop, minicpm5_moe)" }
     }
-    let opt = fn (k: str) -> u64 { g.meta_u64("${arch_name}.${k}") ?? 0 }
-    let req = fn (k: str) -> u64 fails { ConfigError } {
-        g.meta_u64("${arch_name}.${k}") ?? fail ConfigError.Missing("${arch_name}.${k}: not an integer")
+    let mellum_rope: Option<MellumRope> = if arch_str == MELLUM_ARCH {
+        .Some(mellum_validate_and_parse(g)?)
+    } else {
+        .None
     }
-    let f = fn (k: str) -> f32? { g.meta_f32("${arch_name}.${k}") }
-
-    let n_nextn = opt("nextn_predict_layers")
-    let n_layer = req("block_count")? - n_nextn
-
-    // Layer mixers: explicit recurrent flags win; hybrid architectures put
-    // full attention every `full_attention_interval` layers (default 4).
-    rec = g.meta_bool_array("${arch_name}.attention.recurrent_layers")
-    layers: [LayerKind] = match rec {
-        some(flags) => flags[..n_layer].map(fn (r) { if r { LayerKind.Delta } else { LayerKind.Attn } }),
-        none => if a.hybrid {
-            let every = match opt("full_attention_interval") { 0 => 4, v => v }
-            (0..n_layer).map(fn (il) { if (il + 1) % every == 0 { LayerKind.Attn } else { LayerKind.Delta } })
-        } else {
-            [LayerKind.Attn; n_layer]
-        },
+    let n_nextn = cfg_opt(g, arch_str, "nextn_predict_layers")
+    let n_layer = cfg_req(g, arch_str, "block_count")? - n_nextn
+    let layers: Vec<LayerKind> = if cfg_flags(g, arch_str, "attention.recurrent_layers", n_layer)? is .Some(rec) {
+        let out: Vec<LayerKind> = Vec.new()
+        for r in rec { out.push(if r { .Delta } else { .Attn }) }
+        out
+    } else if a.hybrid {
+        let every0 = cfg_opt(g, arch_str, "full_attention_interval")
+        let every = if every0 == 0 { 4 } else { every0 }
+        let out: Vec<LayerKind> = Vec.new()
+        for il in 0..n_layer { out.push(if (il + 1) % every == 0 { .Attn } else { .Delta }) }
+        out
+    } else {
+        Vec.filled(n_layer, .Attn)
     }
-    let has_delta = layers.contains(LayerKind.Delta)
-    let ssm = fn (k: str) -> u64 fails { ConfigError } { if has_delta { req(k)? } else { opt(k) } }
-
-    let n_embd = req("embedding_length")?
-    let n_head = req("attention.head_count")?
-    let head_dim = match opt("attention.key_length") { 0 => n_embd / n_head, v => v }
-    let n_expert = opt("expert_count")
-    if n_expert > 512 { fail ConfigError.Unsupported("${n_expert} experts (at most 512 supported)") }
-    let n_dense = opt("leading_dense_block_count")
-    if n_dense > n_layer { fail ConfigError.Unsupported("${n_dense} leading dense blocks for ${n_layer} layers") }
-    // ELIDED: MiniCPM5 per-layer tensor-shape validation (Rust oracle,
-    // src/config.rs). The headline MiniCPM5 gates are kept:
-    if arch_name == "minicpm5_moe" {
-        if opt("expert_gating_func") != 2 { fail ConfigError.Unsupported("MiniCPM5 requires sigmoid expert gating") }
-        if !(n_expert > 0 && opt("expert_used_count") > 0) { fail ConfigError.Unsupported("MiniCPM5 requires routed experts") }
+    let has_delta = layers.contains(.Delta)
+    let n_embd = cfg_req(g, arch_str, "embedding_length")?
+    let n_head = cfg_req(g, arch_str, "attention.head_count")?
+    let head_dim = if cfg_opt(g, arch_str, "attention.key_length") == 0 { n_embd / n_head } else { cfg_opt(g, arch_str, "attention.key_length") }
+    let n_expert = cfg_opt(g, arch_str, "expert_count")
+    if n_expert > 512 {
+        fail .Unsupported { msg: "${n_expert} experts (at most 512 supported)" }
     }
-    let mhc_streams = opt("mhc.streams")
+    let n_dense = cfg_opt(g, arch_str, "leading_dense_block_count")
+    if n_dense > n_layer {
+        fail .Unsupported { msg: "${n_dense} leading dense blocks for ${n_layer} layers" }
+    }
+    if arch_str == "minicpm5_moe" {
+        minicpm5_validate(g, arch_str, n_layer, n_dense, n_embd, n_head, head_dim, n_expert)?
+    }
+    let mhc_streams = cfg_opt(g, arch_str, "mhc.streams")
+    let loop_start = cfg_opt(g, arch_str, "loop.start")
+    let loop_end = cfg_opt(g, arch_str, "loop.end")
+    let loop_count0 = cfg_opt(g, arch_str, "loop.count")
+    let loop_count = if loop_count0 > 1 { loop_count0 } else { 1 }
+    let mhc_layer_kinds: Vec<u8> = derive_mhc_layer_kinds(g, arch_str, n_layer, mhc_streams, loop_count)
     if !(mhc_streams == 0 || mhc_streams == 2 || mhc_streams == 4) {
-        fail ConfigError.Unsupported("unsupported mhc.streams ${mhc_streams} (expected 2 or 4)")
+        fail .Unsupported { msg: "unsupported mhc.streams ${mhc_streams} (expected 2 or 4)" }
     }
-    // ELIDED: mHC layer-kind derivation and phys_layer loop reconstruction.
-    let mhc_layer_kinds: [u8] = g.meta_u64_array("${arch_name}.mhc.layer_kinds") ?? []
-    let phys_layer: [u64] = (0..n_layer).map(fn (il) { il })
-
-    let swa = g.meta_bool_array("${arch_name}.attention.sliding_window_pattern") ?? [false; n_layer]
-    let rope_layer = g.meta_bool_array("${arch_name}.attention.rope_pattern") ?? [true; n_layer]
-    let n_swa = opt("attention.sliding_window")
+    let phys_layer: Vec<u64> = derive_phys_layer(g, n_layer, mhc_layer_kinds, loop_start, loop_end)
+    let swa: Vec<bool> = cfg_flags(g, arch_str, "attention.sliding_window_pattern", n_layer)? ?? Vec.filled(n_layer, false)
+    let rope_layer: Vec<bool> = cfg_flags(g, arch_str, "attention.rope_pattern", n_layer)? ?? Vec.filled(n_layer, true)
+    let n_swa = cfg_opt(g, arch_str, "attention.sliding_window")
     if swa.contains(true) && n_swa == 0 {
-        fail ConfigError.Unsupported("sliding-window layers without attention.sliding_window")
+        fail .Unsupported { msg: "sliding-window layers without attention.sliding_window" }
     }
-    let emb = g.tensor("token_embd.weight") ?? fail ConfigError.Missing("missing tensor token_embd.weight")
-
-    c = ModelConfig {
-        mellum_rope: none, // ELIDED: mellum::validate_and_parse
-        arch: arch_name,
+    let emb = g.tensors.lookup("token_embd.weight") ?? fail .Missing { msg: "missing tensor token_embd.weight" }
+    let c = ModelConfig {
+        mellum_rope: mellum_rope,
+        arch: arch_str.clone(),
         n_layer: n_layer,
         n_nextn: n_nextn,
         n_embd: n_embd,
         n_head: n_head,
-        n_head_kv: req("attention.head_count_kv")?,
+        n_head_kv: cfg_req(g, arch_str, "attention.head_count_kv")?,
         head_dim: head_dim,
-        n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
-        mrope_sections: g.meta_u64_array4("${arch_name}.rope.dimension_sections"),
-        rope_base: f("rope.freq_base") ?? 10000.0,
-        eps: f("attention.layer_norm_rms_epsilon") ?? fail ConfigError.Missing("missing rms epsilon"),
+        n_rot: if cfg_opt(g, arch_str, "rope.dimension_count") == 0 { head_dim } else { cfg_opt(g, arch_str, "rope.dimension_count") },
+        mrope_sections: mrope_sections(g, arch_str),
+        rope_base: cfg_f(g, arch_str, "rope.freq_base") ?? 10000.0,
+        eps: cfg_f(g, arch_str, "attention.layer_norm_rms_epsilon") ?? fail .Missing { msg: "missing rms epsilon" },
         n_vocab: emb.dims[1],
-        n_ff: opt("feed_forward_length"),
+        n_ff: cfg_opt(g, arch_str, "feed_forward_length"),
         n_expert: n_expert,
-        n_expert_used: opt("expert_used_count"),
-        n_ff_exp: opt("expert_feed_forward_length"),
-        n_ff_shexp: if arch_name == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
+        n_expert_used: cfg_opt(g, arch_str, "expert_used_count"),
+        n_ff_exp: cfg_opt(g, arch_str, "expert_feed_forward_length"),
+        n_ff_shexp: if arch_str == "minicpm5_moe" {
+            cfg_opt(g, arch_str, "expert_feed_forward_length") * cfg_opt(g, arch_str, "expert_shared_count")
+        } else {
+            cfg_opt(g, arch_str, "expert_shared_feed_forward_length")
+        },
         n_dense: n_dense,
-        expert_weights_scale: f("expert_weights_scale") ?? 0.0,
-        router_sigmoid: (arch_name == "flint" || arch_name == "minicpm5_moe") && opt("expert_gating_func") == 2,
+        expert_weights_scale: cfg_f(g, arch_str, "expert_weights_scale") ?? 0.0,
+        router_sigmoid: (arch_str == "flint" || arch_str == "minicpm5_moe") && cfg_opt(g, arch_str, "expert_gating_func") == 2,
         hadamard: hadamard_from_gguf(g)?,
         n_swa: n_swa,
         swa: swa,
         rope_layer: rope_layer,
-        attn_sinks: g.has_tensor("blk.0.attn_sinks.weight"),
-        ssm_d_inner: ssm("ssm.inner_size")?,
-        ssm_d_state: ssm("ssm.state_size")?,
-        ssm_n_group: ssm("ssm.group_count")?,
-        ssm_dt_rank: ssm("ssm.time_step_rank")?,
-        ssm_conv: ssm("ssm.conv_kernel")?,
-        hc_n: opt("hyper_connection.count"),
-        hc_rank: opt("hyper_connection.low_rank"),
+        attn_sinks: g.tensors.contains("blk.0.attn_sinks.weight"),
+        ssm_d_inner: cfg_ssm(g, arch_str, "ssm.inner_size", has_delta)?,
+        ssm_d_state: cfg_ssm(g, arch_str, "ssm.state_size", has_delta)?,
+        ssm_n_group: cfg_ssm(g, arch_str, "ssm.group_count", has_delta)?,
+        ssm_dt_rank: cfg_ssm(g, arch_str, "ssm.time_step_rank", has_delta)?,
+        ssm_conv: cfg_ssm(g, arch_str, "ssm.conv_kernel", has_delta)?,
+        hc_n: cfg_opt(g, arch_str, "hyper_connection.count"),
+        hc_rank: cfg_opt(g, arch_str, "hyper_connection.low_rank"),
         mhc_streams: mhc_streams,
         mhc_layer_kinds: mhc_layer_kinds,
         phys_layer: phys_layer,
-        n_embd_ple: opt("embedding_length_per_layer_input"),
-        idx_n_head: opt("attention.indexer.head_count"),
-        idx_head_dim: opt("attention.indexer.key_length"),
-        idx_top_k: opt("attention.indexer.top_k"),
+        n_embd_ple: cfg_opt(g, arch_str, "embedding_length_per_layer_input"),
+        idx_n_head: cfg_opt(g, arch_str, "attention.indexer.head_count"),
+        idx_head_dim: cfg_opt(g, arch_str, "attention.indexer.key_length"),
+        idx_top_k: cfg_opt(g, arch_str, "attention.indexer.top_k"),
         layers: layers,
         q_gate: a.q_gate,
         k_interleave: a.k_interleave,
         aliases: a.aliases,
-        eagle3: none,
-        dflash: none,
+        eagle3: .None,
+        dflash: .None,
     }
+    if c.mellum_rope.is_some() { mellum_validate_config(c, has_delta)? }
     // Kernels divide by these and index value heads by nv / nk key heads.
     let nk = c.ssm_n_group
     let nv = c.ssm_dt_rank
     if has_delta && !(nk > 0 && nv > 0 && nv % nk == 0 && c.ssm_d_inner % nv == 0) {
-        fail ConfigError.Unsupported("bad ssm dims: group_count ${nk}, time_step_rank ${nv}, inner_size ${c.ssm_d_inner}")
+        fail .Unsupported { msg: "bad ssm dims: group_count ${nk}, time_step_rank ${nv}, inner_size ${c.ssm_d_inner}" }
     }
     c
 }
 
+priv fn cfg_ssm(g: Gguf, arch_name: str, k: str, has_delta: bool) -> u64 fails { ConfigError } {
+    if has_delta { cfg_req(g, arch_name, k)? } else { cfg_opt(g, arch_name, k) }
+}
+
+priv fn mrope_sections(g: Gguf, arch_name: str) -> Option<[u64; 4]> {
+    let v = g.meta.lookup("${arch_name}.rope.dimension_sections") ?? return .None
+    let a = v.as_arr() ?? return .None
+    if a.len() < 4 { return .None }
+    let s: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..4 {
+        s[i] = a[i].as_u64() ?? return .None
+    }
+    .Some(s)
+}
+
+// The MiniCPM5 gates of from_gguf: the headline metadata gates and the
+// per-layer tensor-shape loop (Phase 1 elided the loop; it is ported
+// here).
+priv fn minicpm5_validate(g: Gguf, arch_name: str, n_layer: u64, n_dense: u64, n_embd: u64, n_head: u64, head_dim: u64, n_expert: u64) fails { ConfigError } {
+    if cfg_opt(g, arch_name, "expert_gating_func") != 2 {
+        fail .Unsupported { msg: "MiniCPM5 requires sigmoid expert gating" }
+    }
+    let used = cfg_opt(g, arch_name, "expert_used_count")
+    if !(n_expert > 0 && used > 0) {
+        fail .Unsupported { msg: "MiniCPM5 requires routed experts" }
+    }
+    let cap = if n_expert < 32 { n_expert } else { 32 }
+    if used > cap {
+        fail .Unsupported { msg: "MiniCPM5 selects ${used} experts per token, at most ${cap} supported" }
+    }
+    let norm: Option<u64> = if g.meta.lookup("${arch_name}.expert_weights_norm") is .Some(v) { v.as_u64() } else { .None }
+    if norm != .Some(1) {
+        fail .Unsupported { msg: "MiniCPM5 requires normalized expert weights" }
+    }
+    let vlen = cfg_opt(g, arch_name, "attention.value_length")
+    if !(vlen == 0 || vlen == head_dim) {
+        fail .Unsupported { msg: "MiniCPM5 requires equal key and value head sizes" }
+    }
+    if n_head > 0 && head_dim > std.u64.MAX / n_head {
+        fail .Unsupported { msg: "MiniCPM5 attention gate width overflow" }
+    }
+    let gate_width = n_head * head_dim
+    for il in 0..n_layer {
+        let gate = g.tensors.lookup("blk.${il}.attn_gate.weight")
+            ?? fail .Missing { msg: "MiniCPM5 layer ${il} lacks its attention gate" }
+        if !(gate.dims.len() == 2 && gate.dims[0] == n_embd && gate.dims[1] == gate_width) {
+            fail .Unsupported { msg: "MiniCPM5 layer ${il} attention gate has shape ${show_dims(gate.dims)}, expected [${n_embd}, ${gate_width}]" }
+        }
+        if il >= n_dense {
+            let router = g.tensors.lookup("blk.${il}.ffn_gate_inp.weight")
+                ?? fail .Missing { msg: "MiniCPM5 layer ${il} lacks its expert router" }
+            if !(router.dims.len() == 2 && router.dims[0] == n_embd && router.dims[1] == n_expert) {
+                fail .Unsupported { msg: "MiniCPM5 layer ${il} expert router has shape ${show_dims(router.dims)}, expected [${n_embd}, ${n_expert}]" }
+            }
+            let bias = g.tensors.lookup("blk.${il}.exp_probs_b.bias")
+                ?? fail .Missing { msg: "MiniCPM5 layer ${il} lacks its expert selection bias" }
+            if !(bias.dims.len() == 1 && bias.dims[0] == n_expert) {
+                fail .Unsupported { msg: "MiniCPM5 layer ${il} expert selection bias has shape ${show_dims(bias.dims)}, expected [${n_expert}]" }
+            }
+            // The oracle checks GgmlType::from_u32(bias.ty) is F32 | F16;
+            // the raw GGUF ids for F32 / F16 are 0 / 1 (see the header
+            // note).
+            if !(bias.ty == 0 || bias.ty == 1) {
+                fail .Unsupported { msg: "MiniCPM5 layer ${il} expert selection bias must be F32 or F16" }
+            }
+        }
+    }
+}
+
+// The SenseNova-Loop mHC layer-kind derivation of from_gguf.
+priv fn derive_mhc_layer_kinds(g: Gguf, arch_name: str, n_layer: u64, mhc_streams: u64, loop_count: u64) -> Vec<u8> {
+    if g.meta.lookup("${arch_name}.mhc.layer_kinds") is .Some(v) {
+        if v.as_arr() is .Some(arr) {
+            if arr.len() >= n_layer {
+                let out: Vec<u8> = Vec.new()
+                for i in 0..n_layer { out.push((arr[i].as_u64() ?? 0).to_u8()) }
+                return out
+            }
+        }
+    }
+    if mhc_streams > 0 && cfg_opt(g, arch_name, "mhc.end") > cfg_opt(g, arch_name, "mhc.start") {
+        let ms = cfg_opt(g, arch_name, "mhc.start")
+        let me = cfg_opt(g, arch_name, "mhc.end")
+        let total0 = ms + (me - ms) * loop_count
+        let total_mhc = if total0 < n_layer { total0 } else { n_layer }
+        let out: Vec<u8> = Vec.new()
+        for il in 0..n_layer {
+            out.push(if il < ms || il >= total_mhc {
+                0
+            } else if il == ms {
+                1
+            } else if il + 1 == total_mhc {
+                2
+            } else {
+                4
+            })
+        }
+        return out
+    }
+    Vec.new()
+}
+
+// The looped-layer phys_layer reconstruction of from_gguf.
+priv fn derive_phys_layer(g: Gguf, n_layer: u64, mhc_layer_kinds: [u8], loop_start: u64, loop_end: u64) -> Vec<u64> {
+    let loop_span: Option<(u64, u64)> = if loop_end > loop_start {
+        .Some((loop_start, loop_end))
+    } else if mhc_layer_kinds.len() > 0 {
+        let s_at: Option<u64> = first_kind_with(mhc_layer_kinds, 1)
+        let span: Option<(u64, u64)> = .None
+        if s_at is .Some(st) {
+            let e_off = first_kind_with(mhc_layer_kinds[st..], 2)
+            if e_off is .Some(off) {
+                let en = st + off + 1
+                if en > st { span = .Some((st, en)) }
+            }
+        }
+        span
+    } else {
+        .None
+    }
+    let first_missing: Option<u64> = .None
+    for il in 0..n_layer {
+        if !cfg_has_blk(g, il) {
+            first_missing = .Some(il)
+            break
+        }
+    }
+    let out: Vec<u64> = Vec.new()
+    for il in 0..n_layer {
+        out.push(if cfg_has_blk(g, il) {
+            il
+        } else if loop_span is .Some(sp) {
+            sp.0 + (if il >= sp.0 { il - sp.0 } else { 0 }) % (sp.1 - sp.0)
+        } else if first_missing is .Some(fm) {
+            if fm > 0 {
+                let miss_end0 = first_blk_from(g, fm, n_layer)
+                let miss_end = if miss_end0 is .Some(j) { j } else { n_layer }
+                let span0 = miss_end - fm
+                let span = if span0 < fm { span0 } else { fm }
+                let span = if span > 1 { span } else { 1 }
+                (fm - span) + (il - fm) % span
+            } else {
+                il
+            }
+        } else {
+            il
+        })
+    }
+    out
+}
+
+priv fn first_kind_with(kinds: [u8], bit: u8) -> Option<u64> {
+    for i in 0..kinds.len() {
+        if kinds[i] & bit != 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn first_blk_from(g: Gguf, from: u64, n_layer: u64) -> Option<u64> {
+    for j in from..n_layer {
+        if cfg_has_blk(g, j) { return .Some(j) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Mellum validation, ported from src/mellum/config.rs (139 lines):
+// Mellum 2 / 2.1 GGUF metadata, tensor layout, and YaRN configuration
+// validation. This is the `mellum::validate_and_parse` /
+// `mellum::validate_config` pair that ModelConfig.from_gguf calls.
+// ---------------------------------------------------------------------------
+
+pub const MELLUM_ARCH: str = "mellum"
+
+// Mellum uses plain NeoX RoPE on local sliding-window layers and YaRN on
+// full-attention layers.
+@derive(Copy, Eq, Show)
+pub struct MellumRope {
+    pub local_base: f32,
+    pub factor: f32,
+    pub original_context: u64,
+    pub context: u64,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub attention_factor: f32,
+}
+
+priv fn mellum_dimension(g: Gguf, key: str) -> u64 fails { ConfigError } {
+    let k = "${MELLUM_ARCH}.${key}"
+    let value = g.meta.lookup(k) ?? fail .Missing { msg: "missing GGUF key ${k}" }
+    if value is .Bool(_) {
+        fail .Unsupported { msg: "${k}: expected an integer" }
+    }
+    if value.as_u64() is .Some(v) {
+        if v > 0 { v } else { fail .Unsupported { msg: "${k}: expected a positive dimension" } }
+    } else {
+        fail .Unsupported { msg: "${k}: expected a positive dimension" }
+    }
+}
+
+priv fn mellum_real(g: Gguf, k: str) -> f32 fails { ConfigError } {
+    let value = g.meta.lookup(k) ?? fail .Missing { msg: "missing GGUF key ${k}" }
+    if value is .Bool(_) {
+        fail .Unsupported { msg: "${k}: expected a number" }
+    }
+    if value.as_f32() is .Some(v) {
+        if std.f32.is_finite(v) && v > 0.0 { v } else { fail .Unsupported { msg: "${k}: expected a finite positive value" } }
+    } else {
+        fail .Unsupported { msg: "${k}: expected a finite positive value" }
+    }
+}
+
+priv fn mellum_rope_parse(g: Gguf) -> MellumRope fails { ConfigError } {
+    let scaling: Option<str> = if g.meta.lookup("mellum.rope.scaling.type") is .Some(v) { v.as_str() } else { .None }
+    if scaling != .Some("yarn") {
+        fail .Unsupported { msg: "expected Mellum YaRN scaling" }
+    }
+    if !(mellum_real(g, "mellum.rope.freq_base")? > 1.0) {
+        fail .Unsupported { msg: "Mellum YaRN requires a frequency base above one" }
+    }
+    mellum_real(g, "mellum.attention.layer_norm_rms_epsilon")?
+    let rope = MellumRope {
+        local_base: mellum_real(g, "mellum.rope.freq_base_swa")?,
+        factor: mellum_real(g, "mellum.rope.scaling.factor")?,
+        original_context: mellum_dimension(g, "rope.scaling.original_context_length")?,
+        context: mellum_dimension(g, "context_length")?,
+        beta_fast: mellum_real(g, "mellum.rope.scaling.yarn_beta_fast")?,
+        beta_slow: mellum_real(g, "mellum.rope.scaling.yarn_beta_slow")?,
+        attention_factor: mellum_real(g, "mellum.rope.scaling.yarn_attn_factor")?,
+    }
+    if !(rope.factor >= 1.0 && rope.beta_fast > rope.beta_slow && rope.context >= rope.original_context) {
+        fail .Unsupported { msg: "invalid Mellum YaRN parameters" }
+    }
+    if g.meta.lookup("mellum.rope.scaling.yarn_log_multiplier") is .Some(mul) {
+        if mul is .Bool(_) {
+            fail .Unsupported { msg: "mellum.rope.scaling.yarn_log_multiplier: expected a number" }
+        }
+        let v = if mul.as_f32() is .Some(x) {
+            if std.f32.is_finite(x) { x } else { fail .Unsupported { msg: "mellum.rope.scaling.yarn_log_multiplier: expected a finite number" } }
+        } else {
+            fail .Unsupported { msg: "mellum.rope.scaling.yarn_log_multiplier: expected a finite number" }
+        }
+        if v != 0.0 {
+            fail .Unsupported { msg: "unsupported non-zero mellum.rope.scaling.yarn_log_multiplier (${v}): Mellum YaRN attention gain is already folded into mellum.rope.scaling.yarn_attn_factor" }
+        }
+    }
+    rope
+}
+
+priv fn mellum_check_tensor(g: Gguf, name: str, expected: [u64]) fails { ConfigError } {
+    let t = g.tensors.lookup(name) ?? fail .Missing { msg: "missing tensor ${name}" }
+    let same = t.dims.len() == expected.len() && dims_match(t.dims, expected)
+    if !same {
+        fail .Unsupported { msg: "${name}: expected ${show_dims(expected)}, got ${show_dims(t.dims)}" }
+    }
+}
+
+priv fn dims_match(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Validate metadata and tensor shapes before the shared parser infers
+// defaults or allocates layer vectors.
+priv fn mellum_layout(g: Gguf) -> () fails { ConfigError } {
+    let layers = mellum_dimension(g, "block_count")?
+    let pattern_value = g.meta.lookup("mellum.attention.sliding_window_pattern")
+        ?? fail .Missing { msg: "missing GGUF key mellum.attention.sliding_window_pattern" }
+    let pattern = if pattern_value.as_arr() is .Some(a) { a } else { fail .Missing { msg: "missing Mellum window array" } }
+    let pattern_ok = layers % 4 == 0 && pattern.len() == layers && pattern_matches(pattern)
+    if !pattern_ok {
+        fail .Unsupported { msg: "invalid Mellum sliding_window_pattern" }
+    }
+    mellum_dimension(g, "attention.sliding_window")?
+    let d = mellum_dimension(g, "embedding_length")?
+    let h = mellum_dimension(g, "attention.head_count")?
+    let kv = mellum_dimension(g, "attention.head_count_kv")?
+    let hd = mellum_dimension(g, "attention.key_length")?
+    if !(h % kv == 0 && hd % 2 == 0 && mellum_dimension(g, "attention.value_length")? == hd) {
+        fail .Unsupported { msg: "invalid Mellum GQA dimensions" }
+    }
+    if hd > 0 && h > std.u64.MAX / hd {
+        fail .Unsupported { msg: "Mellum query width overflow" }
+    }
+    let q = h * hd
+    let k = kv * hd
+    let e = mellum_dimension(g, "expert_count")?
+    let used = mellum_dimension(g, "expert_used_count")?
+    let ff = mellum_dimension(g, "expert_feed_forward_length")?
+    if !(used <= e && e <= 512) {
+        fail .Unsupported { msg: "invalid Mellum expert count or top-k" }
+    }
+    // Mellum 2 omits this key. Both generations normalize the selected
+    // softmax probabilities.
+    if g.meta.lookup("mellum.expert_weights_norm") is .Some(norm) {
+        if norm.as_u64() != .Some(1) {
+            fail .Unsupported { msg: "Mellum requires normalized expert weights" }
+        }
+    }
+    let fixed: [(str, u64); 6] = [
+        ("nextn_predict_layers", 0), ("leading_dense_block_count", 0), ("expert_shared_count", 0),
+        ("expert_shared_feed_forward_length", 0), ("expert_gating_func", 1), ("rope.dimension_count", hd),
+    ]
+    for f in fixed {
+        if g.meta.lookup("mellum.${f.0}") is .Some(v) {
+            if v.as_u64() != .Some(f.1) {
+                fail .Unsupported { msg: "unsupported mellum.${f.0}" }
+            }
+        }
+    }
+    let emb = g.tensors.lookup("token_embd.weight") ?? fail .Missing { msg: "invalid token_embd.weight" }
+    if emb.dims.len() < 2 || emb.dims[1] == 0 {
+        fail .Missing { msg: "invalid token_embd.weight" }
+    }
+    let vocab = emb.dims[1]
+    mellum_check_tensor(g, "token_embd.weight", [d, vocab])?
+    mellum_check_tensor(g, "output.weight", [d, vocab])?
+    mellum_check_tensor(g, "output_norm.weight", [d])?
+    for i in 0..layers {
+        mellum_check_tensor(g, "blk.${i}.attn_norm.weight", [d])?
+        mellum_check_tensor(g, "blk.${i}.ffn_norm.weight", [d])?
+        mellum_check_tensor(g, "blk.${i}.attn_q_norm.weight", [hd])?
+        mellum_check_tensor(g, "blk.${i}.attn_k_norm.weight", [hd])?
+        mellum_check_tensor(g, "blk.${i}.attn_q.weight", [d, q])?
+        mellum_check_tensor(g, "blk.${i}.attn_k.weight", [d, k])?
+        mellum_check_tensor(g, "blk.${i}.attn_v.weight", [d, k])?
+        mellum_check_tensor(g, "blk.${i}.attn_output.weight", [q, d])?
+        mellum_check_tensor(g, "blk.${i}.ffn_gate_inp.weight", [d, e])?
+        mellum_check_tensor(g, "blk.${i}.ffn_gate_exps.weight", [d, ff, e])?
+        mellum_check_tensor(g, "blk.${i}.ffn_up_exps.weight", [d, ff, e])?
+        mellum_check_tensor(g, "blk.${i}.ffn_down_exps.weight", [ff, d, e])?
+    }
+}
+
+priv fn pattern_matches(pattern: [Value]) -> bool {
+    for i in 0..pattern.len() {
+        let want: u64 = if i % 4 != 3 { 1 } else { 0 }
+        if pattern[i].as_u64() != .Some(want) { return false }
+    }
+    true
+}
+
+// Validate Mellum GGUF metadata and tensor layout, returning the parsed
+// RoPE/YaRN parameters.
+pub fn mellum_validate_and_parse(g: Gguf) -> MellumRope fails { ConfigError } {
+    mellum_layout(g)?
+    mellum_rope_parse(g)?
+}
+
+// Post-parse sanity check on the assembled `ModelConfig` for Mellum.
+pub fn mellum_validate_config(c: ModelConfig, has_delta: bool) -> () fails { ConfigError } {
+    let rope_all = true
+    for v in c.rope_layer {
+        if !v { rope_all = false }
+    }
+    if !(!has_delta && !c.attn_sinks && rope_all && c.mrope_sections.is_none()) {
+        fail .Unsupported { msg: "unsupported Mellum attention configuration" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+test "hadamard rotation is the matrix product" {
+    let row: Vec<f32> = Vec.new()
+    for i in 0..16 { row.push(if i % 3 == 0 { -1.0 } else { 1.0 }) }
+    let signs: Vec<Vec<f32>> = Vec.new()
+    signs.push(row)
+    let h = Hadamard { block: 8, signs: signs, dense: true, gdn_v_grouped: true }
+    let x: Vec<f32> = Vec.new()
+    for i in 0..16 { x.push((i * i).to_f32() - 20.0) }
+    let y = hadamard_rotated(h, x)?
+    for r in 0..16 {
+        let want: f32 = 0.0
+        for cc in 0..8 {
+            let i = r / 8 * 8 + cc
+            let sign = if ((r % 8) & cc).popcount() % 2 == 1 { -1.0 } else { 1.0 }
+            want = want + sign * hadamard_signs(h, 16)?[i] * x[i]
+        }
+        want = want / std.f32.sqrt(8.0)
+        assert std.f32.abs(y[r] - want) < 1e-4
+    }
+    let back = y.clone()
+    hadamard_unrotate(h, mut back)?
+    for i in 0..16 {
+        assert std.f32.abs(back[i] - x[i]) < 1e-4
+    }
+}
+
+test "hadamard ssm out regroups the value heads" {
+    // 2 key heads, 4 value heads of 2 values: tiled order is
+    // (k, r) = (0,0) (1,0) (0,1) (1,1), grouped (0,0) (0,1) (1,0) (1,1).
+    let signs: Vec<Vec<f32>> = Vec.new()
+    signs.push(Vec.filled(8, 1.0))
+    let h = Hadamard { block: 8, signs: signs, dense: true, gdn_v_grouped: true }
+    let expected: Vec<u32> = Vec.new()
+    for v in [0u64, 1, 4, 5, 2, 3, 6, 7] { expected.push(v.to_u32()) }
+    assert hadamard_ssm_out_perm(h, 8, 2, 4) == .Some(expected)
+    assert hadamard_ssm_out_perm(h, 8, 4, 4).is_none()
+}
+
+priv const HAD_TEST_MATS: [str; 7] = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+
+priv fn arr_str_payload(strs: [str]) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    p.push_u32_le(8)
+    p.push_u64_le(strs.len())
+    for s in strs { push_gguf_str(mut p, s) }
+    p
+}
+
+priv fn trunk_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("output.weight")
+    for m in HAD_TEST_MATS { v.push("blk.0.${m}.weight") }
+    v
+}
+
+// The byte layout of the oracle's hadamard_dense_draft_block_is_plain
+// fixture, built in memory: the same metadata keys, types and tensor list
+// the oracle writes to its temp file (block_count is 2, passed as a U32
+// payload of 2).
+priv fn hadamard_test_gguf(nextn: u32, listed: [str]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(16)
+    b.push_u64_le(10)
+    let n: u64 = 0
+    n = push_gguf_kv(mut b, n, "general.architecture", 8, str_payload("qwen3"))
+    n = push_gguf_kv(mut b, n, "qwen3.block_count", 4, u32_payload(2))
+    n = push_gguf_kv(mut b, n, "qwen3.nextn_predict_layers", 4, u32_payload(nextn))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.version", 4, u32_payload(1))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.transform", 8, str_payload("normalized-sylvester-walsh-hadamard"))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.axis", 8, str_payload("input-last-dimension"))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.block_size", 4, u32_payload(8))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.sign_mode", 8, str_payload("identity"))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.weight_names", 9, arr_str_payload(listed))
+    n = push_gguf_kv(mut b, n, "prism.hadamard.inverse_weight_names", 9, arr_str_payload(["token_embd.weight"]))
+    let names: Vec<str> = Vec.new()
+    names.push("token_embd.weight")
+    names.push("output.weight")
+    for blk in 0..2 {
+        for m in HAD_TEST_MATS { names.push("blk.${blk}.${m}.weight") }
+    }
+    for i in 0..names.len() {
+        push_gguf_str(mut b, names[i])
+        b.push_u32_le(2)
+        b.push_u64_le(16)
+        b.push_u64_le(16)
+        b.push_u32_le(0)
+        b.push_u64_le(i * 1024)
+    }
+    if b.len() % 32 != 0 { b.resize_u8(next_multiple_of(b.len(), 32) ?? b.len(), 0) }
+    b.resize_u8(b.len() + names.len() * 1024, 0)
+    b
+}
+
+priv fn hadamard_ok(move bytes: Vec<u8>) -> bool {
+    try {
+        let g = gguf_parse(move bytes)?
+        (hadamard_from_gguf(g)?).is_some()
+    } catch {
+        GgufError.Msg { .. } => false,
+        GgufError.Truncated => false,
+        GgufError.NotPorted { .. } => false,
+        ConfigError.Unsupported { .. } => false,
+        ConfigError.Missing { .. } => false,
+    }
+}
+
+priv fn hadamard_err(move bytes: Vec<u8>) -> str {
+    try {
+        let g = gguf_parse(move bytes)?
+        hadamard_from_gguf(g)?
+        "no error"
+    } catch {
+        ConfigError.Unsupported { msg } => msg,
+        ConfigError.Missing { msg } => msg,
+        GgufError.Msg { msg } => msg,
+        GgufError.Truncated => "truncated",
+        GgufError.NotPorted { what } => what,
+    }
+}
+
+// A dense rotated file with an MTP draft block (Ternary Bonsai 2.5
+// `-mtp`): the trunk's matrices are listed, the draft block's are not.
+// Without `nextn_predict_layers` that block is trunk and the list is
+// short; a list that names the draft block is refused, since the forward
+// runs it plain.
+test "hadamard dense draft block is plain" {
+    let trunk = trunk_names()
+    assert hadamard_ok(hadamard_test_gguf(1, trunk))
+    let e = hadamard_err(hadamard_test_gguf(0, trunk))
+    assert e.contains("lists 8 tensors, the file has 15")
+    let all = trunk_names()
+    for m in HAD_TEST_MATS { all.push("blk.1.${m}.weight") }
+    let e2 = hadamard_err(hadamard_test_gguf(1, all))
+    assert e2.contains("MTP draft block")
+}
+
+priv fn arch_of(name: str) -> Arch {
+    arch(name) ?? Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: Vec.new() }
+}
+
 test "arch table flags match the rust oracle" {
-    assert arch("qwen35").hybrid && arch("qwen35").q_gate && !arch("qwen35").k_interleave
-    assert arch("qwen3next").k_interleave
-    assert !arch("flint").hybrid && !arch("flint").q_gate
-    assert arch("flint").aliases == FFN_NORM
-    assert arch("sensenova_loop").aliases == SENSENOVA_LOOP
+    let q35 = arch_of("qwen35")
+    assert q35.hybrid && q35.q_gate && !q35.k_interleave
+    let qn = arch_of("qwen3next")
+    assert qn.k_interleave
+    let fl = arch_of("flint")
+    assert !fl.hybrid && !fl.q_gate
+    assert fl.aliases.len() == 1 && fl.aliases[0] == ("post_attention_norm.weight", "ffn_norm.weight")
+    let sn = arch_of("sensenova_loop")
+    assert sn.aliases.len() == 4
     assert arch("llama").is_none()
 }
 
 test "supported arch predicates match the rust oracle" {
     assert is_supported_arch("qwen3")
     assert is_supported_arch("gemma4")
+    assert is_supported_arch("kazet")
+    assert is_supported_arch("inkling2_loop")
+    assert is_supported_arch("inkling2")
     assert !is_supported_arch("llama")
     assert supports_gpu_arch("qwen3")
     assert !supports_gpu_arch("mellum")
@@ -513,8 +1336,64 @@ test "supported arch predicates match the rust oracle" {
 }
 
 test "dflash2 is selector rank above zero" {
-    base = DFlashConfig { target_layer_ids: [], block_size: 0, mask_token_id: 0, n_layer: 0, n_embd: 0, n_ff: 0, n_head: 0, n_head_kv: 0, head_dim: 0, n_rot: 0, rope_base: 0.0, eps: 0.0, sliding_window: 0, layer_swa: [], input_embedding_scale: 0.0, output_multiplier: 0.0, conv_kernel_size: 0, conv_group_size: 0, selector_rank: 0, selector_top_k: 0, sample_from_anchor: false }
+    let base = DFlashConfig {
+        target_layer_ids: [], block_size: 0, mask_token_id: 0, n_layer: 0, n_embd: 0, n_ff: 0,
+        n_head: 0, n_head_kv: 0, head_dim: 0, n_rot: 0, rope_base: 0.0, eps: 0.0, sliding_window: 0,
+        layer_swa: [], input_embedding_scale: 0.0, output_multiplier: 0.0, conv_kernel_size: 0,
+        conv_group_size: 0, selector_rank: 0, selector_top_k: 0, sample_from_anchor: false,
+    }
     assert !dflash_is_dflash2(base)
-    base.selector_rank = 8
-    assert dflash_is_dflash2(base)
+    let two = DFlashConfig { selector_rank: 8, ..base }
+    assert dflash_is_dflash2(two)
+}
+
+// The oracle's MiniCPM5 load-rejection test (from the gguf.rs test
+// module; its subject is model_config_from_gguf).
+priv fn minicpm5_gguf(bias_dim: u64, bias_ty: u32, router_dim: u64, gate_dim: u64) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("minicpm5_moe"))
+    meta.insert("minicpm5_moe.block_count", .U32(1))
+    meta.insert("minicpm5_moe.embedding_length", .U32(64))
+    meta.insert("minicpm5_moe.attention.head_count", .U32(1))
+    meta.insert("minicpm5_moe.attention.head_count_kv", .U32(1))
+    meta.insert("minicpm5_moe.attention.layer_norm_rms_epsilon", .F32(1e-6))
+    meta.insert("minicpm5_moe.expert_count", .U32(4))
+    meta.insert("minicpm5_moe.expert_used_count", .U32(2))
+    meta.insert("minicpm5_moe.expert_gating_func", .U32(2))
+    meta.insert("minicpm5_moe.expert_weights_norm", .Bool(true))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [64, 8], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.0.attn_norm.weight", TensorInfo { name: "blk.0.attn_norm.weight", dims: [64], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.0.attn_gate.weight", TensorInfo { name: "blk.0.attn_gate.weight", dims: [64, gate_dim], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.0.ffn_gate_inp.weight", TensorInfo { name: "blk.0.ffn_gate_inp.weight", dims: [64, router_dim], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.0.exp_probs_b.bias", TensorInfo { name: "blk.0.exp_probs_b.bias", dims: [bias_dim], ty: bias_ty, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+priv fn config_ok(g: Gguf) -> bool {
+    try {
+        model_config_from_gguf(g)?
+        true
+    } catch {
+        ConfigError.Unsupported { .. } => false,
+        ConfigError.Missing { .. } => false,
+    }
+}
+
+priv fn config_err(g: Gguf) -> str {
+    try {
+        model_config_from_gguf(g)?
+        "no error"
+    } catch {
+        ConfigError.Unsupported { msg } => msg,
+        ConfigError.Missing { msg } => msg,
+    }
+}
+
+test "minicpm5 rejects incompatible gate router and bias at load" {
+    assert config_ok(minicpm5_gguf(4, 0, 4, 64))
+    assert config_err(minicpm5_gguf(3, 0, 4, 64)).contains("expert selection bias has shape [3], expected [4]")
+    assert config_err(minicpm5_gguf(4, 30, 4, 64)).contains("expert selection bias must be F32 or F16")
+    assert config_err(minicpm5_gguf(4, 0, 3, 64)).contains("expert router has shape [64, 3], expected [64, 4]")
+    assert config_err(minicpm5_gguf(4, 0, 4, 32)).contains("attention gate has shape [64, 32], expected [64, 64]")
 }

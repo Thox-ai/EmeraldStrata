@@ -1,56 +1,72 @@
 // EmeraldStrata — emerald/src/sampling.emerald
 //
-// Emerald (Blood-syntax, Phase 1) port of upstream RustingStrata src/sampling.rs
+// Emerald (Blood-syntax) port of upstream RustingStrata src/sampling.rs
 // (237 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
 // Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
-// Port status: COMPLETE port of the pure logic. No elision of behaviour.
-//   The only adaptation is representational: Rust `Option<T>` becomes Emerald
-//   optional values, Rust `BTreeMap<String, Value>` (GGUF metadata) becomes a
-//   string-keyed map of `GgufValue`, and Rust unit tests become in-language
-//   `test "..." {}` blocks with the same cases and expected values.
-// Toolchain state: SYNTAX-SPEC-ONLY. No working Emerald/Blood compiler is
-//   available in this environment (`blood` is not installed), so this file has
-//   NOT passed `blood check` / `blood lint`. Do not claim otherwise.
+//
+// Port status: COMPLETE port of the pure logic, rewritten in real Blood
+// 0.0.26 syntax in Phase 2 and verified with the Blood 0.0.26 toolchain
+// (check + lint + test) via a `.blood`-renamed scratch copy of this
+// package. No elision of behaviour. The only adaptations are
+// representational: Rust `Option<T>` becomes Blood `Option<T>`, the GGUF
+// metadata map is `Map<str, Value>` (the oracle's BTreeMap<String, Value>),
+// the oracle's methods become same-namespace functions (sampling_from_meta,
+// sampling_resolve, sampling_describe — Blood has no impl blocks), and the
+// Rust unit tests become in-language `test "..." {}` blocks with the same
+// cases and expected values (all 8).
 //
 // Sampling defaults stored in a GGUF's metadata (`general.sampling.*`,
 // llama.cpp's convention).
 //
-// Precedence, highest first: a request field (`serve`), the command-line flag,
-// the GGUF's value, the built-in default. `Sampling.resolve` is that merge; the
-// flag side only holds the values that were given, so an explicit `--temp 0`
-// still means greedy over a GGUF's `general.sampling.temp`.
+// Precedence, highest first: a request field (`serve`), the command-line
+// flag, the GGUF's value, the built-in default. `sampling_resolve` is that
+// merge; the flag side only holds the values that were given, so an
+// explicit `--temp 0` still means greedy over a GGUF's
+// `general.sampling.temp`.
 
+namespace emeraldstrata
+
+// The sampling values as they may come from a flag or a GGUF: an absent
+// field is "not given".
+@derive(Copy, Eq, Show)
 pub struct Sampling {
-    // The sampling values as they may come from a flag or a GGUF:
-    // an absent field is "not given".
-    pub temp: f32?,
-    pub top_k: u64?,
-    pub top_p: f32?,
-    pub min_p: f32?,
-    pub repeat: f32?,
-    pub last_n: i32?,
+    pub temp: Option<f32> = .None,
+    pub top_k: Option<u64> = .None,
+    pub top_p: Option<f32> = .None,
+    pub min_p: Option<f32> = .None,
+    pub repeat: Option<f32> = .None,
+    pub last_n: Option<i32> = .None,
 }
 
+pub fn sampling_empty() -> Sampling {
+    Sampling {}
+}
+
+// The effective values after the merge, with the built-in defaults
+// (`Sampler::greedy`'s).
+@derive(Copy, Eq, Show)
 pub struct Defaults {
-    // The effective values after the merge, with the built-in defaults
-    // (the Rust oracle's `Sampler::greedy` values).
-    pub temp: f32,
-    pub top_k: u64,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub repeat: f32,
-    pub last_n: i32,
+    pub temp: f32 = 0.0,
+    pub top_k: u64 = 0,
+    pub top_p: f32 = 1.0,
+    pub min_p: f32 = 0.0,
+    pub repeat: f32 = 1.0,
+    pub last_n: i32 = 64,
 }
 
 pub fn builtin_defaults() -> Defaults {
-    Defaults { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat: 1.0, last_n: 64 }
+    Defaults {}
 }
 
+// What sampling_resolve decided: the effective values, and the warning
+// when neither the GGUF nor a flag chose a temperature (the built-in
+// greedy default is then in effect).
+@derive(Eq, Show)
 pub struct Resolved {
     pub defaults: Defaults,
-    // The one-line warning for a run that stays greedy only because nothing
-    // set a temperature.
-    pub warning: str?,
+    // The one-line warning for a run that stays greedy only because
+    // nothing set a temperature.
+    pub warning: Option<str>,
 }
 
 // The note for a GGUF with no `general.sampling.temp` and no `--temp` flag:
@@ -60,200 +76,219 @@ pub const NO_DEFAULTS: str = "the GGUF sets no sampling defaults: greedy unless 
 
 // The numeric GGUF value as an f64, also when it was stored as an integer;
 // absent for any other type. (Rust oracle: `fn number(v: &Value)`.)
-priv fn number(v: GgufValue) -> f64? {
+priv fn number(v: Value) -> Option<f64> {
     match v {
-        GgufValue.U8(x) => x as f64,
-        GgufValue.I8(x) => x as f64,
-        GgufValue.U16(x) => x as f64,
-        GgufValue.I16(x) => x as f64,
-        GgufValue.U32(x) => x as f64,
-        GgufValue.I32(x) => x as f64,
-        GgufValue.U64(x) => x as f64,
-        GgufValue.I64(x) => x as f64,
-        GgufValue.F32(x) => x as f64,
-        GgufValue.F64(x) => x,
-        _ => none,
+        .U8(x) => .Some(x.to_f64()),
+        .I8(x) => .Some(x.to_f64()),
+        .U16(x) => .Some(x.to_f64()),
+        .I16(x) => .Some(x.to_f64()),
+        .U32(x) => .Some(x.to_f64()),
+        .I32(x) => .Some(x.to_f64()),
+        .U64(x) => .Some(x.to_f64()),
+        .I64(x) => .Some(x.to_f64()),
+        .F32(x) => .Some(x.to_f64()),
+        .F64(x) => .Some(x),
+        _ => .None,
     }
 }
 
 // A float that is whole and inside i64's range, as an i64.
 // (Rust oracle: `fn integer_float(v: f64)`.)
-priv fn integer_float(v: f64) -> i64? {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.2e18 { v as i64 } else { none }
+priv fn integer_float(v: f64) -> Option<i64> {
+    if std.f64.is_finite(v) && std.f64.fract(v) == 0.0 && std.f64.abs(v) < 9.2e18 {
+        .Some(v.to_i64())
+    } else {
+        .None
+    }
 }
 
 // The numeric GGUF value as an i64; a float counts when it is whole;
 // absent for any other type. (Rust oracle: `fn integer(v: &Value)`.)
-priv fn integer(v: GgufValue) -> i64? {
+priv fn integer(v: Value) -> Option<i64> {
     match v {
-        GgufValue.U8(x) => x as i64,
-        GgufValue.I8(x) => x as i64,
-        GgufValue.U16(x) => x as i64,
-        GgufValue.I16(x) => x as i64,
-        GgufValue.U32(x) => x as i64,
-        GgufValue.I32(x) => x as i64,
-        GgufValue.U64(x) => i64.try_from(x) ?? none,
-        GgufValue.I64(x) => x,
-        GgufValue.F32(x) => integer_float(x as f64),
-        GgufValue.F64(x) => integer_float(x),
-        _ => none,
+        .U8(x) => .Some(x.to_i64()),
+        .I8(x) => .Some(x.to_i64()),
+        .U16(x) => .Some(x.to_i64()),
+        .I16(x) => .Some(x.to_i64()),
+        .U32(x) => .Some(x.to_i64()),
+        .I32(x) => .Some(x.to_i64()),
+        // The oracle's i64::try_from: a u64 above i64's range is absent
+        // (Blood's integer conversions wrap, so the range is checked
+        // first, here and below).
+        .U64(x) => if x <= 9223372036854775807 { .Some(x.to_i64()) } else { .None },
+        .I64(x) => .Some(x),
+        .F32(x) => integer_float(x.to_f64()),
+        .F64(x) => integer_float(x),
+        _ => .None,
     }
+}
+
+// The flag-range check behind from_meta's float keys: the ranges are the
+// flags' parsers (`range` in main.rs); outside them every reply could end
+// in NaN logits.
+priv fn meta_float(meta: Map<str, Value>, key: str, lo: f32, hi: f32, open: bool) -> Option<f32> {
+    let raw = meta.lookup(key) ?? return .None
+    let f = (number(raw) ?? return .None).to_f32()
+    let ok = std.f32.is_finite(f) && (if open { f > lo } else { f >= lo }) && f <= hi
+    if ok { .Some(f) } else { .None }
+}
+
+priv fn meta_int(meta: Map<str, Value>, key: str) -> Option<u64> {
+    let raw = meta.lookup(key) ?? return .None
+    let n = integer(raw) ?? return .None
+    if n >= 0 { .Some(n.to_u64()) } else { .None }
 }
 
 // The values under `general.sampling.*` in a GGUF's metadata. A key that is
-// missing, of a non-numeric type or outside its flag's range is ignored, as
-// if it were absent. (Rust oracle: `Sampling::from_meta`.)
-pub fn sampling_from_meta(meta: Map<str, GgufValue>) -> Sampling {
-    // The ranges are the flags' parsers (`range` in main.rs): outside them
-    // every reply could end in NaN logits.
-    let float_in = fn (key: str, lo: f32, hi: f32, open: bool) -> f32? {
-        let raw = meta.get(key) ?? return none
-        let f = (number(raw) ?? return none) as f32
-        let ok = f.is_finite() && (if open { f > lo } else { f >= lo }) && f <= hi
-        if ok { f } else { none }
-    }
-    let int_in = fn (key: str) -> u64? {
-        let raw = meta.get(key) ?? return none
-        let n = integer(raw) ?? return none
-        u64.try_from(n) ?? none
-    }
+// missing, of a non-numeric type or outside its flag's range is ignored,
+// as if it were absent. (Rust oracle: `Sampling::from_meta`.)
+pub fn sampling_from_meta(meta: Map<str, Value>) -> Sampling {
     Sampling {
-        temp: float_in("general.sampling.temp", 0.0, f32.MAX, false),
-        top_k: int_in("general.sampling.top_k"),
-        top_p: float_in("general.sampling.top_p", 0.0, 1.0, true),
-        min_p: float_in("general.sampling.min_p", 0.0, 1.0, false),
-        repeat: float_in("general.sampling.penalty_repeat", 0.0, 5.0, true),
-        last_n: match meta.get("general.sampling.penalty_last_n") {
-            some(raw) => match integer(raw) { some(n) => i32.try_from(n) ?? none, none => none },
-            none => none,
-        },
+        temp: meta_float(meta, "general.sampling.temp", 0.0, std.f32.MAX, false),
+        top_k: meta_int(meta, "general.sampling.top_k"),
+        top_p: meta_float(meta, "general.sampling.top_p", 0.0, 1.0, true),
+        min_p: meta_float(meta, "general.sampling.min_p", 0.0, 1.0, false),
+        repeat: meta_float(meta, "general.sampling.penalty_repeat", 0.0, 5.0, true),
+        last_n: meta_last_n(meta),
     }
 }
 
+priv fn meta_last_n(meta: Map<str, Value>) -> Option<i32> {
+    let raw = meta.lookup("general.sampling.penalty_last_n") ?? return .None
+    let n = integer(raw) ?? return .None
+    if n >= -2147483648 && n <= 2147483647 { .Some(n.to_i32()) } else { .None }
+}
+
+// The first of two optionals that is present (the oracle's Option::or).
+priv fn or_opt<T: ?Discard>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    if a.is_some() { a } else { b }
+}
+
 // The effective values: a flag given wins over the GGUF, else the built-in
-// default. `flags` holds the flag side. The warning is set when neither side
-// chose a temperature (see NO_DEFAULTS). (Rust oracle: `Sampling::resolve`.)
-pub fn resolve(flags: Sampling, gguf: Sampling) -> Resolved {
+// default. `flags` holds the flag side. The warning is set when neither
+// side chose a temperature (see NO_DEFAULTS). (Rust oracle:
+// `Sampling::resolve`.)
+pub fn sampling_resolve(flags: Sampling, gguf: Sampling) -> Resolved {
     let d = builtin_defaults()
-    let temp = flags.temp ?? gguf.temp
+    let temp = or_opt(move flags.temp, move gguf.temp)
     Resolved {
         defaults: Defaults {
             temp: temp ?? d.temp,
-            top_k: flags.top_k ?? gguf.top_k ?? d.top_k,
-            top_p: flags.top_p ?? gguf.top_p ?? d.top_p,
-            min_p: flags.min_p ?? gguf.min_p ?? d.min_p,
-            repeat: flags.repeat ?? gguf.repeat ?? d.repeat,
-            last_n: flags.last_n ?? gguf.last_n ?? d.last_n,
+            top_k: or_opt(move flags.top_k, move gguf.top_k) ?? d.top_k,
+            top_p: or_opt(move flags.top_p, move gguf.top_p) ?? d.top_p,
+            min_p: or_opt(move flags.min_p, move gguf.min_p) ?? d.min_p,
+            repeat: or_opt(move flags.repeat, move gguf.repeat) ?? d.repeat,
+            last_n: or_opt(move flags.last_n, move gguf.last_n) ?? d.last_n,
         },
-        warning: if temp.is_none() { NO_DEFAULTS } else { none },
+        warning: if temp.is_none() { .Some(NO_DEFAULTS) } else { .None },
     }
 }
 
 // One line for the run's startup, naming the values this GGUF supplied;
 // absent when it supplied none. (Rust oracle: `Sampling::describe`.)
-pub fn describe(s: Sampling) -> str? {
-    if s == empty_sampling() { return none }
-    parts = []
-    if s.temp.is_some() { parts.push("temp=${s.temp}") }
-    if s.top_k.is_some() { parts.push("top_k=${s.top_k}") }
-    if s.top_p.is_some() { parts.push("top_p=${s.top_p}") }
-    if s.min_p.is_some() { parts.push("min_p=${s.min_p}") }
-    if s.repeat.is_some() { parts.push("repeat=${s.repeat}") }
-    if s.last_n.is_some() { parts.push("last_n=${s.last_n}") }
-    "sampling defaults from the GGUF: ${parts.join(" ")}"
-}
-
-pub fn empty_sampling() -> Sampling {
-    Sampling { temp: none, top_k: none, top_p: none, min_p: none, repeat: none, last_n: none }
+pub fn sampling_describe(s: Sampling) -> Option<str> {
+    if s == sampling_empty() { return .None }
+    let parts: Vec<str> = Vec.new()
+    if s.temp is .Some(v) { parts.push("temp=${v}") }
+    if s.top_k is .Some(v) { parts.push("top_k=${v}") }
+    if s.top_p is .Some(v) { parts.push("top_p=${v}") }
+    if s.min_p is .Some(v) { parts.push("min_p=${v}") }
+    if s.repeat is .Some(v) { parts.push("repeat=${v}") }
+    if s.last_n is .Some(v) { parts.push("last_n=${v}") }
+    .Some("sampling defaults from the GGUF: ${std.text.join(parts, " ")}")
 }
 
 // ---------------------------------------------------------------------------
 // Tests: the same cases and expected values as the Rust oracle's
-// #[cfg(test)] module in src/sampling.rs.
+// #[cfg(test)] module in src/sampling.rs (all 8).
 // ---------------------------------------------------------------------------
 
-priv fn qwen4_meta() -> Map<str, GgufValue> {
-    {
-        "general.sampling.top_k": GgufValue.U32(20),
-        "general.sampling.top_p": GgufValue.F32(0.95),
-        "general.sampling.temp": GgufValue.F32(1.0),
-    }
+priv fn meta_of(pairs: [(str, Value)]) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.new()
+    for p in pairs { m.insert(p.0.clone(), p.1.clone()) }
+    m
+}
+
+priv fn qwen4_meta() -> Map<str, Value> {
+    meta_of([
+        ("general.sampling.top_k", .U32(20)),
+        ("general.sampling.top_p", .F32(0.95)),
+        ("general.sampling.temp", .F32(1.0)),
+    ])
 }
 
 test "gguf values are the defaults when no flag is given" {
-    let r = resolve(empty_sampling(), sampling_from_meta(qwen4_meta()))
-    assert (r.defaults.temp - 1.0).abs() < 1e-6
+    let r = sampling_resolve(sampling_empty(), sampling_from_meta(qwen4_meta()))
+    assert std.f32.abs(r.defaults.temp - 1.0) < 1e-6
     assert r.defaults.top_k == 20
-    assert (r.defaults.top_p - 0.95).abs() < 1e-6
+    assert std.f32.abs(r.defaults.top_p - 0.95) < 1e-6
     assert r.defaults.min_p == 0.0 && r.defaults.repeat == 1.0 && r.defaults.last_n == 64
     assert r.warning.is_none()
 }
 
 test "a given flag wins over the gguf" {
-    flags = empty_sampling()
-    flags.temp = 0.0
-    let r = resolve(flags, sampling_from_meta(qwen4_meta()))
+    let flags = Sampling { temp: .Some(0.0), ..sampling_empty() }
+    let r = sampling_resolve(flags, sampling_from_meta(qwen4_meta()))
     assert r.defaults.temp == 0.0
     assert r.defaults.top_k == 20
-    assert (r.defaults.top_p - 0.95).abs() < 1e-6
+    assert std.f32.abs(r.defaults.top_p - 0.95) < 1e-6
     assert r.warning.is_none()
 }
 
 test "no keys keeps the built in defaults and warns" {
-    let r = resolve(empty_sampling(), sampling_from_meta({}))
+    let r = sampling_resolve(sampling_empty(), sampling_from_meta(meta_of([])))
     assert r.defaults == builtin_defaults()
-    assert r.warning == NO_DEFAULTS
-    assert describe(sampling_from_meta({})).is_none()
+    assert r.warning == .Some(NO_DEFAULTS)
+    assert sampling_describe(sampling_from_meta(meta_of([]))).is_none()
 }
 
 test "a given temp silences the warning with no gguf keys" {
-    flags = empty_sampling()
-    flags.temp = 0.7
-    let r = resolve(flags, sampling_from_meta({}))
+    let flags = Sampling { temp: .Some(0.7), ..sampling_empty() }
+    let r = sampling_resolve(flags, sampling_from_meta(meta_of([])))
     assert r.defaults.temp == 0.7
     assert r.warning.is_none()
 }
 
 test "other gguf keys still warn when the temperature is missing" {
-    let m = { "general.sampling.min_p": GgufValue.F32(0.05) }
-    let r = resolve(empty_sampling(), sampling_from_meta(m))
+    let m = meta_of([("general.sampling.min_p", .F32(0.05))])
+    let r = sampling_resolve(sampling_empty(), sampling_from_meta(m))
     assert r.defaults.min_p == 0.05
     assert r.defaults.temp == 0.0
-    assert r.warning == NO_DEFAULTS
+    assert r.warning == .Some(NO_DEFAULTS)
 }
 
 test "the other keys are read and reported" {
-    let m = {
-        "general.sampling.min_p": GgufValue.F32(0.05),
-        "general.sampling.penalty_repeat": GgufValue.F64(1.1),
-        "general.sampling.penalty_last_n": GgufValue.I32(-1),
-    }
+    let m = meta_of([
+        ("general.sampling.min_p", .F32(0.05)),
+        ("general.sampling.penalty_repeat", .F64(1.1)),
+        ("general.sampling.penalty_last_n", .I32(-1)),
+    ])
     let s = sampling_from_meta(m)
-    assert resolve(s, empty_sampling()).defaults == Defaults { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.05, repeat: 1.1, last_n: -1 }
-    assert describe(s) == "sampling defaults from the GGUF: min_p=0.05 repeat=1.1 last_n=-1"
+    assert sampling_resolve(s, sampling_empty()).defaults == Defaults { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.05, repeat: 1.1, last_n: -1 }
+    assert sampling_describe(s) == .Some("sampling defaults from the GGUF: min_p=0.05 repeat=1.1 last_n=-1")
 }
 
 test "wrong types and out of range values are ignored" {
-    let m = {
-        "general.sampling.temp": GgufValue.Str("hot"),
-        "general.sampling.top_k": GgufValue.F32(20.5),
-        "general.sampling.top_p": GgufValue.F32(0.0),
-        "general.sampling.min_p": GgufValue.F32(5.0),
-        "general.sampling.penalty_repeat": GgufValue.F32(0.0),
-        "general.sampling.penalty_last_n": GgufValue.Str("last"),
-    }
-    assert sampling_from_meta(m) == empty_sampling()
+    let m = meta_of([
+        ("general.sampling.temp", .Str("hot")),
+        ("general.sampling.top_k", .F32(20.5)),
+        ("general.sampling.top_p", .F32(0.0)),
+        ("general.sampling.min_p", .F32(5.0)),
+        ("general.sampling.penalty_repeat", .F32(0.0)),
+        ("general.sampling.penalty_last_n", .Str("last")),
+    ])
+    assert sampling_from_meta(m) == sampling_empty()
     // An ignored temp is as good as none: the run stays greedy and says so.
-    assert resolve(empty_sampling(), sampling_from_meta(m)).warning == NO_DEFAULTS
+    assert sampling_resolve(sampling_empty(), sampling_from_meta(m)).warning == .Some(NO_DEFAULTS)
 }
 
 test "integer kinds are tolerated" {
-    let m = {
-        "general.sampling.temp": GgufValue.U32(1),
-        "general.sampling.top_k": GgufValue.I32(20),
-        "general.sampling.top_p": GgufValue.F64(0.95),
-    }
-    let d = resolve(sampling_from_meta(m), empty_sampling()).defaults
+    let m = meta_of([
+        ("general.sampling.temp", .U32(1)),
+        ("general.sampling.top_k", .I32(20)),
+        ("general.sampling.top_p", .F64(0.95)),
+    ])
+    let d = sampling_resolve(sampling_from_meta(m), sampling_empty()).defaults
     assert d.temp == 1.0 && d.top_k == 20
-    assert (d.top_p - 0.95).abs() < 1e-6
+    assert std.f32.abs(d.top_p - 0.95) < 1e-6
 }
