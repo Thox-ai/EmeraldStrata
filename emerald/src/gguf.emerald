@@ -1,0 +1,681 @@
+// EmeraldStrata — emerald/src/gguf.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/gguf.rs
+// (1,781 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status: the PURE PARSING CORE is ported completely, in real Blood
+// 0.0.26 syntax (verified with the Blood 0.0.26 toolchain on mac-tommy via a
+// `.blood`-renamed scratch copy of this package — see
+// docs/EMERALD_REWRITE_SPEC.md):
+//   - Value (the GGUF metadata value enum) with as_u64 / as_f32 / as_str /
+//     as_arr, with the Rust semantics (signed integers count for as_u64 only
+//     when >= 0; as_f32 falls back to as_u64)
+//   - logical_dims / is_matrix (trailing unit dimensions dropped, ggml-style)
+//   - TensorInfo, PleRows, MoeOptions (all fields and defaults)
+//   - The byte cursor (Cur in the Rust oracle; here a struct over a [u8])
+//     with take / u32 / u64 / str / val, including the array-length guard
+//   - gguf_parse: the parsing half of the oracle's open_one — magic, version
+//     2..=3, metadata KV loop, tensor-info loop, general.alignment handling
+//     and the data_offset computation
+//   - gguf_get, gguf_is_ple_only, gguf_is_mtp_head, gguf_header_hash,
+//     gguf_raw_bytes, gguf_mapped_len
+//   - is_expert, page_range, merge_ranges, fnv1a64 (+ the iterator form
+//     folded into it), PLE_PRELOAD_MARGIN, preload_ple_fits,
+//     preload_ple_should_start
+//   - push_gguf_str / push_gguf_kv (the GGUF byte-writer helpers)
+//   - StTensor, swapped_rows, codebook_needs_transpose (the safetensors
+//     codebook helpers, which carry oracle unit tests)
+//
+// Representational adaptations (declared, not silent):
+//   - The Rust Gguf holds memory maps of one or more shard files. This port
+//     holds ONE file's bytes in memory (`data: Vec<u8>`) and its
+//     `data_offset`. Split-shard opening is not ported (see below).
+//   - gguf_raw_bytes returns an owned Vec<u8> copy; the oracle returns a
+//     borrowed slice of the map.
+//   - Cur.str uses std.text.from_utf8_lossy, exactly like the oracle's
+//     String::from_utf8_lossy.
+//   - Error reporting: the oracle's anyhow messages become GgufError
+//     variants; the message strings are the oracle's where they exist.
+//
+// What is NOT PORTED (present in the Rust oracle, absent or stubbed here;
+// do not treat this file as their port):
+//   - File opening and memory mapping: gguf_open / open_with_moe_options /
+//     open_with_ple / head / arch, the split-shard loop, the PLE shard
+//     substitution (add_ple / take_ple), page-cache preloading and its
+//     deferred state, the --arena anonymous-memory copy, mlock of expert
+//     pages, weights::* RAM accounting. These need mmap, threads, env vars
+//     and OS page-cache control; Blood 0.0.26's std does not expose them.
+//     gguf_open and gguf_write_file below are loud NOT PORTED stubs.
+//   - Gguf.bytes (tensor data by type): needs quant::GgmlType::row_bytes
+//     (the quant module, later in Phase 2). Stubbed as gguf_bytes.
+//   - The per-tensor truncation validation in open_one: also needs
+//     GgmlType::row_bytes; elided for the same reason.
+//   - expert_ranges / expert_tensors: need GgmlType::row_bytes and mapped
+//     file addresses; not ported. (page_range / merge_ranges, their pure
+//     helpers, are ported and tested.)
+//   - The safetensors conversion subsystem: parse_safetensors,
+//     convert_st_tensor, convert_safetensors_eagle3_to_gguf,
+//     convert_safetensors_dflash_to_gguf, is_dflash_config. (The two pure
+//     codebook helpers with oracle tests are ported above.)
+//   - preload_ple_enabled / preload_ple_page_cache / preload_defer_in_serve:
+//     env-var and background-thread behaviour; not ported.
+//
+// Oracle tests ported (in-language test blocks below): the pure-logic cases
+// of the oracle's gguf test module — codebook orientation (incl. the
+// swapped_rows transpose), the expert-name filter, page-range merging, and
+// the MTP-head detection (adapted: the oracle writes a temp GGUF file and
+// calls Gguf::head; here the same bytes are built in memory with the
+// oracle's write_gguf layout and parsed with gguf_parse). The remaining
+// oracle gguf tests exercise file IO, env vars, preload threads and
+// ModelConfig (the MiniCPM5 load test is ported in config.emerald, where
+// its subject lives) and are not ported here.
+//
+// GGUF v2/v3 parser over a memory map. (Oracle doc comment.)
+
+namespace emeraldstrata
+
+// The n-gram table tensor, shared by the split-shard fallback and `add_ple`.
+pub const PLE_TENSOR: str = "per_layer_token_embd.weight"
+
+pub enum GgufError {
+    Truncated,
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Bool(bool),
+    Str(str),
+    Arr(Vec<Value>),
+}
+
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .U8(x) => .Some(x.to_u64()),
+        .U16(x) => .Some(x.to_u64()),
+        .U32(x) => .Some(x.to_u64()),
+        .U64(x) => .Some(x),
+        .I8(x) if x >= 0 => .Some(x.to_u64()),
+        .I16(x) if x >= 0 => .Some(x.to_u64()),
+        .I32(x) if x >= 0 => .Some(x.to_u64()),
+        .I64(x) if x >= 0 => .Some(x.to_u64()),
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_f32(v: Value) -> Option<f32> {
+    match v {
+        .F32(x) => .Some(x),
+        .F64(x) => .Some(x.to_f32()),
+        _ => if v.as_u64() is .Some(n) { .Some(n.to_f32()) } else { .None },
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn Value.as_arr(v: Value) -> Option<[Value]> {
+    if v is .Arr(a) { .Some(a.view_of()) } else { .None }
+}
+
+// A tensor's dimensions without trailing unit dimensions. Some converters
+// (for example PyTorch exports written with 4 dimensions) store
+// [6656, 202048, 1, 1] for a matrix and [6656, 1, 1, 1] for a vector; ggml
+// itself drops those, so shape checks compare against this view. At least
+// one dimension is kept.
+pub fn logical_dims(dims: [u64]) -> [u64] {
+    let n = dims.len()
+    while n > 1 && dims[n - 1] == 1 { n = n - 1 }
+    dims[..n]
+}
+
+// Whether a tensor is a matrix, possibly stored with trailing unit
+// dimensions ([cols, rows, 1, 1]). A plain 2-D tensor counts even when its
+// row count is 1.
+pub fn is_matrix(dims: [u64]) -> bool {
+    dims.len() == 2 || logical_dims(dims).len() == 2
+}
+
+@derive(Eq, Show)
+pub struct TensorInfo {
+    pub name: str,
+    pub dims: Vec<u64>,
+    pub ty: u32,
+    pub offset: u64,
+    // Shard index.
+    pub file: u64,
+}
+
+// Where the rows of the n-gram table are read from (`--ple-rows`).
+@derive(Copy, Eq, Show)
+pub enum PleRows {
+    // The page cache keeps what fits; `O_DIRECT` on ZFS when the model does
+    // not fit in RAM.
+    Auto,
+    // The table is read into the page cache in the background, and its rows
+    // come from there.
+    Ram,
+    // Every row is read from the drive with `O_DIRECT` (Linux).
+    Disk,
+}
+
+@derive(Copy)
+pub struct MoeOptions {
+    pub arena: bool = false,
+    // The model moves its routed experts to memory of the GPU driver at
+    // load, straight from the file: `--arena` then reads nothing else into
+    // RAM, and the file stays mapped.
+    pub arena_moves: bool = false,
+    pub pin: bool = false,
+    pub prefill_cpu: bool = false,
+    pub cpu_frac: Option<f64> = .None,
+    pub host_share: i32 = 0,
+    pub no_fused: bool = false,
+    // Defer background page-cache preloading until the caller invokes
+    // start_deferred_preload (used by `serve`).
+    pub defer_preload: bool = false,
+    // `--ple-rows`, kept with the open model. Absent: STRATA_DIRECT_ROWS and
+    // STRATA_PRELOAD_PLE decide (in the oracle).
+    pub ple_rows: Option<PleRows> = .None,
+}
+
+pub fn moe_options_default() -> MoeOptions {
+    MoeOptions {}
+}
+
+// One GGUF file, parsed. The oracle's Gguf also carries the shard maps,
+// preload state and background readers; see the header for what this port
+// holds instead.
+pub struct Gguf {
+    pub moe: MoeOptions,
+    pub meta: Map<str, Value>,
+    pub tensors: Map<str, TensorInfo>,
+    // The file's bytes (the oracle memory-maps them).
+    pub data: Vec<u8>,
+    // Offset of the tensor data area within `data`.
+    pub data_offset: u64,
+}
+
+// ---------------------------------------------------------------------------
+// The byte cursor (the oracle's `Cur`).
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Cur {
+    b: [u8],
+    p: u64,
+}
+
+priv fn Cur.take(mut c: Cur, n: u64) -> [u8] fails { GgufError } {
+    if n > std.u64.MAX - c.p { fail .Truncated }
+    let end = c.p + n
+    if end > c.b.len() { fail .Truncated }
+    let s = c.b[c.p..end]
+    c.p = end
+    s
+}
+
+priv fn Cur.u32(mut c: Cur) -> u32 fails { GgufError } {
+    let s = c.take(4)?
+    s[0].to_u32() | (s[1].to_u32() << 8) | (s[2].to_u32() << 16) | (s[3].to_u32() << 24)
+}
+
+priv fn Cur.u64(mut c: Cur) -> u64 fails { GgufError } {
+    let s = c.take(8)?
+    s[0].to_u64() | (s[1].to_u64() << 8) | (s[2].to_u64() << 16) | (s[3].to_u64() << 24)
+        | (s[4].to_u64() << 32) | (s[5].to_u64() << 40) | (s[6].to_u64() << 48) | (s[7].to_u64() << 56)
+}
+
+priv fn Cur.str(mut c: Cur) -> str fails { GgufError } {
+    let n = c.u64()?
+    std.text.from_utf8_lossy(c.take(n)?)
+}
+
+priv fn Cur.val(mut c: Cur, t: u32) -> Value fails { GgufError } {
+    match t {
+        0 => .U8(c.take(1)?[0]),
+        1 => .I8(c.take(1)?[0].to_i8()),
+        2 => {
+            let s = c.take(2)?
+            .U16(s[0].to_u16() | (s[1].to_u16() << 8))
+        },
+        3 => {
+            let s = c.take(2)?
+            .I16((s[0].to_u16() | (s[1].to_u16() << 8)).to_i16())
+        },
+        4 => .U32(c.u32()?),
+        5 => .I32(c.u32()?.to_i32()),
+        6 => .F32(std.f32.from_bits(c.u32()?)),
+        7 => .Bool(c.take(1)?[0] != 0),
+        8 => .Str(c.str()?),
+        9 => {
+            let et = c.u32()?
+            let n = c.u64()?
+            if n > c.b.len() - c.p { fail .Msg { msg: "GGUF array length exceeds remaining data" } }
+            let a: Vec<Value> = Vec.with_capacity(if n < 1024 { n } else { 1024 })
+            for _ in 0..n { a.push(c.val(et)?) }
+            .Arr(a)
+        },
+        10 => .U64(c.u64()?),
+        11 => .I64(c.u64()?.to_i64()),
+        12 => .F64(std.f64.from_bits(c.u64()?)),
+        _ => fail .Msg { msg: "unknown GGUF value type ${t}" },
+    }
+}
+
+// The smallest multiple of `align` that is >= `p`; absent on overflow or a
+// zero alignment (the oracle's checked_next_multiple_of).
+priv fn next_multiple_of(p: u64, align: u64) -> Option<u64> {
+    if align == 0 { return .None }
+    let rem = p % align
+    if rem == 0 { return .Some(p) }
+    let add = align - rem
+    if p > std.u64.MAX - add { .None } else { .Some(p + add) }
+}
+
+// Parse one GGUF file's bytes: the parsing half of the oracle's open_one
+// (the mmap, preload, arena and RAM-accounting side effects are not ported;
+// see the header). `file` in every TensorInfo is 0, as in open_one.
+pub fn gguf_parse(move data: Vec<u8>) -> Gguf fails { GgufError } {
+    let c = Cur { b: data, p: 0 }
+    let magic = c.take(4)?
+    if magic[0] != 71 || magic[1] != 71 || magic[2] != 85 || magic[3] != 70 {
+        fail .Msg { msg: "not a GGUF file" }
+    }
+    let ver = c.u32()?
+    if ver < 2 || ver > 3 { fail .Msg { msg: "unsupported GGUF version ${ver}" } }
+    let nt = c.u64()?
+    let nkv = c.u64()?
+    let meta: Map<str, Value> = Map.new()
+    for _ in 0..nkv {
+        let k = c.str()?
+        let t = c.u32()?
+        meta.insert(k, c.val(t)?)
+    }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    for _ in 0..nt {
+        let name = c.str()?
+        let nd = c.u32()?
+        let dims: Vec<u64> = Vec.new()
+        for _ in 0..nd { dims.push(c.u64()?) }
+        let ty = c.u32()?
+        let offset = c.u64()?
+        tensors.insert(name.clone(), TensorInfo { name: name, dims: dims, ty: ty, offset: offset, file: 0 })
+    }
+    let align = if meta.lookup("general.alignment") is .Some(v) { v.as_u64() ?? 32 } else { 32 }
+    let data_offset = next_multiple_of(c.p, align) ?? fail .Msg { msg: "invalid GGUF alignment" }
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: data, data_offset: data_offset }
+}
+
+// NOT PORTED: the oracle's Gguf.open reads a file from disk and memory-maps
+// it (with split shards, PLE substitution and preloading). Blood 0.0.26's
+// std has no mmap; callers parse bytes with gguf_parse instead.
+pub fn gguf_open(path: str) -> Gguf fails { GgufError } {
+    fail .NotPorted { what: "gguf_open (file mapping; use gguf_parse over bytes)" }
+}
+
+// NOT PORTED: the oracle's write_gguf_file writes a GGUF to disk.
+pub fn gguf_write_file(path: str) -> () fails { GgufError } {
+    fail .NotPorted { what: "gguf_write_file (file IO)" }
+}
+
+pub fn gguf_get(g: Gguf, key: str) -> Value fails { GgufError } {
+    g.meta.lookup(key) ?? fail .Msg { msg: "missing GGUF key ${key}" }
+}
+
+// Total byte length of the model's file (diagnostic estimate; the oracle
+// sums its mapped shards).
+pub fn gguf_mapped_len(g: Gguf) -> u64 {
+    g.data.len()
+}
+
+// Whether a file holds only the n-gram table (`per_layer_token_embd.weight`).
+pub fn gguf_is_ple_only(tensors: Map<str, TensorInfo>) -> bool {
+    if tensors.len() == 0 { return false }
+    for k in tensors.keys_view() {
+        if k != PLE_TENSOR { return false }
+    }
+    true
+}
+
+// A standalone MTP draft head (`--mtp-model`): the nextn block of a model
+// and none of its layers.
+pub fn gguf_is_mtp_head(g: Gguf) -> bool {
+    let any_nextn = false
+    let any_blk0 = false
+    for k in g.tensors.keys_view() {
+        if k.contains(".nextn.eh_proj.") { any_nextn = true }
+        if k.starts_with("blk.0.") { any_blk0 = true }
+    }
+    any_nextn && !any_blk0
+}
+
+// Total size of the model's files and a hash of their headers and sizes:
+// two machines that compare these run the same file without hashing
+// gigabytes of weights. (Single-file form; the oracle iterates its shards.)
+pub fn gguf_header_hash(g: Gguf) -> (u64, u64) {
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push_bytes(g.data[..g.data_offset])
+    bytes.push_u64_le(g.data.len())
+    (g.data.len(), fnv1a64(bytes))
+}
+
+// Raw bytes for auxiliary metadata tensors whose GGML type is not in
+// GgmlType (e.g. EAGLE3 `d2t` I32/I64). Returns an owned copy; the oracle
+// returns a slice of the map.
+pub fn gguf_raw_bytes(g: Gguf, t: TensorInfo, byte_len: u64) -> Vec<u8> fails { GgufError } {
+    if t.offset > std.u64.MAX - g.data_offset { fail .Msg { msg: "GGUF tensor offset overflow" } }
+    let o = g.data_offset + t.offset
+    if o > g.data.len() || byte_len > g.data.len() - o { fail .Msg { msg: "GGUF tensor bytes out of range" } }
+    g.data.slice(o, o + byte_len)
+}
+
+// NOT PORTED: the oracle's Gguf.bytes sizes a tensor with
+// quant::GgmlType::row_bytes, which lands with the quant module.
+pub fn gguf_bytes(g: Gguf, t: TensorInfo) -> Vec<u8> fails { GgufError } {
+    fail .NotPorted { what: "gguf_bytes (needs quant GgmlType row_bytes)" }
+}
+
+// Whether a tensor name is one of the routed experts' matrices
+// (`expert_cache::MATS`, which names the same three).
+priv fn is_expert(name: str) -> bool {
+    name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_up_exps.weight") || name.ends_with("ffn_down_exps.weight")
+}
+
+// The page range `start..end` that covers `at..at + n`, rounded outward to
+// 4096-byte pages (`mlock` rounds to pages itself, so this only makes the
+// accounting in `mlock_experts` exact).
+pub fn page_range(at: u64, n: u64) -> (u64, u64) {
+    // The oracle writes this with a bitwise mask (`at & !4095`); Blood has
+    // no integer bitwise-not, so it is spelled arithmetically.
+    ((at / 4096) * 4096, ((at + n + 4095) / 4096) * 4096)
+}
+
+// Merges the (file, start, len) ranges that touch or overlap, sorted by file
+// and start. Two expert tensors can share a page (and so a range) and
+// adjacent tensors leave no gap; locking overlapping ranges twice would
+// count the shared pages twice.
+pub fn merge_ranges(rs: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
+    let sorted = rs.clone()
+    sorted.sort()
+    let out: Vec<(u64, u64, u64)> = Vec.new()
+    for r in sorted {
+        let f = r.0
+        let s = r.1
+        let l = r.2
+        let merged = false
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            if last.0 == f && s <= last.1 + last.2 {
+                let end = if last.1 + last.2 > s + l { last.1 + last.2 } else { s + l }
+                out[out.len() - 1] = (last.0, last.1, end - last.1)
+                merged = true
+            }
+        }
+        if !merged { out.push(r) }
+    }
+    out
+}
+
+// FNV-1a, 64-bit: a stable hash (the std hasher is not stable across
+// versions). The oracle's fnv1a64_iter over a byte iterator is folded into
+// this slice form.
+@overflow(wrap)
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h * 0x100000001b3
+    }
+    h
+}
+
+// Free RAM headroom kept when `STRATA_PRELOAD_PLE=1` warms a separate PLE
+// shard into the evictable page cache.
+pub const PLE_PRELOAD_MARGIN: u64 = 4 << 30
+
+// Whether the mapped model (`mapped` bytes) plus a separate PLE shard
+// (`len` bytes) fit in `budget` bytes of RAM with PLE_PRELOAD_MARGIN to
+// spare.
+pub fn preload_ple_fits(mapped: u64, len: u64, budget: u64) -> bool {
+    if mapped > std.u64.MAX - len { return false }
+    let sum = mapped + len
+    if sum > std.u64.MAX - PLE_PRELOAD_MARGIN { return false }
+    budget >= sum + PLE_PRELOAD_MARGIN
+}
+
+// Pure gating predicate for `STRATA_PRELOAD_PLE`: enabled, local FS, and
+// whole model + PLE shard fit in RAM budget.
+pub fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u64, budget: u64) -> bool {
+    enabled && !on_net_fs && preload_ple_fits(mapped, len, budget)
+}
+
+// ---------------------------------------------------------------------------
+// The GGUF byte-writer helpers (the oracle's push_gguf_str / push_gguf_kv).
+// ---------------------------------------------------------------------------
+
+pub fn push_gguf_str(mut buf: Vec<u8>, s: str) {
+    buf.push_u64_le(s.len())
+    buf.push_bytes(std.bytes.of_str(s))
+}
+
+pub fn push_gguf_kv(mut buf: Vec<u8>, n: u64, k: str, ty: u32, payload: [u8]) -> u64 {
+    push_gguf_str(mut buf, k)
+    buf.push_u32_le(ty)
+    buf.push_bytes(payload)
+    n + 1
+}
+
+// ---------------------------------------------------------------------------
+// The safetensors codebook helpers (the conversion subsystem itself is not
+// ported; see the header).
+// ---------------------------------------------------------------------------
+
+priv struct StTensor {
+    shape: Vec<u64>,
+    dtype: str,
+    raw: Vec<u8>,
+}
+
+// A selector codebook stored vocabulary-major (`[vocab, rank]`) as a tensor
+// of shape `[rank, vocab]`, which the row quantizer then stores rank-major:
+// one GGUF row a vocabulary entry.
+priv fn swapped_rows(st: StTensor, name: str) -> StTensor fails { GgufError } {
+    let r = st.shape[0]
+    let c = st.shape[1]
+    let elem: u64 = match st.dtype {
+        "BF16" | "F16" => 2,
+        "F32" => 4,
+        _ => fail .Msg { msg: "${name}: unsupported dtype ${st.dtype}" },
+    }
+    if st.raw.len() != r * c * elem {
+        fail .Msg { msg: "${name}: ${st.raw.len()} bytes for ${r}x${c} ${elem}-byte elements" }
+    }
+    let out: Vec<u8> = Vec.filled(st.raw.len(), 0)
+    for i in 0..r {
+        for j in 0..c {
+            let src = i * c * elem + j * elem
+            let dst = (j * r + i) * elem
+            for e in 0..elem { out[dst + e] = st.raw[src + e] }
+        }
+    }
+    let shape: Vec<u64> = Vec.new()
+    shape.push(st.shape[1])
+    shape.push(st.shape[0])
+    StTensor { shape: shape, dtype: st.dtype.clone(), raw: out }
+}
+
+// Whether a selector codebook of safetensors shape `shape` has to be
+// transposed so that one GGUF row is one vocabulary entry over `rank`:
+// `[vocab, rank]` is already that way, `[rank, vocab]` is not. The rank
+// decides, not which side is longer, so a square or small-vocabulary
+// codebook is not guessed.
+priv fn codebook_needs_transpose(shape: [u64], rank: u64, name: str) -> bool fails { GgufError } {
+    if shape.len() == 2 && shape[1] == rank { return false }
+    if shape.len() == 2 && shape[0] == rank { return true }
+    fail .Msg { msg: "${name}: shape has no side of the selector rank ${rank}" }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the pure-logic cases of the oracle's gguf test module (see header).
+// ---------------------------------------------------------------------------
+
+// A GGUF v3 file of F32 tensors, laid out exactly like the oracle test
+// helper write_gguf: (name, bytes) pairs, dims [bytes / 4, 1], offsets
+// advancing by the 32-byte alignment.
+priv fn build_gguf_bytes(tensors: [(str, u64)]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(0)
+    let off: u64 = 0
+    for t in tensors {
+        push_gguf_str(mut b, t.0)
+        b.push_u32_le(2)
+        b.push_u64_le(t.1 / 4)
+        b.push_u64_le(1)
+        b.push_u32_le(0)
+        b.push_u64_le(off)
+        off = off + (next_multiple_of(t.1, 32) ?? 0)
+    }
+    if b.len() % 32 != 0 { b.resize_u8(next_multiple_of(b.len(), 32) ?? b.len(), 0) }
+    let target = b.len() + off
+    if b.len() < target { b.resize_u8(target, 0) }
+    b
+}
+
+test "codebook orientation follows the rank" {
+    assert codebook_needs_transpose([248320, 256], 256, "c")? == false
+    assert codebook_needs_transpose([256, 248320], 256, "c")? == true
+    assert codebook_needs_transpose([64, 128], 128, "c")? == false
+    assert codebook_needs_transpose([128, 128], 128, "c")? == false
+    assert codebook_needs_transpose([128, 64], 128, "c")? == true
+    // The transpose itself: [2, 3] BF16 becomes [3, 2] with element (i, j)
+    // at (j, i).
+    let raw: Vec<u8> = Vec.new()
+    for v in 0..6 { raw.push_u16_le(v.to_u16()) }
+    let st = StTensor { shape: [2, 3], dtype: "BF16", raw: raw }
+    let t = swapped_rows(st, "c")?
+    assert t.shape == [3, 2]
+    let got: Vec<u64> = Vec.new()
+    for i in 0..6 {
+        got.push(t.raw[2 * i].to_u64() | (t.raw[2 * i + 1].to_u64() << 8))
+    }
+    assert got == [0, 3, 1, 4, 2, 5]
+}
+
+priv fn transpose_is_err(shape: [u64], rank: u64) -> bool {
+    try {
+        codebook_needs_transpose(shape, rank, "c")?
+        false
+    } catch {
+        GgufError.Msg { .. } => true,
+        GgufError.Truncated => true,
+        GgufError.NotPorted { .. } => true,
+    }
+}
+
+test "codebook orientation rejects a shape without the rank" {
+    assert transpose_is_err([256, 100, 3], 256)
+    assert transpose_is_err([100, 300], 256)
+}
+
+test "expert filter names three tensors" {
+    for n in ["blk.0.ffn_gate_exps.weight", "blk.47.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"] {
+        assert is_expert(n)
+    }
+    for n in ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight",
+        "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias"] {
+        assert !is_expert(n)
+    }
+}
+
+test "page ranges merge once" {
+    assert page_range(0, 1) == (0, 4096)
+    assert page_range(4096, 4096) == (4096, 8192)
+    assert page_range(1, 8192) == (0, 12288)
+    let input: Vec<(u64, u64, u64)> = Vec.new()
+    input.push((0, 8192, 4096))
+    input.push((0, 0, 8192))
+    input.push((1, 0, 4096))
+    input.push((1, 0, 4096))
+    input.push((0, 12288, 4096))
+    input.push((0, 20000, 32))
+    let m = merge_ranges(input)
+    assert m.len() == 3
+    assert m[0] == (0, 0, 16384)
+    assert m[1] == (0, 20000, 32)
+    assert m[2] == (1, 0, 4096)
+    let sum = m[0].2 + m[1].2 + m[2].2
+    assert sum == 16384 + 32 + 4096
+}
+
+test "mtp head is the nextn block alone" {
+    let head = gguf_parse(build_gguf_bytes([("blk.40.nextn.eh_proj.weight", 64), ("blk.40.attn_norm.weight", 64)]))?
+    assert gguf_is_mtp_head(head)
+    let full = gguf_parse(build_gguf_bytes([("blk.0.attn_norm.weight", 64), ("blk.40.nextn.eh_proj.weight", 64)]))?
+    assert !gguf_is_mtp_head(full)
+}
+
+test "parse reads back what the writer wrote" {
+    // Added for this port (no direct oracle counterpart): the oracle's
+    // writer helpers and parser agree on a header with an integer, a
+    // negative integer and a string value.
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(3)
+    let n: u64 = 0
+    n = push_gguf_kv(mut b, n, "general.architecture", 8, str_payload("qwen3"))
+    n = push_gguf_kv(mut b, n, "qwen3.block_count", 4, u32_payload(2))
+    n = push_gguf_kv(mut b, n, "qwen3.offset", 5, i32_payload(-1))
+    push_gguf_str(mut b, "token_embd.weight")
+    b.push_u32_le(2)
+    b.push_u64_le(16)
+    b.push_u64_le(8)
+    b.push_u32_le(0)
+    b.push_u64_le(0)
+    if b.len() % 32 != 0 { b.resize_u8(next_multiple_of(b.len(), 32) ?? b.len(), 0) }
+    let data_at = b.len()
+    b.resize_u8(data_at + 128, 0)
+    let g = gguf_parse(b)?
+    assert g.data_offset == data_at
+    assert gguf_get(g, "general.architecture")?.as_str() == .Some("qwen3")
+    assert gguf_get(g, "qwen3.block_count")?.as_u64() == .Some(2)
+    assert gguf_get(g, "qwen3.offset")?.as_u64() == .None
+    assert g.tensors.lookup("token_embd.weight") is .Some(_)
+}
+
+priv fn str_payload(s: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    push_gguf_str(mut p, s)
+    p
+}
+
+priv fn u32_payload(v: u32) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    p.push_u32_le(v)
+    p
+}
+
+priv fn i32_payload(v: i32) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    p.push_u32_le(v.to_u32())
+    p
+}
