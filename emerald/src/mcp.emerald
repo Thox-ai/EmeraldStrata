@@ -1,0 +1,835 @@
+// EmeraldStrata — emerald/src/mcp.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/mcp.rs (298 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 25): the PURE PROTOCOL SURFACE is
+// ported completely; the runtime (child processes,
+// stdio pipes, reader threads, the HTTP agent, mutexes)
+// is NOT PORTED, declared below. Ported:
+//   - mcp_parse: the `mcpServers` config file — server
+//     specs in key order (serde_json's Map order: the
+//     crate builds it without preserve_order, so keys
+//     sort), the command/url match with the oracle's
+//     exact bail texts, args/env/headers filtering.
+//   - mcp_timeout_secs: STRATA_MCP_TIMEOUT's rule over
+//     the supplied value (default 120).
+//   - mcp_pick_response and the message shapes:
+//     mcp_request / mcp_notification, the initialize
+//     params (protocolVersion 2025-06-18, clientInfo
+//     rustingstrata / 1.9.1 — the crate version at the
+//     oracle HEAD) and the initialized notification.
+//   - mcp_check_init: the protocolVersion negotiation
+//     over a supplied initialize result.
+//   - The HTTP answer's pure decisions: the event-stream
+//     content-type test, the session-id take, the
+//     status >= 400 bail, and mcp_sse_response (the SSE
+//     data: assembly over supplied lines).
+//   - mcp_stdio_step: one stdout line's decision (skip /
+//     answer a server request / the awaited response).
+//   - mcp_unwrap: rpc_inner's error extraction (a
+//     Remote error's message) and result take.
+//   - The tools/list pagination as a state machine
+//     (mcp_tools_new / mcp_tools_params /
+//     mcp_tools_page): the 1000-tool and 100-page caps,
+//     the repeated-cursor bail, the {name, description,
+//     inputSchema} projection, the id sequence (the
+//     Server's `next` starts at 1, initialize took id 1,
+//     each list page increments first).
+//   - mcp_call_shape: a tools/call result's text and
+//     is_error; mcp_find_server and the no-server text.
+//   - mcp_load: Hub::load's outcome over a supplied
+//     file read (missing file is an empty hub), and
+//     mcp_list_shape: Hub::list's JSON shape.
+//   Values are the canonical chat.emerald ChatJson.
+//
+// NOT PORTED (declared): Conn::open / Conn::send's
+// transports (process spawn, the cmd.exe shim rule,
+// ureq, the 16 MB answer cap's reader, recv_timeout and
+// its two timeout texts — "no answer to {method} in
+// {n} s" / "the server exited during {method}", whose
+// decision inputs are clock and channel state),
+// Server::up's rpc calls themselves (the pagination
+// decisions around them are ported), Hub's mutexes and
+// parallel start, Conn's Drop kill, and call's
+// connection drop on a Transport error (the decision —
+// Remote keeps the connection, Transport drops it — is
+// the oracle's rpc_inner result split, carried here by
+// mcp_unwrap's Remote arm vs a caller-side transport
+// failure).
+//
+// Declared differences:
+//   - anyhow texts: a config that is not JSON fails
+//     with "MCP config is not JSON"; serde's detail
+//     (which Hub::load's {:#} chain would append after
+//     ": ") is not reproduced (the chat / serve
+//     precedent). Rust's {:?} of a name or url in the
+//     bail texts is rendered with JSON string escaping
+//     (the chat precedent: the two differ only for
+//     control characters outside the common escapes).
+//   - mcp_compact (serde's Value Display, used for an
+//     unsupported protocolVersion) prints numbers in
+//     their source spelling and object keys in stored
+//     order; serde normalises a float's spelling and
+//     its Map is sorted. Scalars — the realistic case —
+//     are exact.
+//   - The event-stream test trims ASCII whitespace;
+//     the oracle's str::trim is Unicode.
+//   - SSE lines arrive supplied (BufRead::lines has
+//     already stripped the line terminator, CRLF
+//     included, as the oracle reads it).
+//   The oracle file has no Rust tests; the tests below
+//   are the port's own, with expectations from the
+//   source text.
+
+namespace emeraldstrata
+
+pub enum McpError {
+    Msg { msg: str },
+}
+
+// A server of the config file.
+pub enum McpSpec {
+    Stdio { command: str, args: Vec<str>, env: Vec<(str, str)> },
+    Http { url: str, headers: Vec<(str, str)> },
+}
+
+pub const MCP_VERSION: str = "2025-06-18"
+pub const MCP_MAX_TOOLS: u64 = 1000
+pub const MCP_MAX_TOOL_PAGES: u64 = 100
+
+priv fn mcp_key_cmp(a: str, b: str) -> Ordering {
+    if a < b { .Less } else { if a > b { .Greater } else { .Equal } }
+}
+
+priv fn mcp_has_key(j: ChatJson, k: str) -> bool {
+    if j is .Obj(pairs) {
+        for (key, val) in pairs {
+            if key == k { return true }
+        }
+    }
+    false
+}
+
+// Rust's u64 parse: an optional '+', then digits;
+// empty, junk and overflow fail.
+priv fn mcp_parse_u64(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    if b.is_empty() { return .None }
+    let start = if b[0] == 43 { 1u64 } else { 0u64 }
+    if start >= b.len() { return .None }
+    let v = 0u64
+    for i in start..b.len() {
+        let c = b[i]
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+// serde_json::Value's Display (compact), in stored
+// key order; see the header for the declared limits.
+pub fn mcp_compact(j: ChatJson) -> str {
+    if j is .Null { return "null" }
+    if j is .Bool(x) { return if x { "true" } else { "false" } }
+    if j is .Num(tx) { return tx.clone() }
+    if j is .Str(s) { return chat_json_escape(s.clone()) }
+    if j is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(mcp_compact(x.clone())) }
+        return std.text.join(["[", std.text.join(parts, ","), "]"], "")
+    }
+    if j is .Obj(pairs) {
+        let parts: Vec<str> = Vec.new()
+        for (k, v) in pairs {
+            parts.push(std.text.join([chat_json_escape(k.clone()), ":", mcp_compact(v.clone())], ""))
+        }
+        return std.text.join(["{", std.text.join(parts, ","), "}"], "")
+    }
+    ""
+}
+
+// The string-valued entries of an object, in key
+// order (parse's `strs` closure).
+priv fn mcp_strs(v: ChatJson) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if v is .Obj(pairs) {
+        let sorted = pairs.clone()
+        sorted.sort_by({ (a, b) -> Ordering => mcp_key_cmp(a.0, b.0) })
+        for (k, val) in sorted {
+            if val is .Str(s) { out.push((k.clone(), s.clone())) }
+        }
+    }
+    out
+}
+
+// The string elements of a server's `args` array.
+priv fn mcp_args(s: ChatJson) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let a = chat_json_get(s, "args")
+    if a is .Arr(items) {
+        for x in items {
+            if x is .Str(t) { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+// The servers of a config file's text, in key order.
+pub fn mcp_parse(text: str) -> Vec<(str, McpSpec)> fails { McpError } {
+    let parsed = chat_json_parse(text.clone())
+    if parsed is .None {
+        fail .Msg { msg: "MCP config is not JSON" }
+    }
+    let v: ChatJson = if parsed is .Some(x) { x } else { .Null }
+    let servers = chat_json_get(v.clone(), "mcpServers")
+    let out: Vec<(str, McpSpec)> = Vec.new()
+    if servers is .Obj(pairs) {
+        let sorted = pairs.clone()
+        sorted.sort_by({ (a, b) -> Ordering => mcp_key_cmp(a.0, b.0) })
+        for (name, s) in sorted {
+            let cmd = chat_json_as_str(chat_json_get(s.clone(), "command"))
+            let url = chat_json_as_str(chat_json_get(s.clone(), "url"))
+            if cmd is .Some(c) {
+                out.push((name.clone(), .Stdio { command: c.clone(), args: mcp_args(s.clone()), env: mcp_strs(chat_json_get(s.clone(), "env")) }))
+            } else if url is .Some(u) {
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    out.push((name.clone(), .Http { url: u.clone(), headers: mcp_strs(chat_json_get(s.clone(), "headers")) }))
+                } else {
+                    fail .Msg { msg: std.text.join(["MCP server ", chat_json_escape(name.clone()), ": url ", chat_json_escape(u.clone()), " is not http or https"], "") }
+                }
+            } else {
+                fail .Msg { msg: std.text.join(["MCP server ", chat_json_escape(name.clone()), " has neither \"command\" nor \"url\""], "") }
+            }
+        }
+    }
+    out
+}
+
+// Seconds to wait for one answer: the supplied
+// STRATA_MCP_TIMEOUT value parsed as the oracle
+// parses it, else 120.
+pub fn mcp_timeout_secs(env_val: Option<str>) -> u64 {
+    if env_val is .Some(s) {
+        let n = mcp_parse_u64(s.clone())
+        if n is .Some(x) { return x }
+    }
+    120
+}
+
+// ---------------------------------------------------------------------------
+// Messages.
+// ---------------------------------------------------------------------------
+
+pub fn mcp_request(id: u64, method: str, params: ChatJson) -> ChatJson {
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("jsonrpc", .Str("2.0")))
+    pairs.push(("id", .Num(std.text.show(id))))
+    pairs.push(("method", .Str(method.clone())))
+    pairs.push(("params", params.clone()))
+    .Obj(pairs)
+}
+
+pub fn mcp_notification(method: str) -> ChatJson {
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("jsonrpc", .Str("2.0")))
+    pairs.push(("method", .Str(method.clone())))
+    .Obj(pairs)
+}
+
+// initialize's params (crate version 1.9.1 at the
+// oracle HEAD: env!("CARGO_PKG_VERSION")).
+pub fn mcp_initialize_params() -> ChatJson {
+    let info: Vec<(str, ChatJson)> = Vec.new()
+    info.push(("name", .Str("rustingstrata")))
+    info.push(("version", .Str("1.9.1")))
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("protocolVersion", .Str(MCP_VERSION)))
+    pairs.push(("capabilities", .Obj(Vec.new())))
+    pairs.push(("clientInfo", .Obj(info)))
+    .Obj(pairs)
+}
+
+pub fn mcp_initialized_notification() -> ChatJson {
+    mcp_notification("notifications/initialized")
+}
+
+// The version negotiation over initialize's result:
+// .None when the result names no version (or null);
+// the version when it is one of the supported three;
+// a failure otherwise. Only the HTTP connection keeps
+// the negotiated version (Conn::open's rule).
+pub fn mcp_check_init(init: ChatJson) -> Option<str> fails { McpError } {
+    if !mcp_has_key(init.clone(), "protocolVersion") { return .None }
+    let v = chat_json_get(init.clone(), "protocolVersion")
+    if v is .Null { return .None }
+    if v is .Str(s) {
+        if s == "2025-06-18" || s == "2025-03-26" || s == "2024-11-05" {
+            return .Some(s.clone())
+        }
+    }
+    fail .Msg { msg: std.text.join(["unsupported MCP protocolVersion ", mcp_compact(v.clone())], "") }
+}
+
+// A response to request `id`: an object with that id
+// and no method, or the first such element of an
+// array (a batch).
+priv fn mcp_is_response(m: ChatJson, id: u64) -> bool {
+    if !(m is .Obj(_)) { return false }
+    if mcp_has_key(m.clone(), "method") { return false }
+    let idv = chat_json_get(m.clone(), "id")
+    if idv is .Num(tx) {
+        let n = mcp_parse_u64(tx.clone())
+        if n is .Some(x) { return x == id }
+    }
+    false
+}
+
+pub fn mcp_pick_response(v: ChatJson, id: u64) -> Option<ChatJson> {
+    if v is .Arr(items) {
+        for x in items {
+            if mcp_is_response(x.clone(), id) { return .Some(x.clone()) }
+        }
+        return .None
+    }
+    if mcp_is_response(v.clone(), id) { return .Some(v.clone()) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The HTTP answer's pure decisions.
+// ---------------------------------------------------------------------------
+
+priv fn mcp_ascii_trim(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    let out: Vec<u8> = Vec.new()
+    for i in lo..hi { out.push(b[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn mcp_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b { out.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+// Whether a Content-Type header names an event
+// stream (the part before ';', trimmed, any case).
+pub fn mcp_is_event_stream(content_type: Option<str>) -> bool {
+    if content_type is .Some(ct) {
+        let parts = ct.split(";")
+        if parts.is_empty() { return false }
+        return mcp_ascii_lower(mcp_ascii_trim(parts[0].clone())) == "text/event-stream"
+    }
+    false
+}
+
+// The session after a response: a non-empty
+// mcp-session-id header replaces it.
+pub fn mcp_session_take(current: Option<str>, header: Option<str>) -> Option<str> {
+    if header is .Some(s) {
+        if !s.is_empty() { return .Some(s.clone()) }
+    }
+    current.clone()
+}
+
+// An HTTP status of 400 or more is a failure naming
+// the url and the status.
+pub fn mcp_http_check(url: str, status: u64) -> () fails { McpError } {
+    if status >= 400 {
+        fail .Msg { msg: std.text.join([url.clone(), " answered HTTP ", std.text.show(status)], "") }
+    }
+}
+
+// Bytes [from, end) of s as text.
+priv fn mcp_byte_tail(s: str, from: u64) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for i in from..b.len() { out.push(b[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn mcp_sse_flush(data: Vec<str>, id: u64) -> Option<ChatJson> {
+    if data.is_empty() { return .None }
+    let payload = std.text.join(data.clone(), "\n")
+    let v = chat_json_parse(payload)
+    if v is .Some(x) { return mcp_pick_response(x, id) }
+    .None
+}
+
+// An event-stream answer over its supplied lines:
+// the response to `id`, or the oracle's failure when
+// the stream ends without one. A `data:` line's
+// payload drops one leading space; a bare `data`
+// line contributes an empty payload line; a blank
+// line flushes the accumulated payload.
+pub fn mcp_sse_response(lines: Vec<str>, url: str, id: u64) -> Option<ChatJson> fails { McpError } {
+    let data: Vec<str> = Vec.new()
+    for l in lines {
+        if l.is_empty() {
+            let v = mcp_sse_flush(data.clone(), id)
+            data.clear()
+            if v is .Some(x) { return .Some(x) }
+        } else if l.starts_with("data:") {
+            let rest = mcp_byte_tail(l.clone(), 5)
+            if rest.starts_with(" ") {
+                data.push(mcp_byte_tail(rest.clone(), 1))
+            } else {
+                data.push(rest)
+            }
+        } else if l == "data" {
+            data.push("")
+        }
+    }
+    let v = mcp_sse_flush(data.clone(), id)
+    if v is .Some(x) { return .Some(x) }
+    fail .Msg { msg: std.text.join([url.clone(), ": the stream ended without an answer"], "") }
+}
+
+// ---------------------------------------------------------------------------
+// The stdio line decision and the rpc result.
+// ---------------------------------------------------------------------------
+
+pub enum McpStep {
+    Skip,
+    Reply(ChatJson),
+    Got(ChatJson),
+}
+
+// One server stdout line while request `want` is
+// outstanding: not JSON, or a notification, or an
+// answer to another request is skipped; a server
+// request is answered (ping with an empty result,
+// anything else with -32601 "not supported"); the
+// awaited response is Got.
+pub fn mcp_stdio_step(line: str, want: u64) -> McpStep {
+    let parsed = chat_json_parse(line.clone())
+    if parsed is .None { return .Skip }
+    let v: ChatJson = if parsed is .Some(x) { x } else { .Null }
+    if v is .Obj(_) && mcp_has_key(v.clone(), "method") {
+        let idv = chat_json_get(v.clone(), "id")
+        if idv is .Null { return .Skip }
+        let m = chat_json_as_str(chat_json_get(v.clone(), "method"))
+        let ping = if m is .Some(ms) { ms == "ping" } else { false }
+        if ping {
+            let pairs: Vec<(str, ChatJson)> = Vec.new()
+            pairs.push(("jsonrpc", .Str("2.0")))
+            pairs.push(("id", idv.clone()))
+            pairs.push(("result", .Obj(Vec.new())))
+            return .Reply(.Obj(pairs))
+        }
+        let err: Vec<(str, ChatJson)> = Vec.new()
+        err.push(("code", .Num("-32601")))
+        err.push(("message", .Str("not supported")))
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("jsonrpc", .Str("2.0")))
+        pairs.push(("id", idv.clone()))
+        pairs.push(("error", .Obj(err)))
+        return .Reply(.Obj(pairs))
+    }
+    let picked = mcp_pick_response(v.clone(), want)
+    if picked is .Some(x) { return .Got(x) }
+    .Skip
+}
+
+// rpc_inner's split of a response value: a Remote
+// error (its message) or the result (Null when the
+// response has none).
+pub enum McpUnwrap {
+    Result(ChatJson),
+    Remote(str),
+}
+
+pub fn mcp_unwrap(v: ChatJson) -> McpUnwrap {
+    if mcp_has_key(v.clone(), "error") {
+        let e = chat_json_get(v.clone(), "error")
+        if !(e is .Null) {
+            let m1 = chat_json_as_str(chat_json_get(e.clone(), "message"))
+            if m1 is .Some(s) { return .Remote(s.clone()) }
+            let m2 = chat_json_as_str(e.clone())
+            if m2 is .Some(s) { return .Remote(s.clone()) }
+            return .Remote("MCP error")
+        }
+    }
+    .Result(chat_json_get(v.clone(), "result"))
+}
+
+// ---------------------------------------------------------------------------
+// tools/list pagination.
+// ---------------------------------------------------------------------------
+
+pub struct McpTools {
+    tools: Vec<ChatJson>,
+    seen: Vec<str>,
+    pages: u64,
+    next: u64,
+    cursor: Option<str>,
+}
+
+pub enum McpPage {
+    More(str),
+    Done,
+}
+
+// A fresh pagination: the Server's `next` starts at
+// 1 (initialize, called by Conn::open, used id 1).
+pub fn mcp_tools_new() -> McpTools {
+    McpTools { tools: Vec.new(), seen: Vec.new(), pages: 0, next: 1, cursor: .None }
+}
+
+// The id the next tools/list request uses (each page
+// increments `next` before its call).
+pub fn mcp_tools_request_id(st: McpTools) -> u64 {
+    st.next + 1
+}
+
+// A page's params: {} or {"cursor": ...}.
+pub fn mcp_tools_params(st: McpTools) -> ChatJson {
+    if st.cursor is .Some(c) {
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("cursor", .Str(c.clone())))
+        return .Obj(pairs)
+    }
+    .Obj(Vec.new())
+}
+
+pub fn mcp_tools_list(st: McpTools) -> Vec<ChatJson> {
+    st.tools.clone()
+}
+
+// One tools/list result folded into the state: the
+// caps and the repeated-cursor rule fail with the
+// oracle's texts, in the oracle's check order.
+pub fn mcp_tools_page(move st: McpTools, result: ChatJson) -> (McpTools, McpPage) fails { McpError } {
+    st.pages = st.pages + 1
+    st.next = st.next + 1
+    let page = chat_json_get(result.clone(), "tools")
+    let items: Vec<ChatJson> = if page is .Arr(xs) { xs } else { Vec.new() }
+    if st.tools.len() + items.len() > MCP_MAX_TOOLS {
+        fail .Msg { msg: "tools/list exceeded 1000 tools" }
+    }
+    for t in items {
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("name", chat_json_get(t.clone(), "name")))
+        pairs.push(("description", chat_json_get(t.clone(), "description")))
+        pairs.push(("inputSchema", chat_json_get(t.clone(), "inputSchema")))
+        st.tools.push(.Obj(pairs))
+    }
+    let nc = chat_json_as_str(chat_json_get(result.clone(), "nextCursor"))
+    if nc is .None { return (st, .Done) }
+    let next = if nc is .Some(s) { s } else { "" }
+    if next.is_empty() { return (st, .Done) }
+    if st.seen.contains(next.clone()) {
+        fail .Msg { msg: std.text.join(["tools/list repeated pagination cursor ", chat_json_escape(next.clone())], "") }
+    }
+    st.seen.push(next.clone())
+    if st.pages >= MCP_MAX_TOOL_PAGES {
+        fail .Msg { msg: "tools/list exceeded 100 pages" }
+    }
+    st.cursor = .Some(next.clone())
+    (st, .More(next))
+}
+
+// ---------------------------------------------------------------------------
+// tools/call shaping, the hub's load and list.
+// ---------------------------------------------------------------------------
+
+// A tools/call result as the model reads it: the
+// text blocks joined, other blocks as "[type]"
+// ("[content]" when a block has no type), and
+// is_error.
+pub fn mcp_call_shape(result: ChatJson) -> (str, bool) {
+    let content = chat_json_get(result.clone(), "content")
+    let parts: Vec<str> = Vec.new()
+    if content is .Arr(blocks) {
+        for b in blocks {
+            let ty = chat_json_as_str(chat_json_get(b.clone(), "type"))
+            if ty is .Some(t) {
+                if t == "text" {
+                    let tx = chat_json_as_str(chat_json_get(b.clone(), "text"))
+                    parts.push(if tx is .Some(s) { s.clone() } else { "" })
+                } else {
+                    parts.push(std.text.join(["[", t.clone(), "]"], ""))
+                }
+            } else {
+                parts.push("[content]")
+            }
+        }
+    }
+    let ie = chat_json_get(result.clone(), "isError")
+    let is_err = if ie is .Bool(x) { x } else { false }
+    (std.text.join(parts, "\n"), is_err)
+}
+
+// The index of server `want` in the hub's name list.
+pub fn mcp_find_server(names: Vec<str>, want: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+pub fn mcp_no_server_msg(server: str) -> str {
+    std.text.join(["no MCP server ", chat_json_escape(server.clone())], "")
+}
+
+// Hub::load's outcome over a supplied file read.
+pub enum McpRead {
+    Missing,
+    Text(str),
+    IoError(str),
+}
+
+pub fn mcp_load(read: McpRead, path: str) -> (Vec<(str, McpSpec)>, Option<str>) {
+    if read is .Missing {
+        let empty: Vec<(str, McpSpec)> = Vec.new()
+        return (empty, .None)
+    }
+    if read is .IoError(e) {
+        let empty: Vec<(str, McpSpec)> = Vec.new()
+        return (empty, .Some(std.text.join([path.clone(), ": ", e.clone()], "")))
+    }
+    if read is .Text(t) {
+        let r = try { let specs = mcp_parse(t.clone())?; let ok: (Vec<(str, McpSpec)>, Option<str>) = (specs, .None); ok } catch { McpError.Msg { msg } => { let empty: Vec<(str, McpSpec)> = Vec.new(); let out: (Vec<(str, McpSpec)>, Option<str>) = (empty, .Some(msg.clone())); out } }
+        return r
+    }
+    (Vec.new(), .None)
+}
+
+// Hub::list's JSON shape over supplied server states
+// (name, error, tools).
+pub fn mcp_list_shape(path: str, error: Option<str>, servers: Vec<(str, Option<str>, Vec<ChatJson>)>) -> ChatJson {
+    let list: Vec<ChatJson> = Vec.new()
+    for (name, err, tools) in servers {
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("error", if err is .Some(e) { .Str(e.clone()) } else { .Null }))
+        pairs.push(("tools", .Arr(tools.clone())))
+        list.push(.Obj(pairs))
+    }
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("path", .Str(path.clone())))
+    pairs.push(("error", if error is .Some(e) { .Str(e.clone()) } else { .Null }))
+    pairs.push(("servers", .Arr(list)))
+    .Obj(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// Tests (the port's own; the oracle file has no Rust
+// tests — expectations are from the source text).
+// ---------------------------------------------------------------------------
+
+priv fn mcp_test_json(text: str) -> ChatJson {
+    let v = chat_json_parse(text.clone())
+    if v is .Some(x) { return x }
+    .Null
+}
+
+priv fn mcp_test_text(j: ChatJson) -> str {
+    chats_json_text(j)
+}
+
+test "mcp parse config" {
+    let text = "{\"mcpServers\": {\"zeta\": {\"url\": \"https://z.example/mcp\", \"headers\": {\"B\": \"2\", \"A\": \"1\", \"Skip\": 3}}, \"alpha\": {\"command\": \"npx\", \"args\": [\"-y\", \"srv\", 4], \"env\": {\"K\": \"v\", \"N\": 1}}, \"mid\": {\"command\": \"c\", \"url\": \"https://ignored\"}}}"
+    let specs = mcp_parse(text)?
+    assert specs.len() == 3
+    // Key order (serde's Map), not the file's order.
+    assert specs[0].0 == "alpha" && specs[1].0 == "mid" && specs[2].0 == "zeta"
+    if specs[0].1 is .Stdio { command, args, env } {
+        assert command == "npx"
+        assert args.len() == 2 && args[0] == "-y" && args[1] == "srv"
+        assert env.len() == 1 && env[0].0 == "K" && env[0].1 == "v"
+    } else { assert false }
+    // A command wins over a url.
+    if specs[1].1 is .Stdio { command, args, env } {
+        assert command == "c" && args.is_empty() && env.is_empty()
+    } else { assert false }
+    if specs[2].1 is .Http { url, headers } {
+        assert url == "https://z.example/mcp"
+        assert headers.len() == 2 && headers[0].0 == "A" && headers[1].0 == "B"
+    } else { assert false }
+    // No mcpServers at all: an empty list.
+    assert mcp_parse("{}")?.is_empty()
+    assert mcp_parse("{\"mcpServers\": []}")?.is_empty()
+}
+
+test "mcp parse errors" {
+    let e1 = try { mcp_parse("{\"mcpServers\": {\"s\": {\"url\": \"ftp://x\"}}}")?; "" } catch { McpError.Msg { msg } => msg }
+    assert e1 == "MCP server \"s\": url \"ftp://x\" is not http or https"
+    let e2 = try { mcp_parse("{\"mcpServers\": {\"s\": {\"args\": []}}}")?; "" } catch { McpError.Msg { msg } => msg }
+    assert e2 == "MCP server \"s\" has neither \"command\" nor \"url\""
+    let e3 = try { mcp_parse("not json")?; "" } catch { McpError.Msg { msg } => msg }
+    assert e3 == "MCP config is not JSON"
+    // A non-string command falls through to the url arms.
+    let e4 = try { mcp_parse("{\"mcpServers\": {\"s\": {\"command\": 3}}}")?; "" } catch { McpError.Msg { msg } => msg }
+    assert e4 == "MCP server \"s\" has neither \"command\" nor \"url\""
+}
+
+test "mcp timeout and init" {
+    assert mcp_timeout_secs(.None) == 120
+    assert mcp_timeout_secs(.Some("30")) == 30
+    assert mcp_timeout_secs(.Some("0")) == 0
+    assert mcp_timeout_secs(.Some("abc")) == 120
+    assert mcp_timeout_secs(.Some("")) == 120
+    assert mcp_timeout_secs(.Some("-5")) == 120
+    assert mcp_timeout_secs(.Some("99999999999999999999999999")) == 120
+    let req = mcp_request(1, "initialize", mcp_initialize_params())
+    assert mcp_test_text(req.clone()) == "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"clientInfo\":{\"name\":\"rustingstrata\",\"version\":\"1.9.1\"},\"protocolVersion\":\"2025-06-18\"}}"
+    assert mcp_test_text(mcp_initialized_notification()) == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert mcp_check_init(mcp_test_json("{\"protocolVersion\": \"2025-03-26\"}"))? is .Some("2025-03-26")
+    assert mcp_check_init(mcp_test_json("{}"))? is .None
+    assert mcp_check_init(mcp_test_json("{\"protocolVersion\": null}"))? is .None
+    let e = try { mcp_check_init(mcp_test_json("{\"protocolVersion\": \"1999-01-01\"}"))?; "" } catch { McpError.Msg { msg } => msg }
+    assert e == "unsupported MCP protocolVersion \"1999-01-01\""
+    let e2 = try { mcp_check_init(mcp_test_json("{\"protocolVersion\": 7}"))?; "" } catch { McpError.Msg { msg } => msg }
+    assert e2 == "unsupported MCP protocolVersion 7"
+}
+
+test "mcp pick response and unwrap" {
+    let arr = mcp_test_json("[{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"x\"}, {\"id\": 2, \"result\": 5}, {\"id\": 1, \"result\": 6}]")
+    let got = mcp_pick_response(arr.clone(), 1)
+    if got is .Some(v) {
+        assert mcp_test_text(chat_json_get(v.clone(), "result")) == "6"
+    } else { assert false }
+    assert mcp_pick_response(arr.clone(), 3) is .None
+    // A method key disqualifies even with a matching id.
+    assert mcp_pick_response(mcp_test_json("{\"id\": 1, \"method\": \"ping\"}"), 1) is .None
+    // A float id does not equal the integer request id.
+    assert mcp_pick_response(mcp_test_json("{\"id\": 1.0, \"result\": 1}"), 1) is .None
+    let r1 = mcp_unwrap(mcp_test_json("{\"id\": 1, \"result\": {\"a\": 1}}"))
+    if r1 is .Result(v) { assert mcp_test_text(v.clone()) == "{\"a\":1}" } else { assert false }
+    let r2 = mcp_unwrap(mcp_test_json("{\"id\": 1}"))
+    if r2 is .Result(v) { assert v is .Null } else { assert false }
+    let r3 = mcp_unwrap(mcp_test_json("{\"id\": 1, \"error\": {\"code\": -1, \"message\": \"boom\"}}"))
+    if r3 is .Remote(m) { assert m == "boom" } else { assert false }
+    let r4 = mcp_unwrap(mcp_test_json("{\"id\": 1, \"error\": \"plain\"}"))
+    if r4 is .Remote(m) { assert m == "plain" } else { assert false }
+    let r5 = mcp_unwrap(mcp_test_json("{\"id\": 1, \"error\": {\"code\": -1}}"))
+    if r5 is .Remote(m) { assert m == "MCP error" } else { assert false }
+    // A null error is no error.
+    let r6 = mcp_unwrap(mcp_test_json("{\"id\": 1, \"error\": null, \"result\": 2}"))
+    if r6 is .Result(v) { assert mcp_test_text(v.clone()) == "2" } else { assert false }
+}
+
+test "mcp stdio step" {
+    if mcp_stdio_step("{\"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"ping\"}", 1) is .Reply(a) {
+        assert mcp_test_text(a.clone()) == "{\"id\":9,\"jsonrpc\":\"2.0\",\"result\":{}}"
+    } else { assert false }
+    if mcp_stdio_step("{\"id\": \"x\", \"method\": \"tools/list\"}", 1) is .Reply(a) {
+        assert mcp_test_text(a.clone()) == "{\"error\":{\"code\":-32601,\"message\":\"not supported\"},\"id\":\"x\",\"jsonrpc\":\"2.0\"}"
+    } else { assert false }
+    assert mcp_stdio_step("{\"method\": \"notifications/progress\"}", 1) is .Skip
+    assert mcp_stdio_step("server banner, not json", 1) is .Skip
+    assert mcp_stdio_step("{\"id\": 2, \"result\": 1}", 1) is .Skip
+    if mcp_stdio_step("{\"id\": 1, \"result\": 1}", 1) is .Got(v) {
+        assert mcp_test_text(chat_json_get(v.clone(), "result")) == "1"
+    } else { assert false }
+    // A batch line is scanned for the awaited response.
+    if mcp_stdio_step("[{\"id\": 7, \"result\": 1}, {\"id\": 1, \"result\": 2}]", 1) is .Got(v) {
+        assert mcp_test_text(chat_json_get(v.clone(), "result")) == "2"
+    } else { assert false }
+}
+
+test "mcp sse and http decisions" {
+    assert mcp_is_event_stream(.Some("text/event-stream"))
+    assert mcp_is_event_stream(.Some("text/event-stream; charset=utf-8"))
+    assert mcp_is_event_stream(.Some("Text/Event-Stream"))
+    assert !mcp_is_event_stream(.Some("application/json"))
+    assert !mcp_is_event_stream(.None)
+    assert mcp_session_take(.None, .Some("s1")) is .Some("s1")
+    assert mcp_session_take(.Some("s0"), .Some("")) is .Some("s0")
+    assert mcp_session_take(.Some("s0"), .None) is .Some("s0")
+    mcp_http_check("http://x", 200)?
+    let e = try { mcp_http_check("http://x", 404)?; "" } catch { McpError.Msg { msg } => msg }
+    assert e == "http://x answered HTTP 404"
+    let lines: Vec<str> = Vec.new()
+    lines.push(": comment")
+    lines.push("data: {\"id\": 1,")
+    lines.push("data:\"result\": 5}")
+    lines.push("")
+    lines.push("data: {\"id\": 1, \"result\": 6}")
+    lines.push("")
+    let v = mcp_sse_response(lines.clone(), "http://x", 1)?
+    if v is .Some(r) {
+        assert mcp_test_text(chat_json_get(r.clone(), "result")) == "5"
+    } else { assert false }
+    // A bare `data` line contributes an empty payload line.
+    let lines2: Vec<str> = Vec.new()
+    lines2.push("data")
+    lines2.push("")
+    let e2 = try { mcp_sse_response(lines2.clone(), "http://x", 1)?; "" } catch { McpError.Msg { msg } => msg }
+    assert e2 == "http://x: the stream ended without an answer"
+}
+
+test "mcp tools pagination" {
+    let st = mcp_tools_new()
+    assert mcp_tools_request_id(st.clone()) == 2
+    assert mcp_test_text(mcp_tools_params(st.clone())) == "{}"
+    let page1 = mcp_test_json("{\"tools\": [{\"name\": \"a\", \"description\": \"A\", \"inputSchema\": {\"type\": \"object\"}, \"extra\": 1}, {\"name\": \"b\"}], \"nextCursor\": \"c1\"}")
+    let (st, p1) = mcp_tools_page(st, page1)?
+    assert p1 is .More("c1")
+    assert mcp_tools_request_id(st.clone()) == 3
+    assert mcp_test_text(mcp_tools_params(st.clone())) == "{\"cursor\":\"c1\"}"
+    let tools = mcp_tools_list(st.clone())
+    assert tools.len() == 2
+    assert mcp_test_text(tools[0].clone()) == "{\"description\":\"A\",\"inputSchema\":{\"type\":\"object\"},\"name\":\"a\"}"
+    assert mcp_test_text(tools[1].clone()) == "{\"description\":null,\"inputSchema\":null,\"name\":\"b\"}"
+    let page2 = mcp_test_json("{\"tools\": [{\"name\": \"c\"}]}")
+    let (st, p2) = mcp_tools_page(st, page2)?
+    assert p2 is .Done
+    assert mcp_tools_list(st.clone()).len() == 3
+    // A repeated cursor fails.
+    let st2 = mcp_tools_new()
+    let (st2, _) = mcp_tools_page(st2, mcp_test_json("{\"tools\": [], \"nextCursor\": \"x\"}"))?
+    let e1 = try { mcp_tools_page(st2, mcp_test_json("{\"tools\": [], \"nextCursor\": \"x\"}"))?; "" } catch { McpError.Msg { msg } => msg }
+    assert e1 == "tools/list repeated pagination cursor \"x\""
+    // The page cap: 99 pages in, one more with a cursor fails.
+    let st3 = mcp_tools_new()
+    for i in 0..99 {
+        let pg = mcp_test_json(std.text.join(["{\"tools\": [], \"nextCursor\": \"c", std.text.show(i), "\"}"], ""))
+        let (s3, _) = mcp_tools_page(st3, pg)?
+        st3 = s3
+    }
+    let e2 = try { mcp_tools_page(st3, mcp_test_json("{\"tools\": [], \"nextCursor\": \"c99\"}"))?; "" } catch { McpError.Msg { msg } => msg }
+    assert e2 == "tools/list exceeded 100 pages"
+    // The tool cap.
+    let big: Vec<ChatJson> = Vec.new()
+    for i in 0..1001 { big.push(mcp_test_json("{\"name\": \"t\"}")) }
+    let pageb: Vec<(str, ChatJson)> = Vec.new()
+    pageb.push(("tools", .Arr(big)))
+    let e3 = try { mcp_tools_page(mcp_tools_new(), .Obj(pageb))?; "" } catch { McpError.Msg { msg } => msg }
+    assert e3 == "tools/list exceeded 1000 tools"
+    // An empty nextCursor ends the list.
+    let (st4, p4) = mcp_tools_page(mcp_tools_new(), mcp_test_json("{\"tools\": [], \"nextCursor\": \"\"}"))?
+    assert p4 is .Done
+}
+
+test "mcp call shape, load and list shape" {
+    let (text, is_err) = mcp_call_shape(mcp_test_json("{\"content\": [{\"type\": \"text\", \"text\": \"hi\"}, {\"type\": \"image\", \"data\": \"...\"}, {\"data\": 1}, {\"type\": \"text\"}], \"isError\": true}"))
+    assert text == "hi\n[image]\n[content]\n"
+    assert is_err
+    let (text2, is_err2) = mcp_call_shape(mcp_test_json("{\"content\": []}"))
+    assert text2 == "" && !is_err2
+    assert mcp_find_server(["a", "b"], "b") is .Some(1)
+    assert mcp_find_server(["a"], "z") is .None
+    assert mcp_no_server_msg("srv") == "no MCP server \"srv\""
+    let (specs, err) = mcp_load(.Missing, "/p/mcp.json")
+    assert specs.is_empty() && err is .None
+    let (specs2, err2) = mcp_load(.IoError("permission denied"), "/p/mcp.json")
+    assert specs2.is_empty() && err2 is .Some("/p/mcp.json: permission denied")
+    let (specs3, err3) = mcp_load(.Text("{\"mcpServers\": {\"a\": {\"command\": \"x\"}}}"), "/p/mcp.json")
+    assert specs3.len() == 1 && err3 is .None
+    let (specs4, err4) = mcp_load(.Text("nope"), "/p/mcp.json")
+    assert specs4.is_empty() && err4 is .Some("MCP config is not JSON")
+    let shape = mcp_list_shape("/p/mcp.json", .None, [("a", .Some("down"), Vec.new()), ("b", .None, Vec.new())])
+    assert mcp_test_text(shape.clone()) == "{\"error\":null,\"path\":\"/p/mcp.json\",\"servers\":[{\"error\":\"down\",\"name\":\"a\",\"tools\":[]},{\"error\":null,\"name\":\"b\",\"tools\":[]}]}"
+}
