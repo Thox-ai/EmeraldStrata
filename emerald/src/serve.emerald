@@ -1,0 +1,3774 @@
+// EmeraldStrata — emerald/src/serve.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/serve.rs (2184 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 23): PURE SURFACE complete. The server
+// runtime's pure logic is ported over caller-supplied data:
+// the request reader over a byte array (the oracle's take()
+// windows as budgets), request validation and ChatRequest
+// construction, host/CORS/key checks, the slot file name
+// predicate, timings and draft arithmetic, the Stats live
+// fields and transitions with their serde shape and the
+// Prometheus text, Usage totals with the printed table and
+// the civil date, the model list core (models/hf_choices),
+// and messages_body, the Anthropic Messages translation.
+// SrvMsg/SrvCall/tool_def are local copies of the chat.rs
+// surface, transcribed from src/chat.rs (the canonical
+// chat.emerald port is a later phase; the family ports set
+// the precedent).
+//
+// Declared differences, all forced by Blood 0.0.26 or by the
+// pure-surface boundary:
+//   - JSON is a hand-rolled parser (no serde_json in std):
+//     values keep their number source text; object dumps
+//     re-emit that text where serde would normalize an
+//     exponent spelling. A parse failure carries the one
+//     message "invalid JSON" (serde's position texts are
+//     not reproduced); anyhow context texts are reproduced
+//     exactly. serde's recursion limit is not modelled.
+//   - Trims are ASCII; the oracle's str::trim is Unicode.
+//   - srv_num_g (chat.rs num()'s %g form) and srv_fmt_fixed
+//     round from the shortest roundtrip digits
+//     (std.text.show, which the probe showed matches
+//     serde/ryu spelling); Rust rounds the exact binary
+//     value, so an exact decimal tie in the last kept
+//     digit can differ. srv_effort_is_zero is a hand-rolled
+//     Rust f32 parse zero test; a spelling that underflows
+//     f32 to zero (1e-999) reads as nonzero here.
+//   - Keys::who: the per-key id is the std DefaultHasher of
+//     the key, which Blood cannot reproduce; user keys get
+//     id 0 here (declared at srv_keys_who).
+//   - call_id's start time is u64 nanoseconds (the oracle's
+//     u128 does not exist in Blood).
+//   - ChatRequest.head_out is a plain bool (a Cell in the
+//     oracle); Stats.prefill_started is a presence bool
+//     (an Instant in the oracle; elapsed times arrive as
+//     parameters). read_request's `big` guard arrives as
+//     the caller's two route verdicts (big_chat, big_file).
+//   - grammar::response_format is NOT PORTED (grammar.rs
+//     is a later phase): a response_format-only request
+//     gets no grammar here, and its think default follows
+//     the kwargs alone. ChatRequest.grammar carries the
+//     grammar's source text.
+//
+// NOT PORTED (socket, thread, OS and device runtime):
+//   - The connection runtime: read_request's socket reads
+//     (the byte-array reader above is the port),
+//     drain_before_close, Deadline, gone, alive /
+//     alive_every / alive_progress / held, Queued, and
+//     send's write itself (response, error and SSE texts
+//     are ported as string builders, the connection's CORS
+//     lines arriving as a parameter).
+//   - call_id's process statics (call_id_at is ported).
+//   - cors_lines' OnceLock lookup and the cors_keep / cors
+//     connection map (cors_lines_for is ported).
+//   - warm_up / try_warm_up (env read, Tokenizer encode,
+//     log line; the warm-up text is SRV_WARMUP_TEXT).
+//   - PAGE and the KATEX byte contents (the KATEX path and
+//     content-type table is ported as data).
+//   - tokenize / detokenize (the Phase 3 tokenizer stub).
+//   - system() (OS counters behind a process static).
+//   - list_models / cached_models / hub_models / loads
+//     (filesystem walk, GGUF head reads; the pure models()
+//     core is ported).
+//   - gpu_dead / copy_err / exit_if_gpu_dead (backend typed
+//     errors; the GpuLost text is "GPU device lost").
+//   - Usage::load and Usage::add's file persistence with
+//     its cross-process lock (the in-memory add core and
+//     the table are ported).
+
+namespace emeraldstrata
+
+// The one error type of this port: anyhow's message text,
+// plus BodyTooLarge with its fields (its Display is
+// srv_error_text).
+pub enum SrvError {
+    Msg { msg: str },
+    TooLarge { size: Option<u64>, limit: u64, chunked: bool, origin: str },
+}
+
+pub fn srv_error_text(e: SrvError) -> str {
+    match e {
+        .Msg { msg } => msg.clone(),
+        .TooLarge { size, limit, chunked, .. } => {
+            if size is .Some(n) {
+                if chunked { return "body too large: at least ${n} bytes, limit ${limit}" }
+                return "body too large: ${n} bytes, limit ${limit}"
+            }
+            "body too large: over limit ${limit} bytes"
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text and byte helpers. Trims and whitespace are ASCII
+// (declared in the header).
+// ---------------------------------------------------------------------------
+
+priv fn srv_is_ws(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+pub fn srv_trim(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && srv_is_ws(b[lo]) { lo = lo + 1 }
+    while hi > lo && srv_is_ws(b[hi - 1]) { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+pub fn srv_trim_end(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let hi = b.len()
+    while hi > 0 && srv_is_ws(b[hi - 1]) { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[0..hi])
+}
+
+pub fn srv_lower_ascii(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b {
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// str::split_whitespace over ASCII whitespace.
+pub fn srv_split_ws(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < b.len() {
+        while i < b.len() && srv_is_ws(b[i]) { i = i + 1 }
+        if i >= b.len() { break }
+        let start = i
+        while i < b.len() && !srv_is_ws(b[i]) { i = i + 1 }
+        out.push(std.text.from_utf8_lossy(b[start..i]))
+    }
+    out
+}
+
+// str::lines: split on '\n', a trailing '\r' stripped per
+// line, no final empty piece.
+pub fn srv_lines(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 10 {
+            let end = if i > start && b[i - 1] == 13 { i - 1 } else { i }
+            out.push(std.text.from_utf8_lossy(b[start..end]))
+            start = i + 1
+            i = i + 1
+        } else {
+            i = i + 1
+        }
+    }
+    if start < b.len() {
+        let end = if b.len() > start && b[b.len() - 1] == 13 { b.len() - 1 } else { b.len() }
+        out.push(std.text.from_utf8_lossy(b[start..end]))
+    }
+    out
+}
+
+pub fn srv_find_byte(b: Vec<u8>, from: u64, byte: u8) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if b[i] == byte { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn srv_rfind_byte(b: Vec<u8>, byte: u8) -> Option<u64> {
+    let i = b.len()
+    while i > 0 {
+        if b[i - 1] == byte { return .Some(i - 1) }
+        i = i - 1
+    }
+    .None
+}
+
+// Rust's usize::from_str: an optional '+', then digits,
+// overflow rejected.
+pub fn srv_parse_usize(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    if i < b.len() && b[i] == 43 { i = i + 1 }
+    if i >= b.len() { return .None }
+    let v = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+        i = i + 1
+    }
+    .Some(v)
+}
+
+// usize::from_str_radix(s, 16): an optional '+', then
+// hex digits, overflow rejected.
+pub fn srv_parse_hex_usize(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    if i < b.len() && b[i] == 43 { i = i + 1 }
+    if i >= b.len() { return .None }
+    let v = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let d = if c >= 48 && c <= 57 { (c - 48).to_u64() }
+            else if c >= 97 && c <= 102 { (c - 87).to_u64() }
+            else if c >= 65 && c <= 70 { (c - 55).to_u64() }
+            else { return .None }
+        if v > (std.u64.MAX - d) / 16 { return .None }
+        v = v * 16 + d
+        i = i + 1
+    }
+    .Some(v)
+}
+
+pub fn srv_parse_u32(s: str) -> Option<u64> {
+    let v = srv_parse_usize(s.clone())?
+    if v > 4294967295 { return .None }
+    .Some(v)
+}
+
+pub fn srv_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+// format!("{v:0width$}").
+pub fn srv_zero_pad(v: u64, width: u64) -> str {
+    let s = "${v}"
+    if s.len() >= width { return s }
+    let out = ""
+    let i = s.len()
+    while i < width {
+        out = "${out}0"
+        i = i + 1
+    }
+    "${out}${s}"
+}
+
+// str::chars().count().
+pub fn srv_char_len(s: str) -> u64 {
+    let b = std.bytes.of_str(s.clone())
+    let n = 0u64
+    for c in b {
+        if (c & 192) != 128 { n = n + 1 }
+    }
+    n
+}
+
+// format!("{s:<w$}") / format!("{s:>w$}"), w in chars.
+pub fn srv_pad_right(s: str, w: u64) -> str {
+    let n = srv_char_len(s.clone())
+    if n >= w { return s.clone() }
+    let out = s.clone()
+    let i = n
+    while i < w {
+        out = "${out} "
+        i = i + 1
+    }
+    out
+}
+
+pub fn srv_pad_left(s: str, w: u64) -> str {
+    let n = srv_char_len(s.clone())
+    if n >= w { return s.clone() }
+    let out = ""
+    let i = n
+    while i < w {
+        out = "${out} "
+        i = i + 1
+    }
+    "${out}${s}"
+}
+
+// format!("{v:x}").
+pub fn srv_hex_u64(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let db = std.bytes.of_str(digits)
+    let out = ""
+    let x = v
+    while x > 0 {
+        let d = std.text.from_utf8_lossy(db[(x % 16)..(x % 16) + 1])
+        out = "${d}${out}"
+        x = x / 16
+    }
+    out
+}
+
+// The part after the last '/' (rsplit('/').next()).
+pub fn srv_basename(name: str) -> str {
+    let b = std.bytes.of_str(name.clone())
+    if srv_rfind_byte(b.clone(), 47) is .Some(p) {
+        return std.text.from_utf8_lossy(b[(p + 1)..b.len()])
+    }
+    name.clone()
+}
+
+// Byte-order comparison, as str's Ord.
+pub fn srv_str_cmp(a: str, b: str) -> i64 {
+    let x = std.bytes.of_str(a.clone())
+    let y = std.bytes.of_str(b.clone())
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    let i = 0u64
+    while i < n {
+        if x[i] != y[i] { return if x[i] < y[i] { -1i64 } else { 1i64 } }
+        i = i + 1
+    }
+    if x.len() == y.len() { 0i64 } else if x.len() < y.len() { -1i64 } else { 1i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Float rendering. std.text.show(f64) spells a float the
+// way serde/ryu does (probe-verified); the renderers
+// below work from its digits.
+// ---------------------------------------------------------------------------
+
+// (negative, significant digits with no leading or
+// trailing zeros, exponent of the first digit): the
+// value is digits read as d.ddd times 10^exp.
+priv fn srv_decimal_parts(f: f64) -> (bool, str, i64) {
+    let s = std.text.show(f)
+    let neg = s.starts_with("-")
+    let body = if neg {
+        let sb = std.bytes.of_str(s.clone())
+        std.text.from_utf8_lossy(sb[1..sb.len()])
+    } else { s.clone() }
+    let bb = std.bytes.of_str(body.clone())
+    let ex0 = 0i64
+    let mant = body.clone()
+    if srv_find_byte(bb.clone(), 0, 101) is .Some(ep) {
+        mant = std.text.from_utf8_lossy(bb[0..ep])
+        ex0 = srv_parse_exp(std.text.from_utf8_lossy(bb[(ep + 1)..bb.len()]))
+    }
+    let mb = std.bytes.of_str(mant.clone())
+    let dp = if srv_find_byte(mb.clone(), 0, 46) is .Some(p) { p } else { mb.len() }
+    let all: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < mb.len() {
+        if mb[i] != 46 { all.push(mb[i]) }
+        i = i + 1
+    }
+    let i0 = 0u64
+    while i0 < all.len() && all[i0] == 48 { i0 = i0 + 1 }
+    if i0 >= all.len() { return (neg, "0", 0i64) }
+    let i1 = all.len() - 1
+    while i1 > i0 && all[i1] == 48 { i1 = i1 - 1 }
+    let digits = std.text.from_utf8_lossy(all[i0..(i1 + 1)])
+    let exp = ex0 + (dp.to_i64() - 1 - i0.to_i64())
+    (neg, digits, exp)
+}
+
+priv fn srv_parse_exp(s: str) -> i64 {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    let sign = 1i64
+    if i < b.len() && b[i] == 45 { sign = -1i64; i = i + 1 }
+    if i < b.len() && b[i] == 43 { i = i + 1 }
+    let v = 0i64
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        v = v * 10 + (b[i] - 48).to_i64()
+        i = i + 1
+    }
+    sign * v
+}
+
+priv fn srv_zeros(n: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < n {
+        out = "${out}0"
+        i = i + 1
+    }
+    out
+}
+
+// Rust's f64 Display: shortest digits, never an
+// exponent.
+pub fn srv_f64_display(f: f64) -> str {
+    let (neg, digits, exp) = srv_decimal_parts(f)
+    if digits == "0" { return if neg { "-0" } else { "0" } }
+    let p = exp + 1
+    let body = if p <= 0 {
+        "0.${srv_zeros((0 - p).to_u64())}${digits}"
+    } else if p >= digits.len().to_i64() {
+        "${digits}${srv_zeros((p - digits.len().to_i64()).to_u64())}"
+    } else {
+        let db = std.bytes.of_str(digits.clone())
+        let pu = p.to_u64()
+        "${std.text.from_utf8_lossy(db[0..pu])}.${std.text.from_utf8_lossy(db[pu..db.len()])}"
+    }
+    if neg { "-${body}" } else { body }
+}
+
+// One digit of a decimal string, incremented (the
+// result may grow a leading '1').
+priv fn srv_inc_digits(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b { out.push(c) }
+    let i = out.len()
+    let carry = true
+    while carry && i > 0 {
+        if out[i - 1] == 57 {
+            out[i - 1] = 48
+            i = i - 1
+        } else {
+            out[i - 1] = out[i - 1] + 1
+            carry = false
+        }
+    }
+    if carry { return "1${std.text.from_utf8_lossy(out)}" }
+    std.text.from_utf8_lossy(out)
+}
+
+// Rust's {:.places$} fixed formatting (round half to
+// even), from the shortest digits (declared in the
+// header).
+pub fn srv_fmt_fixed(x: f64, places: u64) -> str {
+    let neg = std.text.show(x).starts_with("-")
+    let a = if neg { 0.0 - x } else { x }
+    let plain = srv_f64_display(a)
+    let pb = std.bytes.of_str(plain.clone())
+    let (ip, fp) = if srv_find_byte(pb.clone(), 0, 46) is .Some(dp) {
+        (std.text.from_utf8_lossy(pb[0..dp]), std.text.from_utf8_lossy(pb[(dp + 1)..pb.len()]))
+    } else { (plain.clone(), "") }
+    let all = "${ip}${fp}"
+    let cut = ip.len() + places
+    let kept = all.clone()
+    if all.len() > cut {
+        let ab = std.bytes.of_str(all.clone())
+        kept = std.text.from_utf8_lossy(ab[0..cut])
+        let d = ab[cut]
+        let rest_nonzero = false
+        let j = cut + 1
+        while j < ab.len() {
+            if ab[j] != 48 { rest_nonzero = true }
+            j = j + 1
+        }
+        let last_kept_odd = if cut > 0 { (ab[cut - 1] - 48) % 2 == 1 } else { false }
+        let up = d > 53 || (d == 53 && (rest_nonzero || last_kept_odd))
+        if up { kept = srv_inc_digits(kept.clone()) }
+    }
+    if kept.len() < cut {
+        kept = "${kept}${srv_zeros(cut - kept.len())}"
+    }
+    let kb = std.bytes.of_str(kept.clone())
+    let body = if places == 0 {
+        kept.clone()
+    } else if kept.len() > places {
+        let split = kept.len() - places
+        "${std.text.from_utf8_lossy(kb[0..split])}.${std.text.from_utf8_lossy(kb[split..kb.len()])}"
+    } else {
+        "0.${srv_zeros(places - kept.len())}${kept}"
+    }
+    if neg { "-${body}" } else { body }
+}
+
+// chat.rs num() for an f64-stored number: the %g form
+// with 6 significant digits.
+pub fn srv_num_g(f: f64) -> str {
+    let (neg, digits, exp) = srv_decimal_parts(f)
+    if digits == "0" { return if neg { "-0" } else { "0" } }
+    let db = std.bytes.of_str(digits.clone())
+    let d6: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < 6 {
+        d6.push(if i < db.len() { db[i] } else { 48u8 })
+        i = i + 1
+    }
+    let x = exp
+    if db.len() > 6 {
+        let next = db[6]
+        let rest_nonzero = false
+        let j = 7u64
+        while j < db.len() {
+            if db[j] != 48 { rest_nonzero = true }
+            j = j + 1
+        }
+        let up = next > 53 || (next == 53 && (rest_nonzero || (d6[5] - 48) % 2 == 1))
+        if up {
+            let inc = srv_inc_digits(std.text.from_utf8_lossy(d6))
+            if inc.len() > 6 {
+                d6 = Vec.new()
+                d6.push(49)
+                let z = 0u64
+                while z < 5 { d6.push(48); z = z + 1 }
+                x = x + 1
+            } else {
+                d6 = std.bytes.of_str(inc)
+            }
+        }
+    }
+    let d6s = std.text.from_utf8_lossy(d6)
+    let body = if x >= -4 && x < 6 {
+        let p = x + 1
+        let (ip, fp0) = if p >= 6 {
+            ("${d6s}${srv_zeros((p - 6).to_u64())}", "")
+        } else if p <= 0 {
+            ("0", "${srv_zeros((0 - p).to_u64())}${d6s}")
+        } else {
+            let pu = p.to_u64()
+            let d6b = std.bytes.of_str(d6s.clone())
+            (std.text.from_utf8_lossy(d6b[0..pu]), std.text.from_utf8_lossy(d6b[pu..d6b.len()]))
+        }
+        let fp = srv_trim_end_zeros(fp0.clone())
+        if fp.is_empty() { ip } else { "${ip}.${fp}" }
+    } else {
+        let d6b = std.bytes.of_str(d6s.clone())
+        let rest = srv_trim_end_zeros(std.text.from_utf8_lossy(d6b[1..d6b.len()]))
+        let m = if rest.is_empty() { std.text.from_utf8_lossy(d6b[0..1]) } else { "${std.text.from_utf8_lossy(d6b[0..1])}.${rest}" }
+        let sign = if x < 0 { "-" } else { "+" }
+        let ax = if x < 0 { 0 - x } else { x }
+        "${m}e${sign}${srv_zero_pad(ax.to_u64(), 2)}"
+    }
+    if neg { "-${body}" } else { body }
+}
+
+priv fn srv_trim_end_zeros(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let hi = b.len()
+    while hi > 0 && b[hi - 1] == 48 { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[0..hi])
+}
+
+// ---------------------------------------------------------------------------
+// SrvJson: chat::Json's and serde_json::Value's shared
+// shape for this port. A Num keeps its source text;
+// accessors follow serde's rules.
+// ---------------------------------------------------------------------------
+
+pub enum SrvJson {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<SrvJson>),
+    Obj(Vec<(str, SrvJson)>),
+}
+
+pub fn srv_json_get(j: SrvJson, k: str) -> SrvJson {
+    if j is .Obj(pairs) {
+        for (key, val) in pairs {
+            if key == k { return val.clone() }
+        }
+    }
+    .Null
+}
+
+pub fn srv_json_as_str(j: SrvJson) -> Option<str> {
+    if j is .Str(s) { return .Some(s.clone()) }
+    .None
+}
+
+pub fn srv_json_as_bool(j: SrvJson) -> Option<bool> {
+    if j is .Bool(x) { return .Some(x) }
+    .None
+}
+
+// A plain non-negative integer literal (serde's
+// as_u64 storage rule), overflow rejected.
+priv fn srv_int_text_u64(tx: str) -> Option<u64> {
+    let b = std.bytes.of_str(tx.clone())
+    if b.is_empty() { return .None }
+    let v = 0u64
+    for c in b {
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+pub fn srv_json_as_u64(j: SrvJson) -> Option<u64> {
+    if j is .Num(tx) { return srv_int_text_u64(tx.clone()) }
+    .None
+}
+
+pub fn srv_json_as_i64(j: SrvJson) -> Option<i64> {
+    if j is .Num(tx) {
+        let b = std.bytes.of_str(tx.clone())
+        let neg = b.len() > 0 && b[0] == 45
+        let digits = if neg { std.text.from_utf8_lossy(b[1..b.len()]) } else { tx.clone() }
+        if srv_int_text_u64(digits.clone()) is .Some(mag) {
+            if neg {
+                if mag > 9223372036854775808 { return .None }
+                if mag == 9223372036854775808 { return .Some(-9223372036854775807 - 1) }
+                return .Some(0 - mag.to_i64())
+            }
+            if mag > 9223372036854775807 { return .None }
+            return .Some(mag.to_i64())
+        }
+    }
+    .None
+}
+
+pub fn srv_num_as_f64(tx: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(tx.clone())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn srv_json_as_f64(j: SrvJson) -> Option<f64> {
+    if j is .Num(tx) { return srv_num_as_f64(tx.clone()) }
+    .None
+}
+
+pub fn srv_json_num_u64(n: u64) -> SrvJson {
+    .Num("${n}")
+}
+
+pub fn srv_json_num_f64(f: f64) -> SrvJson {
+    .Num(std.text.show(f))
+}
+
+// Whether the literal is an integer serde stores as
+// u64/i64 (num()'s is_f64 test).
+priv fn srv_num_is_int(tx: str) -> bool {
+    let b = std.bytes.of_str(tx.clone())
+    let neg = b.len() > 0 && b[0] == 45
+    let digits = if neg { std.text.from_utf8_lossy(b[1..b.len()]) } else { tx.clone() }
+    if srv_int_text_u64(digits.clone()) is .Some(mag) {
+        if neg { return mag <= 9223372036854775808 }
+        return true
+    }
+    false
+}
+
+pub fn srv_json_eq(a: SrvJson, b: SrvJson) -> bool {
+    if a is .Null { return b is .Null }
+    if a is .Bool(x) {
+        if b is .Bool(y) { return x == y }
+        return false
+    }
+    if a is .Num(tx) {
+        if b is .Num(ty) {
+            if tx == ty { return true }
+            if srv_num_as_f64(tx.clone()) is .Some(p) {
+                if srv_num_as_f64(ty.clone()) is .Some(q) { return p == q }
+            }
+            return false
+        }
+        return false
+    }
+    if a is .Str(x) {
+        if b is .Str(y) { return x == y }
+        return false
+    }
+    if a is .Arr(xs) {
+        if b is .Arr(ys) {
+            if xs.len() != ys.len() { return false }
+            let i = 0u64
+            while i < xs.len() {
+                if !srv_json_eq(xs[i].clone(), ys[i].clone()) { return false }
+                i = i + 1
+            }
+            return true
+        }
+        return false
+    }
+    if a is .Obj(ps) {
+        if b is .Obj(qs) {
+            if ps.len() != qs.len() { return false }
+            for (k, v) in ps {
+                let found = false
+                for (k2, v2) in qs {
+                    if k2 == k {
+                        if !srv_json_eq(v.clone(), v2.clone()) { return false }
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+priv fn srv_hex_digit(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+// serde_json's string escaping, quotes included.
+pub fn srv_json_escape(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    out.push(34)
+    for c in b {
+        if c == 34 { out.push(92); out.push(34) }
+        else if c == 92 { out.push(92); out.push(92) }
+        else if c == 10 { out.push(92); out.push(110) }
+        else if c == 13 { out.push(92); out.push(114) }
+        else if c == 9 { out.push(92); out.push(116) }
+        else if c == 8 { out.push(92); out.push(98) }
+        else if c == 12 { out.push(92); out.push(102) }
+        else if c < 32 {
+            out.push(92); out.push(117); out.push(48); out.push(48)
+            out.push(srv_hex_digit((c / 16).to_u64()))
+            out.push(srv_hex_digit((c % 16).to_u64()))
+        }
+        else { out.push(c) }
+    }
+    out.push(34)
+    std.text.from_utf8_lossy(out)
+}
+
+// chat::Json::dump: ", " and ": " separators, numbers
+// through num(), keys in given order.
+pub fn srv_json_dump(j: SrvJson) -> str {
+    if j is .Null { return "null" }
+    if j is .Bool(x) { return if x { "true" } else { "false" } }
+    if j is .Num(tx) {
+        if srv_num_is_int(tx.clone()) { return tx.clone() }
+        if srv_num_as_f64(tx.clone()) is .Some(f) { return srv_num_g(f) }
+        return tx.clone()
+    }
+    if j is .Str(s) { return srv_json_escape(s.clone()) }
+    if j is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(srv_json_dump(x.clone())) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    if j is .Obj(pairs) {
+        let parts: Vec<str> = Vec.new()
+        for (k, v) in pairs {
+            parts.push("${srv_json_escape(k.clone())}: ${srv_json_dump(v.clone())}")
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    ""
+}
+
+// serde_json::to_string: compact, object keys sorted
+// (the Value Map order), numbers from their text
+// (declared in the header).
+pub fn srv_value_dump(j: SrvJson) -> str {
+    if j is .Null { return "null" }
+    if j is .Bool(x) { return if x { "true" } else { "false" } }
+    if j is .Num(tx) { return tx.clone() }
+    if j is .Str(s) { return srv_json_escape(s.clone()) }
+    if j is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(srv_value_dump(x.clone())) }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if j is .Obj(pairs) {
+        let left: Vec<(str, SrvJson)> = pairs.clone()
+        let parts: Vec<str> = Vec.new()
+        while !left.is_empty() {
+            let best = 0u64
+            let m = 1u64
+            while m < left.len() {
+                if srv_str_cmp(left[m].0.clone(), left[best].0.clone()) < 0 { best = m }
+                m = m + 1
+            }
+            let (k, v) = left[best].clone()
+            let next: Vec<(str, SrvJson)> = Vec.new()
+            let t = 0u64
+            while t < left.len() {
+                if t != best { next.push(left[t].clone()) }
+                t = t + 1
+            }
+            left = next
+            parts.push("${srv_json_escape(k.clone())}:${srv_value_dump(v.clone())}")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// The hand-rolled JSON reader (strict serde grammar).
+// The core returns Option; srv_json_parse turns None
+// into the one declared message.
+// ---------------------------------------------------------------------------
+
+priv fn srv_skip_ws(b: Vec<u8>, pos: u64) -> u64 {
+    let p = pos
+    while p < b.len() && (b[p] == 32 || b[p] == 9 || b[p] == 10 || b[p] == 13) {
+        p = p + 1
+    }
+    p
+}
+
+priv fn srv_parse_lit(b: Vec<u8>, pos: u64, lit: str) -> Option<u64> {
+    let lb = std.bytes.of_str(lit.clone())
+    let i = 0u64
+    while i < lb.len() {
+        if pos + i >= b.len() || b[pos + i] != lb[i] { return .None }
+        i = i + 1
+    }
+    .Some(pos + lb.len())
+}
+
+priv fn srv_hex_val(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 87).to_u64()) }
+    if c >= 65 && c <= 70 { return .Some((c - 55).to_u64()) }
+    .None
+}
+
+priv fn srv_push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192 + cp / 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else {
+        out.push((240 + cp / 262144).to_u8())
+        out.push((128 + (cp / 4096) % 64).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    }
+}
+
+// Parses a string at the '"' at pos: (text, new pos).
+priv fn srv_parse_string(b: Vec<u8>, pos: u64) -> Option<(str, u64)> {
+    let out: Vec<u8> = Vec.new()
+    let i = pos + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == 34 {
+            return .Some((std.text.from_utf8_lossy(out), i + 1))
+        }
+        if c == 92 {
+            if i + 1 >= b.len() { return .None }
+            let e = b[i + 1]
+            if e == 34 { out.push(34); i = i + 2 }
+            else if e == 92 { out.push(92); i = i + 2 }
+            else if e == 47 { out.push(47); i = i + 2 }
+            else if e == 98 { out.push(8); i = i + 2 }
+            else if e == 102 { out.push(12); i = i + 2 }
+            else if e == 110 { out.push(10); i = i + 2 }
+            else if e == 114 { out.push(13); i = i + 2 }
+            else if e == 116 { out.push(9); i = i + 2 }
+            else if e == 117 {
+                if srv_parse_hex4(b.clone(), i + 2) is .Some((cp, np)) {
+                    if cp >= 55296 && cp <= 56319 {
+                        // A high surrogate needs its low half.
+                        if np + 1 < b.len() && b[np] == 92 && b[np + 1] == 117 {
+                            if srv_parse_hex4(b.clone(), np + 2) is .Some((lo, np2)) {
+                                if lo >= 56320 && lo <= 57343 {
+                                    srv_push_utf8(mut out, 65536 + (cp - 55296) * 1024 + (lo - 56320))
+                                    i = np2
+                                } else { return .None }
+                            } else { return .None }
+                        } else { return .None }
+                    } else if cp >= 56320 && cp <= 57343 {
+                        return .None
+                    } else {
+                        srv_push_utf8(mut out, cp)
+                        i = np
+                    }
+                } else { return .None }
+            }
+            else { return .None }
+            continue
+        }
+        if c < 32 { return .None }
+        out.push(c)
+        i = i + 1
+    }
+    .None
+}
+
+priv fn srv_parse_hex4(b: Vec<u8>, pos: u64) -> Option<(u64, u64)> {
+    let v = 0u64
+    let i = 0u64
+    while i < 4 {
+        if pos + i >= b.len() { return .None }
+        if srv_hex_val(b[pos + i]) is .Some(d) {
+            v = v * 16 + d
+            i = i + 1
+        } else { return .None }
+    }
+    .Some((v, pos + 4))
+}
+
+priv fn srv_parse_number(b: Vec<u8>, pos: u64) -> Option<(SrvJson, u64)> {
+    let i = pos
+    if i < b.len() && b[i] == 45 { i = i + 1 }
+    if i >= b.len() { return .None }
+    if b[i] == 48 {
+        i = i + 1
+    } else if b[i] >= 49 && b[i] <= 57 {
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    } else { return .None }
+    if i < b.len() && b[i] == 46 {
+        i = i + 1
+        if i >= b.len() || b[i] < 48 || b[i] > 57 { return .None }
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    }
+    if i < b.len() && (b[i] == 101 || b[i] == 69) {
+        i = i + 1
+        if i < b.len() && (b[i] == 43 || b[i] == 45) { i = i + 1 }
+        if i >= b.len() || b[i] < 48 || b[i] > 57 { return .None }
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    }
+    let text = std.text.from_utf8_lossy(b[pos..i])
+    .Some((.Num(if text == "-0" { "0" } else { text.clone() }), i))
+}
+
+priv fn srv_parse_value(b: Vec<u8>, pos: u64) -> Option<(SrvJson, u64)> {
+    let p = srv_skip_ws(b.clone(), pos)
+    if p >= b.len() { return .None }
+    let c = b[p]
+    if c == 123 { return srv_parse_obj(b.clone(), p) }
+    if c == 91 { return srv_parse_arr(b.clone(), p) }
+    if c == 34 {
+        if srv_parse_string(b.clone(), p) is .Some((s, np)) { return .Some((.Str(s), np)) }
+        return .None
+    }
+    if c == 116 {
+        if srv_parse_lit(b.clone(), p, "true") is .Some(np) { return .Some((.Bool(true), np)) }
+        return .None
+    }
+    if c == 102 {
+        if srv_parse_lit(b.clone(), p, "false") is .Some(np) { return .Some((.Bool(false), np)) }
+        return .None
+    }
+    if c == 110 {
+        if srv_parse_lit(b.clone(), p, "null") is .Some(np) { return .Some((.Null, np)) }
+        return .None
+    }
+    srv_parse_number(b.clone(), p)
+}
+
+priv fn srv_parse_obj(b: Vec<u8>, pos: u64) -> Option<(SrvJson, u64)> {
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    let p = srv_skip_ws(b.clone(), pos + 1)
+    if p < b.len() && b[p] == 125 { return .Some((.Obj(pairs), p + 1)) }
+    let cur = p
+    while true {
+        if cur >= b.len() || b[cur] != 34 { return .None }
+        let (key, np) = if srv_parse_string(b.clone(), cur) is .Some(r) { r } else { return .None }
+        let colon = srv_skip_ws(b.clone(), np)
+        if colon >= b.len() || b[colon] != 58 { return .None }
+        let (val, vp) = if srv_parse_value(b.clone(), colon + 1) is .Some(r) { r } else { return .None }
+        // A repeated key keeps its first place and its
+        // last value.
+        let replaced = false
+        let out: Vec<(str, SrvJson)> = Vec.new()
+        for (k, v) in pairs {
+            if k == key {
+                out.push((k.clone(), val.clone()))
+                replaced = true
+            } else {
+                out.push((k.clone(), v.clone()))
+            }
+        }
+        if !replaced { out.push((key.clone(), val.clone())) }
+        pairs = out
+        let after = srv_skip_ws(b.clone(), vp)
+        if after >= b.len() { return .None }
+        if b[after] == 125 { return .Some((.Obj(pairs), after + 1)) }
+        if b[after] != 44 { return .None }
+        cur = srv_skip_ws(b.clone(), after + 1)
+    }
+    .None
+}
+
+priv fn srv_parse_arr(b: Vec<u8>, pos: u64) -> Option<(SrvJson, u64)> {
+    let items: Vec<SrvJson> = Vec.new()
+    let p = srv_skip_ws(b.clone(), pos + 1)
+    if p < b.len() && b[p] == 93 { return .Some((.Arr(items), p + 1)) }
+    let cur = p
+    while true {
+        let (val, vp) = if srv_parse_value(b.clone(), cur) is .Some(r) { r } else { return .None }
+        items.push(val.clone())
+        let after = srv_skip_ws(b.clone(), vp)
+        if after >= b.len() { return .None }
+        if b[after] == 93 { return .Some((.Arr(items), after + 1)) }
+        if b[after] != 44 { return .None }
+        cur = srv_skip_ws(b.clone(), after + 1)
+    }
+    .None
+}
+
+pub fn srv_json_try_parse(body: str) -> Option<SrvJson> {
+    let b = std.bytes.of_str(body.clone())
+    if srv_parse_value(b.clone(), 0) is .Some((v, p)) {
+        if srv_skip_ws(b.clone(), p) == b.len() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn srv_json_parse(body: str) -> SrvJson fails { SrvError } {
+    if srv_json_try_parse(body.clone()) is .Some(v) { return v.clone() }
+    fail .Msg { msg: "invalid JSON" }
+}
+
+// ---------------------------------------------------------------------------
+// SrvMsg / SrvCall / tool_def: the local copies of
+// chat::Msg, chat::Call and chat::tool_def (src/chat.rs),
+// transcribed exactly (see the header).
+// ---------------------------------------------------------------------------
+
+// crate::chat::IMAGE_MARK (U+FFFC), written as the
+// literal character, as in the family ports.
+pub const SRV_IMAGE_MARK: str = "￼"
+
+// crate::chat::VIDEO_TAG: "video" + U+0001, built
+// from its bytes.
+pub fn srv_video_tag() -> str {
+    let b: Vec<u8> = Vec.new()
+    b.push(118)
+    b.push(105)
+    b.push(100)
+    b.push(101)
+    b.push(111)
+    b.push(1)
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn srv_video_source(entry: str) -> Option<str> {
+    let tag = srv_video_tag()
+    if entry.starts_with(tag.clone()) {
+        let b = std.bytes.of_str(entry.clone())
+        return .Some(std.text.from_utf8_lossy(b[tag.len()..b.len()]))
+    }
+    .None
+}
+
+priv fn srv_video_entry(p: SrvJson, key: str) -> Option<str> {
+    let v = srv_json_get(p.clone(), key.clone())
+    let data = srv_json_as_str(srv_json_get(v.clone(), "data")).unwrap_or("")
+    let url = if !data.is_empty() {
+        data.clone()
+    } else if srv_json_as_str(srv_json_get(v.clone(), "url")) is .Some(u) {
+        u.clone()
+    } else {
+        srv_json_as_str(v.clone()).unwrap_or("")
+    }
+    if url.is_empty() { return .None }
+    let raw_b64 = !data.is_empty()
+        && !url.starts_with("data:") && !url.starts_with("http://") && !url.starts_with("https://")
+        && srv_is_b64_text(url.clone())
+    if raw_b64 {
+        let clean = url.replace("\n", "").replace("\r", "")
+        return .Some("${srv_video_tag()}data:video/mp4;base64,${clean}")
+    }
+    .Some("${srv_video_tag()}${url}")
+}
+
+priv fn srv_is_b64_text(s: str) -> bool {
+    for c in std.bytes.of_str(s.clone()) {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || c == 43 || c == 47 || c == 61 || c == 10 || c == 13
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn srv_image_mark(prompt: str) -> str {
+    if prompt.contains(SRV_IMAGE_MARK) { SRV_IMAGE_MARK } else { "<image>" }
+}
+
+pub struct SrvCall {
+    pub name: str,
+    pub args: SrvJson,
+}
+
+pub struct SrvMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<SrvCall>,
+    pub images: Vec<str>,
+    pub texts: Option<Vec<str>>,
+}
+
+pub fn srv_msg_new(role: str, content: str) -> SrvMsg {
+    SrvMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new(), images: Vec.new(), texts: .None }
+}
+
+// Rust's {:?} of a string in the oracle's messages:
+// the JSON-style quoted form is close enough for the
+// role and URL texts that reach it (both are printed
+// into error messages only).
+priv fn srv_debug_str(s: str) -> str { srv_json_escape(s.clone()) }
+
+// chat::Msg::from_json, exactly.
+pub fn srv_msg_from_json(m: SrvJson) -> SrvMsg fails { SrvError } {
+    let role = if srv_json_as_str(srv_json_get(m.clone(), "role")) is .Some(r) { r.clone() } else { fail .Msg { msg: "message without role" } }
+    let role = if role == "developer" { "system" } else { role.clone() }
+    if role != "system" && role != "user" && role != "assistant" && role != "tool" {
+        fail .Msg { msg: "unknown role ${srv_debug_str(role.clone())}" }
+    }
+    let images: Vec<str> = Vec.new()
+    let content_v = srv_json_get(m.clone(), "content")
+    let texts: Option<Vec<str>> = if content_v is .Arr(parts) {
+        let ts: Vec<str> = Vec.new()
+        for p in parts {
+            if srv_json_as_str(srv_json_get(p.clone(), "type")) is .Some(t) {
+                if t == "text" {
+                    ts.push(srv_json_as_str(srv_json_get(p.clone(), "text")).unwrap_or(""))
+                }
+            }
+        }
+        .Some(ts)
+    } else { .None }
+    let content = if content_v is .Str(s) {
+        s.clone()
+    } else if content_v is .Arr(parts) {
+        let text = ""
+        let first = true
+        for p in parts {
+            let ty = srv_json_as_str(srv_json_get(p.clone(), "type")).unwrap_or("")
+            let piece: Option<str> = if ty == "text" {
+                .Some(srv_json_as_str(srv_json_get(p.clone(), "text")).unwrap_or(""))
+            } else if ty == "image_url" {
+                let u = srv_json_get(p.clone(), "image_url")
+                let url = if srv_json_as_str(srv_json_get(u.clone(), "url")) is .Some(x) { x.clone() } else { srv_json_as_str(u.clone()).unwrap_or("") }
+                if url.is_empty() { .None } else {
+                    images.push(url.clone())
+                    .Some(SRV_IMAGE_MARK)
+                }
+            } else if ty == "video_url" || ty == "input_video" {
+                if srv_video_entry(p.clone(), ty.clone()) is .Some(entry) {
+                    images.push(entry.clone())
+                    .Some(SRV_IMAGE_MARK)
+                } else { .None }
+            } else if ty == "image" {
+                if srv_image_part_url(p.clone()) is .Some(url) {
+                    images.push(url.clone())
+                    .Some(SRV_IMAGE_MARK)
+                } else { .None }
+            } else { .None }
+            if piece is .Some(pc) {
+                if !first { text = "${text}\n" }
+                text = "${text}${pc}"
+                first = false
+            }
+        }
+        text.clone()
+    } else if content_v is .Null {
+        if role == "assistant" { "" } else { fail .Msg { msg: "${role} message without content" } }
+    } else {
+        fail .Msg { msg: "bad content" }
+    }
+    // A plain path would make the server read a local
+    // file: every image source must be a data: or
+    // http(s) URL (a video entry is checked by its
+    // source).
+    for u in images {
+        let src = srv_video_source(u.clone()).unwrap_or(u.clone())
+        if !src.starts_with("data:") && !src.starts_with("http://") && !src.starts_with("https://") {
+            fail .Msg { msg: "image source ${srv_debug_str(src.clone())} is not a data: or http(s) URL" }
+        }
+    }
+    let calls: Vec<SrvCall> = Vec.new()
+    let tc = srv_json_get(m.clone(), "tool_calls")
+    if tc is .Null {
+        // No calls.
+    } else if tc is .Arr(a) {
+        if role != "assistant" { fail .Msg { msg: "tool_calls must be an array on an assistant message" } }
+        for c in a {
+            let f = srv_json_get(c.clone(), "function")
+            let name = if srv_json_as_str(srv_json_get(f.clone(), "name")) is .Some(n) { n.clone() } else { fail .Msg { msg: "tool call without function name" } }
+            let arg_v = srv_json_get(f.clone(), "arguments")
+            let args = if arg_v is .Str(s) {
+                if srv_json_try_parse(s.clone()) is .Some(parsed) { parsed.clone() } else { fail .Msg { msg: "tool call arguments are not valid JSON" } }
+            } else if arg_v is .Null {
+                fail .Msg { msg: "tool call without arguments" }
+            } else { arg_v.clone() }
+            calls.push(SrvCall { name: name.clone(), args: args.clone() })
+        }
+    } else {
+        fail .Msg { msg: "tool_calls must be an array on an assistant message" }
+    }
+    let reasoning: Option<str> = if srv_json_as_str(srv_json_get(m.clone(), "reasoning_content")) is .Some(r) {
+        .Some(r.clone())
+    } else if srv_json_as_str(srv_json_get(m.clone(), "reasoning")) is .Some(r) {
+        .Some(r.clone())
+    } else { .None }
+    SrvMsg { role: role.clone(), content: content.clone(), reasoning: reasoning.clone(), calls: calls.clone(), images: images.clone(), texts: texts.clone() }
+}
+
+// The URL of an Anthropic-style `image` content part
+// (chat::Msg::from_json's "image" arm, shared with
+// serve's messages_body image_part rule).
+priv fn srv_image_part_url(p: SrvJson) -> Option<str> {
+    let src = srv_json_get(p.clone(), "source")
+    let url: Option<str> = if srv_json_as_str(srv_json_get(src.clone(), "url")) is .Some(u) {
+        .Some(u.clone())
+    } else if srv_json_as_str(srv_json_get(src.clone(), "type")) is .Some(t) {
+        if t == "base64" {
+            let media = srv_json_as_str(srv_json_get(src.clone(), "media_type")).unwrap_or("image/png")
+            let data = srv_json_as_str(srv_json_get(src.clone(), "data")).unwrap_or("")
+            .Some("data:${media};base64,${data}")
+        } else { .None }
+    } else { .None }
+    match url {
+        .Some(u) if !u.is_empty() && !u.ends_with(";base64,") => .Some(u.clone()),
+        _ => .None,
+    }
+}
+
+// chat::tool_def, exactly.
+pub fn srv_tool_def(t: SrvJson) -> SrvJson fails { SrvError } {
+    let ty = srv_json_get(t.clone(), "type")
+    if !(ty is .Null) {
+        let bad = if srv_json_as_str(ty.clone()) is .Some(x) { x != "function" } else { true }
+        if bad { fail .Msg { msg: "tool type must be \"function\"" } }
+    }
+    let f = srv_json_get(t.clone(), "function")
+    let name = if srv_json_as_str(srv_json_get(f.clone(), "name")) is .Some(n) { n.clone() } else { fail .Msg { msg: "tool without function name" } }
+    let desc = srv_json_get(f.clone(), "description")
+    let params = srv_json_get(f.clone(), "parameters")
+    let fpairs: Vec<(str, SrvJson)> = Vec.new()
+    fpairs.push(("name", .Str(name.clone())))
+    fpairs.push(("description", if desc is .Null { .Str("") } else { desc.clone() }))
+    fpairs.push(("parameters", if params is .Null { .Obj(Vec.new()) } else { params.clone() }))
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("type", .Str("function")))
+    pairs.push(("function", .Obj(fpairs)))
+    .Obj(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// The request reader over caller-supplied bytes. The
+// oracle reads from a buffered socket reader; here the
+// bytes arrive whole and the reader returns the request
+// plus the count consumed. The take() windows of the
+// oracle (64 KiB of head, 1 KiB per chunk line, 64 KiB
+// of trailers) are reproduced as budgets.
+// ---------------------------------------------------------------------------
+
+pub const SRV_MAX_BODY: u64 = 8388608
+pub const SRV_DRAIN_BYTES: u64 = 67108864
+pub const SRV_DRAIN_TIME_MS: u64 = 3000
+pub const SRV_DRAIN_IDLE_MS: u64 = 500
+pub const SRV_REQUEST_TIME_S: u64 = 120
+pub const SRV_KEEP_S: u64 = 15
+pub const SRV_QUEUE_HEAD_S: u64 = 10
+
+pub struct SrvRequest {
+    pub method: str,
+    pub path: str,
+    pub host: str,
+    pub auth: str,
+    pub json: bool,
+    pub form: bool,
+    pub proxied: bool,
+    pub origin: str,
+    pub cors_headers: str,
+    pub body: Vec<u8>,
+}
+
+priv fn srv_bytes_copy(data: [u8], lo: u64, hi: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i = lo
+    while i < hi {
+        out.push(data[i])
+        i = i + 1
+    }
+    out
+}
+
+// One read_line: bytes up to and including the next
+// '\n', capped by the remaining budget; empty at EOF or
+// with no budget left.
+priv fn srv_read_line(data: [u8], pos: u64, budget: u64) -> (Vec<u8>, u64, u64) {
+    if pos >= data.len() || budget == 0 { return (Vec.new(), pos, budget) }
+    let avail = data.len() - pos
+    let room = if budget < avail { budget } else { avail }
+    let i = 0u64
+    while i < room {
+        if data[pos + i] == 10 {
+            return (srv_bytes_copy(data, pos, pos + i + 1), pos + i + 1, budget - (i + 1))
+        }
+        i = i + 1
+    }
+    (srv_bytes_copy(data, pos, pos + room), pos + room, budget - room)
+}
+
+// UTF-8 validity, so a line read can fail as the
+// oracle's read_line into a String does.
+priv fn srv_utf8_valid(b: [u8]) -> bool {
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 { i = i + 1; continue }
+        let need = if c >= 194 && c <= 223 { 1u64 } else if c >= 224 && c <= 239 { 2u64 } else if c >= 240 && c <= 244 { 3u64 } else { return false }
+        if i + need >= b.len() { return false }
+        let lo = 128u8
+        let hi = 191u8
+        let j = 1u64
+        while j <= need {
+            if b[i + j] < lo || b[i + j] > hi { return false }
+            j = j + 1
+        }
+        // Overlong forms, surrogates and values past
+        // U+10FFFF are not valid UTF-8.
+        if need == 2 {
+            if c == 224 && b[i + 1] < 160 { return false }
+            if c == 237 && b[i + 1] > 159 { return false }
+        }
+        if need == 3 {
+            if c == 240 && b[i + 1] < 144 { return false }
+            if c == 244 && b[i + 1] > 143 { return false }
+        }
+        i = i + need + 1
+    }
+    true
+}
+
+priv fn srv_line_text(line: Vec<u8>) -> str fails { SrvError } {
+    if !srv_utf8_valid(line.view_of()) {
+        fail .Msg { msg: "stream did not contain valid UTF-8" }
+    }
+    std.text.from_utf8_lossy(line)
+}
+
+priv fn srv_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn srv_read_request(data: [u8], max_body: u64, big_chat: bool, big_file: bool) -> (SrvRequest, u64) fails { SrvError } {
+    let budget = 65536u64
+    let pos = 0u64
+    let (raw0, p1, b1) = srv_read_line(data, pos, budget)
+    pos = p1
+    budget = b1
+    let line = srv_line_text(raw0)?
+    let it = srv_split_ws(line.clone())
+    if it.is_empty() { fail .Msg { msg: "empty request" } }
+    let method = it[0].clone()
+    if it.len() < 2 { fail .Msg { msg: "no path" } }
+    let path = it[1].clone()
+    let len = 0u64
+    let host = ""
+    let auth = ""
+    let json = false
+    let form = false
+    let proxied = false
+    let chunked = false
+    let origin = ""
+    let cors_headers = ""
+    loop {
+        let (raw, p2, b2) = srv_read_line(data, pos, budget)
+        pos = p2
+        budget = b2
+        if raw.is_empty() { fail .Msg { msg: "headers cut off or too long" } }
+        let l = srv_trim_end(srv_line_text(raw)?)
+        if l.is_empty() { break }
+        let lb = std.bytes.of_str(l.clone())
+        if srv_find_byte(lb, 0, 58) is .Some(ci) {
+            let k = srv_lower_ascii(std.text.from_utf8_lossy(lb[0..ci]))
+            let v = srv_trim(std.text.from_utf8_lossy(lb[ci + 1..lb.len()]))
+            if k == "content-length" {
+                if srv_parse_usize(v.clone()) is .Some(n) { len = n } else { fail .Msg { msg: "bad Content-Length" } }
+            } else if k == "transfer-encoding" {
+                chunked = srv_lower_ascii(v.clone()).contains("chunked")
+            } else if k == "host" {
+                host = v.clone()
+            } else if k == "authorization" {
+                auth = v.clone()
+            } else if k == "x-api-key" {
+                if auth.is_empty() { auth = "Bearer ${v}" }
+            } else if k == "content-type" {
+                let vb = std.bytes.of_str(v.clone())
+                let ty = if srv_find_byte(vb, 0, 59) is .Some(si) { srv_trim(std.text.from_utf8_lossy(vb[0..si])) } else { srv_trim(v.clone()) }
+                let tyl = srv_lower_ascii(ty.clone())
+                json = tyl == "application/json"
+                form = tyl == "application/x-www-form-urlencoded"
+            } else if k == "forwarded" || k == "x-real-ip" {
+                proxied = true
+            } else if k == "origin" {
+                origin = v.clone()
+            } else if k == "access-control-request-headers" {
+                cors_headers = v.clone()
+            } else if k.starts_with("x-forwarded-") {
+                proxied = true
+            }
+        }
+    }
+    let pb = std.bytes.of_str(path.clone())
+    let path_no_q = if srv_find_byte(pb, 0, 63) is .Some(qi) { std.text.from_utf8_lossy(pb[0..qi]) } else { path.clone() }
+    let max = if path_no_q == "/api/chat" && method == "POST" && big_chat {
+        if max_body > 268435456 { max_body } else { 268435456 }
+    } else if path_no_q == "/api/sandbox/file" && method == "POST" && big_file {
+        if max_body > 50331648 { max_body } else { 50331648 }
+    } else { max_body }
+    let body: Vec<u8> = Vec.new()
+    if chunked {
+        loop {
+            let (raw, p3, nb3) = srv_read_line(data, pos, 1024)
+            pos = p3
+            if raw.is_empty() { fail .Msg { msg: "chunked body cut off" } }
+            let ltext = srv_line_text(raw)?
+            let hb = std.bytes.of_str(ltext.clone())
+            let head = if srv_find_byte(hb, 0, 59) is .Some(si) { std.text.from_utf8_lossy(hb[0..si]) } else { ltext.clone() }
+            let n = if srv_parse_hex_usize(srv_trim(head.clone())) is .Some(v) { v } else { fail .Msg { msg: "bad chunk size" } }
+            if n == 0 { break }
+            if n > max - body.len() {
+                fail .TooLarge { size: srv_checked_add(body.len(), n), limit: max, chunked: true, origin: origin.clone() }
+            }
+            if pos + n > data.len() { fail .Msg { msg: "chunked body cut off" } }
+            let i = 0u64
+            while i < n {
+                body.push(data[pos + i])
+                i = i + 1
+            }
+            pos = pos + n
+            let (raw2, p4, nb4) = srv_read_line(data, pos, 1024)
+            pos = p4
+            let endtext = if raw2.is_empty() { "" } else { srv_line_text(raw2)? }
+            if !srv_trim_end(endtext.clone()).is_empty() { fail .Msg { msg: "bad chunk end" } }
+        }
+        let tbudget = 65536u64
+        loop {
+            let (raw, p5, nb) = srv_read_line(data, pos, tbudget)
+            pos = p5
+            tbudget = nb
+            if raw.is_empty() { break }
+            if srv_trim_end(srv_line_text(raw)?).is_empty() { break }
+        }
+    } else {
+        if len > max {
+            fail .TooLarge { size: .Some(len), limit: max, chunked: false, origin: origin.clone() }
+        }
+        if pos + len > data.len() { fail .Msg { msg: "body cut off" } }
+        let i = 0u64
+        while i < len {
+            body.push(data[pos + i])
+            i = i + 1
+        }
+        pos = pos + len
+    }
+    let out_body = body
+    if json && out_body.len() >= 3 && out_body[0] == 239 && out_body[1] == 187 && out_body[2] == 191 {
+        out_body = srv_bytes_copy(out_body, 3, out_body.len())
+    }
+    (SrvRequest {
+        method: method.clone(), path: path.clone(), host: host.clone(), auth: auth.clone(),
+        json: json, form: form, proxied: proxied, origin: origin.clone(),
+        cors_headers: cors_headers.clone(), body: out_body.clone(),
+    }, pos)
+}
+
+// read_request_with with the default body cap.
+pub fn srv_read_request_default(data: [u8], big_chat: bool, big_file: bool) -> (SrvRequest, u64) fails { SrvError } {
+    srv_read_request(data, SRV_MAX_BODY, big_chat, big_file)?
+}
+
+// ---------------------------------------------------------------------------
+// The small pure functions of serve.rs.
+// ---------------------------------------------------------------------------
+
+// POST /v1/vram's body: the VRAM to keep free in bytes,
+// or None for `null` or no key.
+pub fn srv_vram_reserve_request(body: str) -> Option<u64> fails { SrvError } {
+    if srv_json_try_parse(body.clone()) is .Some(v) {
+        let r = srv_json_get(v.clone(), "reserve_mib")
+        if r is .Null { return .None }
+        if srv_json_as_u64(r.clone()) is .Some(n) {
+            let mib = 1048576u64
+            return .Some(if n > std.u64.MAX / mib { std.u64.MAX } else { n * mib })
+        }
+        fail .Msg { msg: "reserve_mib: a whole number of MiB, 0 or more, or null" }
+    }
+    fail .Msg { msg: "the body must be JSON, as {\"reserve_mib\": 4096}" }
+}
+
+// A slot file name: letters, digits, `-`, `_` and `.`,
+// not starting with `.`, at most 255 bytes.
+pub fn srv_plain_file_name(f: str) -> bool {
+    if f.is_empty() || f.len() > 255 || f.starts_with(".") { return false }
+    for c in std.bytes.of_str(f.clone()) {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn srv_host_name(s: str) -> str {
+    let t = srv_trim(s.clone())
+    let tb = std.bytes.of_str(t.clone())
+    let base = if srv_rfind_byte(tb, 58) is .Some(ci) {
+        let port = std.text.from_utf8_lossy(tb[ci + 1..tb.len()])
+        if srv_parse_u16(port.clone()) is .Some(pv) { std.text.from_utf8_lossy(tb[0..ci]) } else { t.clone() }
+    } else { t.clone() }
+    let bb = std.bytes.of_str(base.clone())
+    let hi = bb.len()
+    while hi > 0 && bb[hi - 1] == 46 { hi = hi - 1 }
+    srv_lower_ascii(std.text.from_utf8_lossy(bb[0..hi]))
+}
+
+// Rust's u16::from_str: optional '+', digits, <= 65535.
+priv fn srv_parse_u16(s: str) -> Option<u64> {
+    let v = srv_parse_usize(s.clone())?
+    if v > 65535 { return .None }
+    .Some(v)
+}
+
+// The host header check against DNS rebinding.
+pub fn srv_host_ok(host: str, bound: str, allowed: Vec<str>) -> bool {
+    let n = srv_host_name(host.clone())
+    if n.is_empty() { return false }
+    if n == "localhost" || n == "127.0.0.1" || n == "[::1]" { return true }
+    if n == srv_host_name(bound.clone()) { return true }
+    for a in allowed {
+        if srv_host_name(a.clone()) == n { return true }
+    }
+    false
+}
+
+// The error text for a prompt longer than the context.
+pub fn srv_too_long_for(prompt: u64, limit: u64, why: str) -> str {
+    "prompt is too long: ${prompt} tokens, the limit is ${limit} (the request exceeds the available context size; ${why})"
+}
+
+pub fn srv_too_long(prompt: u64, limit: u64) -> str {
+    srv_too_long_for(prompt, limit, "raise --ctx")
+}
+
+// The warm-up text of try_warm_up (its env read,
+// Tokenizer encode and log line are NOT PORTED).
+pub const SRV_WARMUP_TEXT: str = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. "
+
+// call_id's pure core: the start time (nanoseconds,
+// u64 here — see the header), the process id and the
+// counter, each in lowercase hex.
+pub fn srv_call_id_at(started: u64, pid: u64, n: u64) -> str {
+    "call_${srv_hex_u64(started)}_${srv_hex_u64(pid)}_${srv_hex_u64(n)}"
+}
+
+// The CORS header lines for an allowed origin; empty
+// when the origin is not allowed. (cors_lines' lookup
+// of the process CORS_ORIGINS is NOT PORTED.)
+pub fn srv_cors_lines_for(allowed: Vec<str>, origin: str, requested: str) -> str {
+    let star = false
+    let named = false
+    for a in allowed {
+        if a == "*" { star = true }
+        if a == origin { named = true }
+    }
+    let o = if star { "*" } else if !origin.is_empty() && named { origin.clone() } else { return "" }
+    let extra = if requested.is_empty() { "" } else { ", ${requested}" }
+    "Access-Control-Allow-Origin: ${o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, x-api-key${extra}\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n"
+}
+
+// The response head of a streamed chat, with the
+// connection's CORS lines supplied.
+pub fn srv_sse_head(cors: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}\r\n"
+}
+
+// send(): one whole response, head and body, with the
+// connection's CORS lines supplied.
+pub fn srv_response(status: str, ty: str, body: str, cors: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: ${ty}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n${cors}\r\n${body}"
+}
+
+// What goes out for a failed chat request: a 400
+// response, or one line of its stream when the head is
+// out. The error text and the CORS lines arrive as
+// parameters (the oracle formats the anyhow chain and
+// reads the connection's kept lines).
+pub fn srv_error_reply(cors: str, head_out: bool, err_text: str) -> str {
+    let epairs: Vec<(str, SrvJson)> = Vec.new()
+    epairs.push(("message", .Str(err_text.clone())))
+    epairs.push(("type", .Str("invalid_request_error")))
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("error", .Obj(epairs)))
+    let b = srv_value_dump(.Obj(pairs))
+    if head_out { return "data: ${b}\n\n" }
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n${cors}\r\n${b}"
+}
+
+// The Authorization check for --api-key, without an
+// early exit on the first differing byte.
+pub fn srv_key_ok(auth: str, key: str) -> bool {
+    if key.is_empty() { return false }
+    let a = if auth.starts_with("Bearer ") {
+        let ab = std.bytes.of_str(auth.clone())
+        std.text.from_utf8_lossy(ab[7..ab.len()])
+    } else { "" }
+    let ab = std.bytes.of_str(a.clone())
+    let kb = std.bytes.of_str(key.clone())
+    if ab.len() != kb.len() { return false }
+    let x = 0u8
+    let i = 0u64
+    while i < ab.len() {
+        x = x | (ab[i] ^ kb[i])
+        i = i + 1
+    }
+    x == 0
+}
+
+// ---------------------------------------------------------------------------
+// Keys, Hold, drafts and timings.
+// ---------------------------------------------------------------------------
+
+pub struct SrvWho {
+    pub name: str,
+    pub id: u64,
+    pub admin: bool,
+}
+
+pub struct SrvKeys {
+    pub admin: Option<str>,
+    pub users: Vec<(str, str)>,
+}
+
+// Keys::parse: one `name key` pair a line, `#` starts a
+// comment.
+pub fn srv_keys_parse(text: str) -> Vec<(str, str)> fails { SrvError } {
+    let v: Vec<(str, str)> = Vec.new()
+    let lines = srv_lines(text.clone())
+    let n = 0u64
+    for line in lines {
+        n = n + 1
+        let lb = std.bytes.of_str(line.clone())
+        let head = if srv_find_byte(lb, 0, 35) is .Some(hi) { std.text.from_utf8_lossy(lb[0..hi]) } else { line.clone() }
+        let l = srv_trim(head.clone())
+        if l.is_empty() { continue }
+        let it = srv_split_ws(l.clone())
+        if it.len() != 2 { fail .Msg { msg: "line ${n}: want `name key`" } }
+        let name = it[0].clone()
+        let key = it[1].clone()
+        if key.len() < 16 { fail .Msg { msg: "line ${n}: key of ${name} is shorter than 16 characters" } }
+        for (a, k) in v {
+            if a == name || k == key { fail .Msg { msg: "line ${n}: name or key of ${name} repeats" } }
+        }
+        v.push((name.clone(), key.clone()))
+    }
+    v
+}
+
+pub fn srv_keys_any(keys: SrvKeys) -> bool {
+    !(keys.admin is .None) || !keys.users.is_empty()
+}
+
+// Keys::who. The per-key id is NOT PORTED (see the
+// header): the port returns 0 for a user key's id.
+pub fn srv_keys_who(keys: SrvKeys, auth: str) -> Option<SrvWho> {
+    if !srv_keys_any(keys.clone()) {
+        return .Some(SrvWho { name: "", id: 0, admin: true })
+    }
+    if keys.admin is .Some(k) {
+        if srv_key_ok(auth.clone(), k.clone()) {
+            return .Some(SrvWho { name: "admin", id: 0, admin: true })
+        }
+    }
+    for (name, k) in keys.users {
+        if srv_key_ok(auth.clone(), k.clone()) {
+            return .Some(SrvWho { name: name.clone(), id: 0, admin: false })
+        }
+    }
+    .None
+}
+
+// The Hold counting core over a supplied map of open
+// requests per key id (the oracle's map lives behind an
+// Arc<Mutex>; its Drop is srv_hold_drop at scope end).
+pub fn srv_hold_take(open: Vec<(u64, u64)>, id: u64, cap: u64) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let found = false
+    for (k, n) in open {
+        if k == id {
+            found = true
+            if n >= cap { return .None }
+            out.push((k, n + 1))
+        } else {
+            out.push((k, n))
+        }
+    }
+    if !found {
+        if cap == 0 { return .None }
+        out.push((id, 1))
+    }
+    .Some(out)
+}
+
+pub fn srv_hold_drop(open: Vec<(u64, u64)>, id: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    for (k, n) in open {
+        if k == id {
+            if n > 1 { out.push((k, n - 1)) }
+        } else {
+            out.push((k, n))
+        }
+    }
+    out
+}
+
+pub enum SrvDraftModel {
+    None,
+    Mtp,
+    DFlash,
+    External,
+    Dspark,
+}
+
+// draft_kind, with ngram_enabled's answer arriving as
+// the `ngram` flag.
+pub fn srv_draft_kind(model: SrvDraftModel, ngram: bool) -> str {
+    if model is .DFlash {
+        return if ngram { "FlashCascade (DFlash + suffix/ngram)" } else { "DFlash" }
+    }
+    if model is .External {
+        return if ngram { "FlashCascade (external draft + suffix/ngram)" } else { "external draft" }
+    }
+    if model is .Dspark {
+        return if ngram { "DSpark + speculative ngram" } else { "DSpark" }
+    }
+    if model is .Mtp {
+        return if ngram { "speculative ngram" } else { "MTP" }
+    }
+    if ngram { "speculative ngram" } else { "speculative" }
+}
+
+pub fn srv_draft_delta(kind: str, before: (u64, u64), after: (u64, u64)) -> Option<(str, u64, u64)> {
+    let proposed = if after.0 > before.0 { after.0 - before.0 } else { 0u64 }
+    if proposed == 0 { return .None }
+    let accepted = if after.1 > before.1 { after.1 - before.1 } else { 0u64 }
+    .Some((kind.clone(), proposed, if accepted < proposed { accepted } else { proposed }))
+}
+
+pub fn srv_format_drafts_suffix(drafts: Option<(str, u64, u64)>) -> str {
+    if drafts is .Some(d) {
+        let (kind, proposed, accepted) = d
+        if proposed > 0 {
+            let pct = 100.0 * accepted.to_f64() / proposed.to_f64()
+            return ", ${kind} drafts accepted ${accepted}/${proposed} (${srv_fmt_fixed(pct, 1)}%)"
+        }
+    }
+    ""
+}
+
+// The timings block llama-server puts in its
+// responses, as a SrvJson (serde Value shape).
+pub fn srv_timings(prompt: u64, cached: u64, completion: u64, prefill_ms: f64, decode_ms: f64, drafts: Option<(u64, u64)>) -> SrvJson {
+    let prompt_n = if prompt > cached { prompt - cached } else { 0u64 }
+    let prompt_per_token = if prompt_n == 0 { 0.0 } else { prefill_ms / prompt_n.to_f64() }
+    let prompt_per_second = if prefill_ms > 0.0 { prompt_n.to_f64() * 1000.0 / prefill_ms } else { 0.0 }
+    let pred_per_token = if completion == 0 { 0.0 } else { decode_ms / completion.to_f64() }
+    let pred_per_second = if decode_ms > 0.0 { completion.to_f64() * 1000.0 / decode_ms } else { 0.0 }
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("cache_n", srv_json_num_u64(cached)))
+    pairs.push(("predicted_ms", srv_json_num_f64(decode_ms)))
+    pairs.push(("predicted_n", srv_json_num_u64(completion)))
+    pairs.push(("predicted_per_second", srv_json_num_f64(pred_per_second)))
+    pairs.push(("predicted_per_token_ms", srv_json_num_f64(pred_per_token)))
+    pairs.push(("prompt_ms", srv_json_num_f64(prefill_ms)))
+    pairs.push(("prompt_n", srv_json_num_u64(prompt_n)))
+    pairs.push(("prompt_per_second", srv_json_num_f64(prompt_per_second)))
+    pairs.push(("prompt_per_token_ms", srv_json_num_f64(prompt_per_token)))
+    if drafts is .Some(d) {
+        pairs.push(("draft_n", srv_json_num_u64(d.0)))
+        pairs.push(("draft_n_accepted", srv_json_num_u64(d.1)))
+    }
+    .Obj(pairs)
+}
+
+pub struct SrvDone {
+    pub prompt: u64,
+    pub cached: u64,
+    pub completion: u64,
+    pub prefill_s: f64,
+    pub finish: str,
+    pub drafts: Option<(str, u64, u64)>,
+}
+
+// Done::timings with the elapsed time since prefill
+// started arriving as a parameter.
+pub fn srv_done_timings(d: SrvDone, elapsed_s: f64) -> SrvJson {
+    let decode_ms = if elapsed_s - d.prefill_s > 0.0 { (elapsed_s - d.prefill_s) * 1000.0 } else { 0.0 }
+    let dr: Option<(u64, u64)> = if d.drafts is .Some(t) { .Some((t.1, t.2)) } else { .None }
+    srv_timings(d.prompt, d.cached, d.completion, d.prefill_s * 1000.0, decode_ms, dr)
+}
+
+// The KaTeX table of serve.rs as (path, content type)
+// pairs; the byte contents are NOT PORTED (embedded
+// web assets, like PAGE).
+pub fn srv_katex_table() -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = Vec.new()
+    v.push(("katex.min.js", "application/javascript; charset=utf-8"))
+    v.push(("katex.min.css", "text/css; charset=utf-8"))
+    v.push(("fonts/KaTeX_AMS-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Caligraphic-Bold.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Caligraphic-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Fraktur-Bold.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Fraktur-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Main-Bold.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Main-BoldItalic.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Main-Italic.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Main-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Math-BoldItalic.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Math-Italic.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_SansSerif-Bold.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_SansSerif-Italic.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_SansSerif-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Script-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Size1-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Size2-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Size3-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Size4-Regular.woff2", "font/woff2"))
+    v.push(("fonts/KaTeX_Typewriter-Regular.woff2", "font/woff2"))
+    v
+}
+
+// ---------------------------------------------------------------------------
+// ChatRequest and its readers. grammar::Grammar::parse
+// and grammar::response_format are NOT PORTED (see the
+// header); srv_parse_bias is grammar::parse_bias
+// transcribed (its canonical port lands with
+// grammar.rs).
+// ---------------------------------------------------------------------------
+
+pub enum SrvBiasKey {
+    Id(u64),
+    Text(str),
+}
+
+pub struct SrvChatRequest {
+    pub messages: Vec<SrvMsg>,
+    pub tools: Vec<SrvJson>,
+    pub tool_calls: bool,
+    pub tool_required: bool,
+    pub tool_name: Option<str>,
+    pub parallel_tool_calls: bool,
+    pub max_tokens: Option<u64>,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub return_progress: bool,
+    pub think: Option<bool>,
+    pub reasoning_effort: Option<str>,
+    pub thinking_budget: Option<u64>,
+    pub preserve_thinking: Option<bool>,
+    pub temperature: Option<f32>,
+    pub think_temperature: Option<f32>,
+    pub answer_temperature: Option<f32>,
+    pub top_k: Option<u64>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub penalty_last_n: Option<i64>,
+    pub dry_multiplier: Option<f32>,
+    pub dry_base: Option<f32>,
+    pub dry_allowed_length: Option<u64>,
+    pub seed: Option<u64>,
+    pub stop: Vec<str>,
+    pub logit_bias: Vec<(SrvBiasKey, f32)>,
+    // The grammar's source text; Grammar::parse itself
+    // is NOT PORTED (grammar.rs).
+    pub grammar: Option<str>,
+    pub cvec: Option<bool>,
+    pub head_sent: bool,
+    pub head_out: bool,
+}
+
+priv fn srv_bias_key(k: SrvJson) -> SrvBiasKey fails { SrvError } {
+    if k is .Str(s) {
+        if srv_parse_u32(s.clone()) is .Some(n) { return .Id(n) }
+        return .Text(s.clone())
+    }
+    if srv_json_as_u64(k.clone()) is .Some(n) {
+        if n <= 4294967295 { return .Id(n) }
+    }
+    fail .Msg { msg: "logit_bias: a key must be a token id or a text" }
+}
+
+priv fn srv_bias_val(b: SrvJson) -> f32 fails { SrvError } {
+    if b is .Bool(x) {
+        if !x { return -std.f32.INFINITY }
+    }
+    if srv_json_as_f64(b.clone()) is .Some(f) {
+        if f >= -100.0 && f <= 100.0 {
+            return if f <= -100.0 { -std.f32.INFINITY } else { f.to_f32() }
+        }
+    }
+    fail .Msg { msg: "logit_bias: a bias must be a number in [-100, 100] or false" }
+}
+
+pub fn srv_parse_bias(v: SrvJson) -> Vec<(SrvBiasKey, f32)> fails { SrvError } {
+    let out: Vec<(SrvBiasKey, f32)> = Vec.new()
+    if v is .Null { return out }
+    if v is .Obj(pairs) {
+        // serde_json iterates its Map in key order.
+        let left: Vec<(str, SrvJson)> = pairs.clone()
+        while !left.is_empty() {
+            let best = 0u64
+            let j = 1u64
+            while j < left.len() {
+                if srv_str_cmp(left[j].0.clone(), left[best].0.clone()) < 0 { best = j }
+                j = j + 1
+            }
+            let (k, val) = left[best].clone()
+            let next: Vec<(str, SrvJson)> = Vec.new()
+            let m = 0u64
+            while m < left.len() {
+                if m != best { next.push(left[m].clone()) }
+                m = m + 1
+            }
+            left = next
+            out.push((srv_bias_key(.Str(k.clone()))?, srv_bias_val(val.clone())?))
+        }
+        return out
+    }
+    if v is .Arr(a) {
+        for e in a {
+            if e is .Arr(pair) {
+                if pair.len() == 2 {
+                    out.push((srv_bias_key(pair[0].clone())?, srv_bias_val(pair[1].clone())?))
+                    continue
+                }
+            }
+            fail .Msg { msg: "logit_bias: an entry must be [token, bias]" }
+        }
+        return out
+    }
+    fail .Msg { msg: "logit_bias must be an object or an array" }
+}
+
+// The `int` reader of chat_request.
+priv fn srv_req_int(v: SrvJson, k: str, min: u64) -> Option<u64> fails { SrvError } {
+    let x = srv_json_get(v.clone(), k.clone())
+    if x is .Null { return .None }
+    if srv_json_as_u64(x.clone()) is .Some(n) {
+        if n >= min { return .Some(n) }
+    }
+    fail .Msg { msg: "${k} must be an integer >= ${min}" }
+}
+
+priv fn srv_num_kind_ok(kind: u64, f: f64) -> bool {
+    if kind == 0 { f >= 0.0 }
+    else if kind == 1 { f > 0.0 && f <= 1.0 }
+    else if kind == 2 { f >= 0.0 && f <= 1.0 }
+    else if kind == 3 { f >= -2.0 && f <= 2.0 }
+    else if kind == 4 { f > 0.0 && f <= 5.0 }
+    else if kind == 5 { f >= 0.0 && f <= 5.0 }
+    else { f > 1.0 && f <= 4.0 }
+}
+
+priv fn srv_f32_finite(g: f32) -> bool {
+    let gf = g.to_f64()
+    gf == gf && gf < 1e308 && gf > -1e308
+}
+
+// The `num` reader of chat_request: kinds 0..6 are the
+// temperature, top_p, min_p, penalty, repeat_penalty,
+// dry_multiplier and dry_base ranges.
+priv fn srv_req_num(v: SrvJson, k: str, kind: u64, want: str) -> Option<f32> fails { SrvError } {
+    let x = srv_json_get(v.clone(), k.clone())
+    if x is .Null { return .None }
+    if srv_json_as_f64(x.clone()) is .Some(f) {
+        if srv_num_kind_ok(kind, f) {
+            let g = f.to_f32()
+            if srv_f32_finite(g) && srv_num_kind_ok(kind, g.to_f64()) { return .Some(g) }
+        }
+    }
+    fail .Msg { msg: "${k} must be ${want}" }
+}
+
+pub fn srv_chat_request(body: str) -> SrvChatRequest fails { SrvError } {
+    let v = srv_json_parse(body.clone())?
+    let j = v.clone()
+    let msgs_v = srv_json_get(j.clone(), "messages")
+    let msgs_is_arr = if msgs_v is .Arr(a0) { true } else { false }
+    if !msgs_is_arr { fail .Msg { msg: "missing messages" } }
+    let messages: Vec<SrvMsg> = Vec.new()
+    if msgs_v is .Arr(msgs) {
+        for m in msgs {
+            messages.push(srv_msg_from_json(m.clone())?)
+        }
+    }
+    if messages.is_empty() { fail .Msg { msg: "no messages" } }
+    let tools: Vec<SrvJson> = Vec.new()
+    let tools_v = srv_json_get(j.clone(), "tools")
+    if tools_v is .Null {
+        // No tools.
+    } else if tools_v is .Arr(a) {
+        for t in a {
+            tools.push(srv_tool_def(t.clone())?)
+        }
+    } else {
+        fail .Msg { msg: "tools must be an array" }
+    }
+    let tc = srv_json_get(v.clone(), "tool_choice")
+    let tc_is_obj = if tc is .Obj(p0) { true } else { false }
+    let tool_calls = if tc is .Null {
+        true
+    } else if tc is .Str(s) {
+        if s == "auto" || s == "required" || s == "none" { s != "none" } else { fail .Msg { msg: "tool_choice must be \"auto\", \"required\", \"none\" or a function" } }
+    } else if tc_is_obj {
+        let ty = srv_json_as_str(srv_json_get(tc.clone(), "type"))
+        if ty is .Some(t) {
+            if t == "function" { true } else { fail .Msg { msg: "tool_choice must be \"auto\", \"required\", \"none\" or a function" } }
+        } else { fail .Msg { msg: "tool_choice must be \"auto\", \"required\", \"none\" or a function" } }
+    } else {
+        fail .Msg { msg: "tool_choice must be \"auto\", \"required\", \"none\" or a function" }
+    }
+    let tool_required = if srv_json_as_str(tc.clone()) is .Some(t) { t == "required" } else { tc_is_obj }
+    let tool_name = srv_json_as_str(srv_json_get(srv_json_get(tc.clone(), "function"), "name"))
+    let mc_tokens = srv_req_int(v.clone(), "max_completion_tokens", 1)?
+    let mt_tokens = srv_req_int(v.clone(), "max_tokens", 1)?
+    let max_tokens: Option<u64> = if mc_tokens is .Some(n) { .Some(n) } else { mt_tokens }
+    if srv_req_int(v.clone(), "n", 1)? is .Some(n) {
+        if n != 1 { fail .Msg { msg: "only n = 1 is supported" } }
+    }
+    let stop_v = srv_json_get(v.clone(), "stop")
+    let stop_all: Vec<str> = Vec.new()
+    if stop_v is .Null {
+        // Empty.
+    } else if stop_v is .Str(s) {
+        stop_all.push(s.clone())
+    } else if stop_v is .Arr(a) {
+        for s in a {
+            if srv_json_as_str(s.clone()) is .Some(t) { stop_all.push(t.clone()) } else { fail .Msg { msg: "stop must be a string or an array of strings" } }
+        }
+    } else {
+        fail .Msg { msg: "stop must be a string or an array of strings" }
+    }
+    let stop: Vec<str> = Vec.new()
+    for s in stop_all {
+        if !s.is_empty() { stop.push(s.clone()) }
+    }
+    if stop.len() > 16 { fail .Msg { msg: "stop takes at most 16 strings of at most 256 bytes" } }
+    for s in stop {
+        if s.len() > 256 { fail .Msg { msg: "stop takes at most 16 strings of at most 256 bytes" } }
+    }
+    let grammar_v = srv_json_get(v.clone(), "grammar")
+    let grammar: Option<str> = if grammar_v is .Null {
+        .None
+    } else if grammar_v is .Str(s) {
+        if srv_trim(s.clone()).is_empty() { .None } else { .Some(s.clone()) }
+    } else {
+        fail .Msg { msg: "grammar must be a string" }
+    }
+    // grammar::response_format is NOT PORTED (see the
+    // header): a response_format-only request gets no
+    // grammar here.
+    let ctk = srv_json_get(v.clone(), "chat_template_kwargs")
+    let think: Option<bool> = if srv_json_as_bool(srv_json_get(ctk.clone(), "enable_thinking")) is .Some(b) {
+        .Some(b)
+    } else if !(grammar is .None) {
+        .Some(false)
+    } else { .None }
+    let include_usage = srv_json_as_bool(srv_json_get(srv_json_get(v.clone(), "stream_options"), "include_usage")).unwrap_or(false)
+    let raw_effort = if !(srv_json_get(v.clone(), "reasoning_effort") is .Null) {
+        srv_json_get(v.clone(), "reasoning_effort")
+    } else {
+        srv_json_get(ctk.clone(), "reasoning_effort")
+    }
+    let reasoning_effort: Option<str> = if raw_effort is .Null {
+        .None
+    } else if raw_effort is .Str(s) {
+        let t = srv_trim(s.clone())
+        .Some(if t == "off" || t == "false" || t == "disabled" { "none" } else { t.clone() })
+    } else if raw_effort is .Num(tx) {
+        let f = srv_num_as_f64(tx.clone()).unwrap_or(0.0)
+        .Some(if f == 0.0 { "0" } else { srv_f64_display(f) })
+    } else {
+        fail .Msg { msg: "reasoning_effort must be a string or a number" }
+    }
+    let think: Option<bool> = if think is .None {
+        if reasoning_effort is .Some(e) {
+            if e == "none" { .Some(false) } else { .None }
+        } else { .None }
+    } else { think }
+    let thinking_budget: Option<u64> = if srv_req_int(v.clone(), "thinking_budget", 0)? is .Some(n) {
+        .Some(n)
+    } else {
+        let x = srv_json_get(ctk.clone(), "thinking_budget")
+        if x is .Null { .None } else if srv_json_as_u64(x.clone()) is .Some(n) { .Some(n) } else { fail .Msg { msg: "chat_template_kwargs.thinking_budget must be an integer >= 0" } }
+    }
+    let cvec: Option<bool> = if srv_json_as_bool(srv_json_get(v.clone(), "cvec")) is .Some(b) {
+        .Some(b)
+    } else {
+        srv_json_as_bool(srv_json_get(ctk.clone(), "cvec"))
+    }
+    let temperature = srv_req_num(v.clone(), "temperature", 0, "a number >= 0")?
+    let think_temperature = srv_req_num(v.clone(), "think_temperature", 0, "a number >= 0")?
+    let answer_temperature = srv_req_num(v.clone(), "answer_temperature", 0, "a number >= 0")?
+    let top_k = srv_req_int(v.clone(), "top_k", 0)?
+    let top_p = srv_req_num(v.clone(), "top_p", 1, "a number in (0, 1]")?
+    let min_p = srv_req_num(v.clone(), "min_p", 2, "a number in [0, 1]")?
+    let presence_penalty = srv_req_num(v.clone(), "presence_penalty", 3, "a number in [-2, 2]")?
+    let frequency_penalty = srv_req_num(v.clone(), "frequency_penalty", 3, "a number in [-2, 2]")?
+    let repeat_penalty = srv_req_num(v.clone(), "repeat_penalty", 4, "a number in (0, 5]")?
+    let pln_v = srv_json_get(v.clone(), "penalty_last_n")
+    let penalty_last_n: Option<i64> = if pln_v is .Null {
+        .None
+    } else if srv_json_as_i64(pln_v.clone()) is .Some(n) {
+        if n >= -2147483648 && n <= 2147483647 { .Some(n) } else { fail .Msg { msg: "penalty_last_n must be an integer" } }
+    } else {
+        fail .Msg { msg: "penalty_last_n must be an integer" }
+    }
+    let dry_multiplier = srv_req_num(v.clone(), "dry_multiplier", 5, "a number in [0, 5]")?
+    let dry_base = srv_req_num(v.clone(), "dry_base", 6, "a number in (1, 4]")?
+    let dry_allowed_length = srv_req_int(v.clone(), "dry_allowed_length", 1)?
+    let seed = srv_req_int(v.clone(), "seed", 0)?
+    let logit_bias = srv_parse_bias(srv_json_get(v.clone(), "logit_bias"))?
+    SrvChatRequest {
+        messages: messages.clone(),
+        tools: tools.clone(),
+        tool_calls: tool_calls,
+        tool_required: tool_required,
+        tool_name: tool_name.clone(),
+        parallel_tool_calls: srv_json_as_bool(srv_json_get(v.clone(), "parallel_tool_calls")).unwrap_or(true),
+        max_tokens: max_tokens,
+        stream: srv_json_as_bool(srv_json_get(v.clone(), "stream")).unwrap_or(false),
+        include_usage: include_usage,
+        return_progress: srv_json_as_bool(srv_json_get(v.clone(), "return_progress")).unwrap_or(false),
+        think: think,
+        reasoning_effort: reasoning_effort.clone(),
+        thinking_budget: thinking_budget,
+        preserve_thinking: srv_json_as_bool(srv_json_get(ctk.clone(), "preserve_thinking")),
+        temperature: temperature,
+        think_temperature: think_temperature,
+        answer_temperature: answer_temperature,
+        top_k: top_k,
+        top_p: top_p,
+        min_p: min_p,
+        presence_penalty: presence_penalty,
+        frequency_penalty: frequency_penalty,
+        repeat_penalty: repeat_penalty,
+        penalty_last_n: penalty_last_n,
+        dry_multiplier: dry_multiplier,
+        dry_base: dry_base,
+        dry_allowed_length: dry_allowed_length,
+        seed: seed,
+        stop: stop.clone(),
+        logit_bias: logit_bias.clone(),
+        grammar: grammar.clone(),
+        cvec: cvec,
+        head_sent: false,
+        head_out: false,
+    }
+}
+
+// Whether Rust's f32 parse of `e` succeeds and is 0
+// (the default_effort "off" rule).
+priv fn srv_effort_is_zero(e: str) -> bool {
+    let b = std.bytes.of_str(e.clone())
+    let i = 0u64
+    if i < b.len() && (b[i] == 43 || b[i] == 45) { i = i + 1 }
+    let digits = 0u64
+    let nonzero = false
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        if b[i] != 48 { nonzero = true }
+        digits = digits + 1
+        i = i + 1
+    }
+    if i < b.len() && b[i] == 46 {
+        i = i + 1
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+            if b[i] != 48 { nonzero = true }
+            digits = digits + 1
+            i = i + 1
+        }
+    }
+    if digits == 0 { return false }
+    if i < b.len() && (b[i] == 101 || b[i] == 69) {
+        i = i + 1
+        if i < b.len() && (b[i] == 43 || b[i] == 45) { i = i + 1 }
+        let ed = 0u64
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+            ed = ed + 1
+            i = i + 1
+        }
+        if ed == 0 { return false }
+    }
+    if i != b.len() { return false }
+    !nonzero
+}
+
+// ChatRequest::default_effort.
+pub fn srv_default_effort(mut q: SrvChatRequest, effort: Option<str>) {
+    if !(q.reasoning_effort is .None) { return }
+    if q.think is .Some(t) {
+        if !t { return }
+    }
+    if effort is .Some(e0) {
+        let e = if e0 == "off" { "none" } else { e0.clone() }
+        let off = e == "none" || srv_effort_is_zero(e.clone())
+        if off {
+            if q.think is .Some(t2) {
+                if t2 { return }
+            }
+        }
+        q.reasoning_effort = .Some(e.clone())
+        if e == "none" { q.think = .Some(false) }
+    }
+}
+
+// ChatRequest::drop_sampling.
+pub fn srv_drop_sampling(mut q: SrvChatRequest) {
+    q.temperature = .None
+    q.top_k = .None
+    q.top_p = .None
+    q.min_p = .None
+    q.presence_penalty = .None
+    q.frequency_penalty = .None
+    q.repeat_penalty = .None
+    q.penalty_last_n = .None
+    q.dry_multiplier = .None
+    q.dry_base = .None
+    q.dry_allowed_length = .None
+    q.think_temperature = .None
+    q.answer_temperature = .None
+}
+
+// ChatRequest::drop_sampling_of.
+pub fn srv_drop_sampling_of(mut q: SrvChatRequest, flags: Vec<str>) {
+    for f in flags {
+        if f == "temp" { q.temperature = .None }
+        else if f == "think_temp" { q.think_temperature = .None }
+        else if f == "answer_temp" { q.answer_temperature = .None }
+        else if f == "top_k" { q.top_k = .None }
+        else if f == "top_p" { q.top_p = .None }
+        else if f == "min_p" { q.min_p = .None }
+        else if f == "presence_penalty" { q.presence_penalty = .None }
+        else if f == "frequency_penalty" { q.frequency_penalty = .None }
+        else if f == "repeat_penalty" { q.repeat_penalty = .None }
+        else if f == "penalty_last_n" { q.penalty_last_n = .None }
+        else if f == "dry_multiplier" { q.dry_multiplier = .None }
+        else if f == "dry_base" { q.dry_base = .None }
+        else if f == "dry_allowed_length" { q.dry_allowed_length = .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SlotSnapshot, Stats, Last, Totals and Usage.
+// Usage::load / add's file persistence is NOT PORTED
+// (see the header); the in-memory add core and the
+// printed table are ported.
+// ---------------------------------------------------------------------------
+
+pub struct SrvSlotSnapshot {
+    pub id: u64,
+    pub n_ctx: u64,
+    pub is_processing: bool,
+    pub n_prompt_tokens: u64,
+    pub n_prompt_tokens_processed: u64,
+    pub n_ctx_processed: u64,
+    pub n_cache_tokens: u64,
+    pub owner: u64,
+    pub search_start: u64,
+    pub n_evaluated_tokens: u64,
+}
+
+pub fn srv_slot_begin(mut s: SrvSlotSnapshot, owner: u64, total: u64) {
+    if s.owner != owner { s.n_cache_tokens = 0 }
+    s.owner = owner
+    s.is_processing = true
+    s.n_prompt_tokens = total
+    s.n_prompt_tokens_processed = 0
+    s.n_ctx_processed = 0
+}
+
+pub fn srv_slot_advance(mut s: SrvSlotSnapshot, position: u64) {
+    let p = if position < s.n_prompt_tokens { position } else { s.n_prompt_tokens }
+    if p > s.n_prompt_tokens_processed { s.n_prompt_tokens_processed = p }
+    s.n_ctx_processed = s.n_prompt_tokens_processed
+}
+
+pub fn srv_slot_json(s: SrvSlotSnapshot) -> SrvJson {
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("id", srv_json_num_u64(s.id)))
+    pairs.push(("n_ctx", srv_json_num_u64(s.n_ctx)))
+    pairs.push(("is_processing", .Bool(s.is_processing)))
+    pairs.push(("n_prompt_tokens", srv_json_num_u64(s.n_prompt_tokens)))
+    pairs.push(("n_prompt_tokens_processed", srv_json_num_u64(s.n_prompt_tokens_processed)))
+    pairs.push(("n_ctx_processed", srv_json_num_u64(s.n_ctx_processed)))
+    pairs.push(("n_cache_tokens", srv_json_num_u64(s.n_cache_tokens)))
+    pairs.push(("owner", srv_json_num_u64(s.owner)))
+    pairs.push(("search_start", srv_json_num_u64(s.search_start)))
+    pairs.push(("n_evaluated_tokens", srv_json_num_u64(s.n_evaluated_tokens)))
+    .Obj(pairs)
+}
+
+pub struct SrvLast {
+    pub at: u64,
+    pub model: str,
+    pub system_tokens: u64,
+    pub cached_tokens: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub finish: str,
+}
+
+pub fn srv_last_default() -> SrvLast {
+    SrvLast { at: 0, model: "", system_tokens: 0, cached_tokens: 0, prompt_tokens: 0, completion_tokens: 0, prefill_ms: 0.0, decode_ms: 0.0, finish: "" }
+}
+
+pub fn srv_last_json(l: SrvLast) -> SrvJson {
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("at", srv_json_num_u64(l.at)))
+    pairs.push(("model", .Str(l.model.clone())))
+    pairs.push(("system_tokens", srv_json_num_u64(l.system_tokens)))
+    pairs.push(("cached_tokens", srv_json_num_u64(l.cached_tokens)))
+    pairs.push(("prompt_tokens", srv_json_num_u64(l.prompt_tokens)))
+    pairs.push(("completion_tokens", srv_json_num_u64(l.completion_tokens)))
+    pairs.push(("prefill_ms", srv_json_num_f64(l.prefill_ms)))
+    pairs.push(("decode_ms", srv_json_num_f64(l.decode_ms)))
+    pairs.push(("finish", .Str(l.finish.clone())))
+    .Obj(pairs)
+}
+
+pub struct SrvStats {
+    pub notes: Vec<str>,
+    pub last_error: Option<str>,
+    pub model: Option<str>,
+    pub file: str,
+    pub loading: bool,
+    pub unloaded: bool,
+    pub backend: str,
+    pub device: str,
+    pub ctx: u64,
+    pub ctx_train: Option<u64>,
+    pub slots: u64,
+    pub own: bool,
+    pub efforts: Vec<str>,
+    pub vram: Option<(u64, u64)>,
+    pub ram_cap: Option<u64>,
+    pub experts: Option<(u64, u64)>,
+    pub drafts: Option<(u64, u64)>,
+    pub draft_kind: Option<str>,
+    pub busy: u64,
+    pub live_tokens: u64,
+    pub slot_list: Vec<SrvSlotSnapshot>,
+    pub state: str,
+    pub live_prompt: u64,
+    pub live_prompt_read: u64,
+    pub live_prefill_tok_s: f64,
+    pub prefill_base: u64,
+    // The oracle's Option<Instant>: presence only, its
+    // elapsed time arrives as a parameter where read.
+    pub prefill_started: bool,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub recent: Vec<SrvLast>,
+}
+
+pub fn srv_stats_default() -> SrvStats {
+    SrvStats {
+        notes: Vec.new(), last_error: .None, model: .None, file: "", loading: false, unloaded: false,
+        backend: "", device: "", ctx: 0, ctx_train: .None, slots: 0, own: false, efforts: Vec.new(),
+        vram: .None, ram_cap: .None, experts: .None, drafts: .None, draft_kind: .None,
+        busy: 0, live_tokens: 0, slot_list: Vec.new(), state: "idle",
+        live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
+        prefill_base: 0, prefill_started: false,
+        requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Vec.new(),
+    }
+}
+
+// Stats::start_prefill with the engine's processed
+// counter arriving as `counter_base`.
+pub fn srv_stats_start_prefill(mut st: SrvStats, prompt: u64, counter_base: u64) {
+    st.state = "reading"
+    st.live_prompt = prompt
+    st.live_prompt_read = 0
+    st.live_prefill_tok_s = 0.0
+    st.prefill_base = counter_base
+    st.prefill_started = true
+}
+
+pub fn srv_stats_finish_prefill(mut st: SrvStats, processed: u64, secs: f64) {
+    st.state = "generating"
+    st.live_prompt_read = if processed < st.live_prompt { processed } else { st.live_prompt }
+    st.live_prefill_tok_s = if secs > 0.0 { processed.to_f64() / secs } else { 0.0 }
+    st.prefill_started = false
+}
+
+pub fn srv_stats_finish_request(mut st: SrvStats) {
+    if st.busy != 0 { return }
+    st.state = "idle"
+    st.live_tokens = 0
+    st.live_prompt = 0
+    st.live_prompt_read = 0
+    st.live_prefill_tok_s = 0.0
+    st.prefill_started = false
+}
+
+// Stats::refresh_live with the engine's counter, the
+// elapsed seconds and a live VRAM reading arriving as
+// parameters.
+pub fn srv_stats_refresh_live(mut st: SrvStats, counter_now: u64, elapsed_s: f64, live_vram: Option<(u64, u64)>) {
+    if st.busy > 0 && !(st.vram is .None) {
+        if live_vram is .Some(v) { st.vram = .Some(v) }
+    }
+    if !st.prefill_started { return }
+    if st.state != "reading" { return }
+    let read0 = if counter_now > st.prefill_base { counter_now - st.prefill_base } else { 0u64 }
+    let read = if read0 < st.live_prompt { read0 } else { st.live_prompt }
+    st.live_prompt_read = read
+    st.live_prefill_tok_s = if elapsed_s > 0.0 { read.to_f64() / elapsed_s } else { 0.0 }
+}
+
+pub fn srv_stats_record(mut st: SrvStats, l: SrvLast) {
+    let f = l.finish.clone()
+    if f == "stop" || f == "length" || f == "tool_calls" || f == "end_turn" || f == "max_tokens" {
+        st.last_error = .None
+    }
+    st.requests = st.requests + 1
+    st.prompt_tokens = st.prompt_tokens + l.prompt_tokens
+    st.cached_tokens = st.cached_tokens + l.cached_tokens
+    st.completion_tokens = st.completion_tokens + l.completion_tokens
+    if st.recent.len() == 40 {
+        st.recent = st.recent.slice(1, st.recent.len())
+    }
+    st.recent.push(l.clone())
+}
+
+pub fn srv_stats_add_drafts(mut st: SrvStats, kind: str, proposed: u64, accepted: u64) {
+    if proposed == 0 { return }
+    let acc = if accepted < proposed { accepted } else { proposed }
+    let (p, a) = if st.drafts is .Some(d) { d } else { (0u64, 0u64) }
+    st.drafts = .Some((srv_sat_add(p, proposed), srv_sat_add(a, acc)))
+    st.draft_kind = .Some(kind.clone())
+}
+
+// Stats::unload.
+pub fn srv_stats_unload(st: SrvStats, model: Option<str>) -> SrvStats {
+    let loading = !(model is .None)
+    SrvStats {
+        notes: Vec.new(), last_error: .None, model: model.clone(), file: "", loading: loading, unloaded: false,
+        backend: "", device: "", ctx: 0, ctx_train: .None, slots: 0, own: false, efforts: Vec.new(),
+        vram: .None, ram_cap: .None, experts: .None, drafts: .None, draft_kind: .None,
+        busy: 0, live_tokens: 0, slot_list: Vec.new(), state: if loading { "loading" } else { "idle" },
+        live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
+        prefill_base: 0, prefill_started: false,
+        requests: st.requests, prompt_tokens: st.prompt_tokens, cached_tokens: st.cached_tokens,
+        completion_tokens: st.completion_tokens, recent: st.recent.clone(),
+    }
+}
+
+priv fn srv_json_opt_u64(v: Option<u64>) -> SrvJson {
+    if v is .Some(n) { srv_json_num_u64(n) } else { .Null }
+}
+
+priv fn srv_json_opt_str(v: Option<str>) -> SrvJson {
+    if v is .Some(s) { .Str(s.clone()) } else { .Null }
+}
+
+priv fn srv_json_opt_pair(v: Option<(u64, u64)>) -> SrvJson {
+    if v is .Some(p) {
+        let items: Vec<SrvJson> = Vec.new()
+        items.push(srv_json_num_u64(p.0))
+        items.push(srv_json_num_u64(p.1))
+        return .Arr(items)
+    }
+    .Null
+}
+
+// The serde shape of Stats for GET /api/stats: the
+// fields serde skips (file, ctx_train, own, efforts,
+// slot_list, prefill_base, prefill_started) are absent.
+pub fn srv_stats_json(st: SrvStats) -> SrvJson {
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    let notes: Vec<SrvJson> = Vec.new()
+    for n in st.notes { notes.push(.Str(n.clone())) }
+    pairs.push(("notes", .Arr(notes)))
+    pairs.push(("last_error", srv_json_opt_str(st.last_error.clone())))
+    pairs.push(("model", srv_json_opt_str(st.model.clone())))
+    pairs.push(("loading", .Bool(st.loading)))
+    pairs.push(("unloaded", .Bool(st.unloaded)))
+    pairs.push(("backend", .Str(st.backend.clone())))
+    pairs.push(("device", .Str(st.device.clone())))
+    pairs.push(("ctx", srv_json_num_u64(st.ctx)))
+    pairs.push(("vram", srv_json_opt_pair(st.vram)))
+    pairs.push(("ram_cap", srv_json_opt_u64(st.ram_cap)))
+    pairs.push(("experts", srv_json_opt_pair(st.experts)))
+    pairs.push(("drafts", srv_json_opt_pair(st.drafts)))
+    pairs.push(("draft_kind", srv_json_opt_str(st.draft_kind.clone())))
+    pairs.push(("busy", srv_json_num_u64(st.busy)))
+    pairs.push(("live_tokens", srv_json_num_u64(st.live_tokens)))
+    pairs.push(("state", .Str(st.state.clone())))
+    pairs.push(("live_prompt", srv_json_num_u64(st.live_prompt)))
+    pairs.push(("live_prompt_read", srv_json_num_u64(st.live_prompt_read)))
+    pairs.push(("live_prefill_tok_s", srv_json_num_f64(st.live_prefill_tok_s)))
+    pairs.push(("requests", srv_json_num_u64(st.requests)))
+    pairs.push(("prompt_tokens", srv_json_num_u64(st.prompt_tokens)))
+    pairs.push(("cached_tokens", srv_json_num_u64(st.cached_tokens)))
+    pairs.push(("completion_tokens", srv_json_num_u64(st.completion_tokens)))
+    let recent: Vec<SrvJson> = Vec.new()
+    for l in st.recent { recent.push(srv_last_json(l.clone())) }
+    pairs.push(("recent", .Arr(recent)))
+    .Obj(pairs)
+}
+
+// Stats::prometheus, exact format.
+pub fn srv_stats_prometheus(st: SrvStats, waiting: u64, uptime_s: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    srv_prom_metric(mut parts, "up", "gauge", "1 when a model is loaded and not loading.", if !(st.model is .None) && !st.loading { 1u64 } else { 0u64 })
+    srv_prom_metric(mut parts, "slots", "gauge", "Requests generated at once (--parallel).", st.slots)
+    srv_prom_metric(mut parts, "busy", "gauge", "Replies being generated.", st.busy)
+    srv_prom_metric(mut parts, "waiting", "gauge", "Requests being read, generated or queued.", waiting)
+    srv_prom_metric(mut parts, "uptime_seconds", "counter", "Seconds since the server started.", uptime_s)
+    srv_prom_metric(mut parts, "requests_total", "counter", "Chat requests answered since start.", st.requests)
+    srv_prom_metric(mut parts, "prompt_tokens_total", "counter", "Prompt tokens of answered requests.", st.prompt_tokens)
+    srv_prom_metric(mut parts, "cached_prompt_tokens_total", "counter", "Prompt tokens reused from earlier requests.", st.cached_tokens)
+    srv_prom_metric(mut parts, "completion_tokens_total", "counter", "Reply tokens of answered requests.", st.completion_tokens)
+    if st.vram is .Some(v) {
+        srv_prom_metric(mut parts, "vram_used_bytes", "gauge", "Device memory in use.", v.0)
+        srv_prom_metric(mut parts, "vram_total_bytes", "gauge", "Device memory in total.", v.1)
+    }
+    if st.ram_cap is .Some(c) {
+        srv_prom_metric(mut parts, "ram_cap_bytes", "gauge", "Host RAM cap (total minus margin, or --max-ram).", c)
+    }
+    if st.experts is .Some(e) {
+        srv_prom_metric(mut parts, "expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", e.0)
+        srv_prom_metric(mut parts, "expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", e.1)
+    }
+    if st.model is .Some(name) {
+        if !st.loading && !st.unloaded {
+            if st.ctx != 0 {
+                srv_prom_metric(mut parts, "context_limit_tokens", "gauge", "Context limit of the loaded model in tokens.", st.ctx)
+            }
+            let esc = name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            parts.push("# HELP strata_model_info The loaded model by its public name.\n# TYPE strata_model_info gauge\nstrata_model_info{model=\"${esc}\"} 1\n")
+        }
+    }
+    std.text.join(parts, "")
+}
+
+priv fn srv_prom_metric(mut parts: Vec<str>, name: str, kind: str, help: str, v: u64) {
+    parts.push("# HELP strata_${name} ${help}\n# TYPE strata_${name} ${kind}\nstrata_${name} ${v}\n")
+}
+
+// GET /slots as `who` may see it.
+pub fn srv_slots_for(v: SrvJson, who: Option<SrvWho>) -> SrvJson {
+    if who is .Some(w) {
+        if w.admin { return v.clone() }
+    }
+    let id = if who is .Some(w) { w.id } else { std.u64.MAX }
+    if v is .Obj(pairs) {
+        let out: Vec<(str, SrvJson)> = Vec.new()
+        for (k, val) in pairs {
+            if k == "slots" {
+                if val is .Arr(items) {
+                    let kept: Vec<SrvJson> = Vec.new()
+                    for x in items {
+                        if srv_json_as_u64(srv_json_get(x.clone(), "owner")) is .Some(o) {
+                            if o == id { kept.push(x.clone()) }
+                        }
+                    }
+                    out.push((k.clone(), .Arr(kept)))
+                } else {
+                    out.push((k.clone(), val.clone()))
+                }
+            } else {
+                out.push((k.clone(), val.clone()))
+            }
+        }
+        return .Obj(out)
+    }
+    v.clone()
+}
+
+// inline_slots_reply over a supplied Stats.
+pub fn srv_inline_slots_reply(st: SrvStats, who: Option<SrvWho>) -> (str, SrvJson) {
+    if (st.model is .None) || st.loading || st.unloaded {
+        let epairs: Vec<(str, SrvJson)> = Vec.new()
+        epairs.push(("message", .Str("no model loaded")))
+        epairs.push(("type", .Str("server_error")))
+        let pairs: Vec<(str, SrvJson)> = Vec.new()
+        pairs.push(("error", .Obj(epairs)))
+        return ("503 Service Unavailable", .Obj(pairs))
+    }
+    if st.slot_list.is_empty() {
+        let epairs: Vec<(str, SrvJson)> = Vec.new()
+        epairs.push(("message", .Str("slot state is not available for this model")))
+        epairs.push(("type", .Str("not_supported_error")))
+        let pairs: Vec<(str, SrvJson)> = Vec.new()
+        pairs.push(("error", .Obj(epairs)))
+        return ("501 Not Implemented", .Obj(pairs))
+    }
+    let slots: Vec<SrvJson> = Vec.new()
+    for s in st.slot_list { slots.push(srv_slot_json(s.clone())) }
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("slots", .Arr(slots)))
+    pairs.push(("n_slots", srv_json_num_u64(st.slot_list.len())))
+    ("200 OK", srv_slots_for(.Obj(pairs), who))
+}
+
+pub struct SrvTotals {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub first: u64,
+    pub last: u64,
+}
+
+pub fn srv_totals_default() -> SrvTotals {
+    SrvTotals { requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, prefill_ms: 0.0, decode_ms: 0.0, first: 0, last: 0 }
+}
+
+// Totals::add.
+pub fn srv_totals_add(mut t: SrvTotals, l: SrvLast) {
+    if t.requests == 0 { t.first = l.at }
+    t.requests = t.requests + 1
+    t.prompt_tokens = t.prompt_tokens + l.prompt_tokens
+    t.cached_tokens = t.cached_tokens + l.cached_tokens
+    t.completion_tokens = t.completion_tokens + l.completion_tokens
+    t.prefill_ms = t.prefill_ms + l.prefill_ms
+    t.decode_ms = t.decode_ms + l.decode_ms
+    t.last = l.at
+}
+
+pub struct SrvUsage {
+    pub models: Vec<(str, SrvTotals)>,
+    pub keys: Vec<(str, SrvTotals)>,
+}
+
+pub fn srv_usage_default() -> SrvUsage {
+    SrvUsage { models: Vec.new(), keys: Vec.new() }
+}
+
+priv fn srv_totals_upsert(map: Vec<(str, SrvTotals)>, key: str, l: SrvLast) -> Vec<(str, SrvTotals)> {
+    let out: Vec<(str, SrvTotals)> = Vec.new()
+    let found = false
+    for (k, t) in map {
+        if k == key {
+            found = true
+            let nt = t.clone()
+            srv_totals_add(mut nt, l.clone())
+            out.push((k.clone(), nt))
+        } else {
+            out.push((k.clone(), t.clone()))
+        }
+    }
+    if !found {
+        let nt = srv_totals_default()
+        srv_totals_add(mut nt, l.clone())
+        // Insert keeping the map's key order.
+        let placed: Vec<(str, SrvTotals)> = Vec.new()
+        let done = false
+        for (k, t) in out {
+            if !done && srv_str_cmp(key.clone(), k.clone()) < 0 {
+                placed.push((key.clone(), nt.clone()))
+                done = true
+            }
+            placed.push((k.clone(), t.clone()))
+        }
+        if !done { placed.push((key.clone(), nt.clone())) }
+        return placed
+    }
+    out
+}
+
+// The in-memory core of Usage::add (the file write is
+// NOT PORTED).
+pub fn srv_usage_add(mut u: SrvUsage, key: str, l: SrvLast) {
+    u.models = srv_totals_upsert(u.models.clone(), l.model.clone(), l.clone())
+    u.keys = srv_totals_upsert(u.keys.clone(), key.clone(), l.clone())
+}
+
+// YYYY-MM-DD (UTC) of Unix seconds (Hinnant's
+// algorithm, as in the oracle).
+pub fn srv_date(secs: u64) -> str {
+    let z = (secs / 86400).to_i64() + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 })
+    "${srv_zero_pad(y.to_u64(), 4)}-${srv_zero_pad(m.to_u64(), 2)}-${srv_zero_pad(d.to_u64(), 2)}"
+}
+
+priv fn srv_usage_n(v: u64) -> str {
+    if v >= 1000000000 { "${srv_fmt_fixed(v.to_f64() / 1e9, 2)}B" }
+    else if v >= 1000000 { "${srv_fmt_fixed(v.to_f64() / 1e6, 2)}M" }
+    else if v >= 10000 { "${srv_fmt_fixed(v.to_f64() / 1e3, 1)}k" }
+    else { "${v}" }
+}
+
+priv fn srv_usage_rate(t: u64, ms: f64) -> str {
+    if ms > 0.0 { srv_fmt_fixed(t.to_f64() * 1000.0 / ms, 1) } else { "-" }
+}
+
+priv fn srv_usage_section(mut parts: Vec<str>, title: str, m: Vec<(str, SrvTotals)>) {
+    let w = srv_char_len(title.clone())
+    for (k, t) in m {
+        let kl = srv_char_len(k.clone())
+        if kl > w { w = kl }
+    }
+    parts.push("${srv_pad_right(title.clone(), w)}  ${srv_pad_left("requests", 8)}  ${srv_pad_left("prompt", 8)}  ${srv_pad_left("cached", 8)}  ${srv_pad_left("output", 8)}  ${srv_pad_left("total", 8)}  ${srv_pad_left("prefill tok/s", 13)}  ${srv_pad_left("decode tok/s", 12)}  ${srv_pad_right("first", 10)}  ${srv_pad_right("last", 10)}\n")
+    let all = srv_totals_default()
+    for (k, t) in m {
+        let uncached = t.prompt_tokens - (if t.cached_tokens < t.prompt_tokens { t.cached_tokens } else { t.prompt_tokens })
+        parts.push("${srv_pad_right(k.clone(), w)}  ${srv_pad_left("${t.requests}", 8)}  ${srv_pad_left(srv_usage_n(t.prompt_tokens), 8)}  ${srv_pad_left(srv_usage_n(t.cached_tokens), 8)}  ${srv_pad_left(srv_usage_n(t.completion_tokens), 8)}  ${srv_pad_left(srv_usage_n(t.prompt_tokens + t.completion_tokens), 8)}  ${srv_pad_left(srv_usage_rate(uncached, t.prefill_ms), 13)}  ${srv_pad_left(srv_usage_rate(t.completion_tokens, t.decode_ms), 12)}  ${srv_pad_right(srv_date(t.first), 10)}  ${srv_pad_right(srv_date(t.last), 10)}\n")
+        all.requests = all.requests + t.requests
+        all.prompt_tokens = all.prompt_tokens + t.prompt_tokens
+        all.cached_tokens = all.cached_tokens + t.cached_tokens
+        all.completion_tokens = all.completion_tokens + t.completion_tokens
+    }
+    if m.len() > 1 {
+        parts.push("${srv_pad_right("all", w)}  ${srv_pad_left("${all.requests}", 8)}  ${srv_pad_left(srv_usage_n(all.prompt_tokens), 8)}  ${srv_pad_left(srv_usage_n(all.cached_tokens), 8)}  ${srv_pad_left(srv_usage_n(all.completion_tokens), 8)}  ${srv_pad_left(srv_usage_n(all.prompt_tokens + all.completion_tokens), 8)}\n")
+    }
+    parts.push("\n")
+}
+
+// The table `rustingstrata stats` prints.
+pub fn srv_usage_table(u: SrvUsage) -> str {
+    let parts: Vec<str> = Vec.new()
+    srv_usage_section(mut parts, "model", u.models.clone())
+    srv_usage_section(mut parts, "key", u.keys.clone())
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// The model list (its pure core) and hf_choices.
+// ---------------------------------------------------------------------------
+
+priv fn srv_find_sub(b: Vec<u8>, sub: Vec<u8>, from: u64) -> Option<u64> {
+    if sub.is_empty() || b.len() < sub.len() { return .None }
+    let i = from
+    while i + sub.len() <= b.len() {
+        let ok = true
+        let j = 0u64
+        while j < sub.len() {
+            if b[i + j] != sub[j] { ok = false }
+            j = j + 1
+        }
+        if ok { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn srv_rfind_sub(b: Vec<u8>, sub: Vec<u8>) -> Option<u64> {
+    if sub.is_empty() || b.len() < sub.len() { return .None }
+    let i = b.len() - sub.len()
+    while true {
+        let ok = true
+        let j = 0u64
+        while j < sub.len() {
+            if b[i + j] != sub[j] { ok = false }
+            j = j + 1
+        }
+        if ok { return .Some(i) }
+        if i == 0 { break }
+        i = i - 1
+    }
+    .None
+}
+
+// is_mmproj_name: a projector filename (`mmproj*`,
+// `*-mmproj*`, `mmproj-*`), case-sensitive as in the
+// oracle; callers pass the base name.
+pub fn srv_is_mmproj_name(base: str) -> bool {
+    base.starts_with("mmproj") || base.contains("-mmproj") || base.contains("mmproj-")
+}
+
+// shard_parts: Some((stem, i, n)) for
+// "<stem>-00001-of-00003.gguf" style names.
+pub fn srv_shard_parts(name: str) -> Option<(str, u64, u64)> {
+    if !name.ends_with(".gguf") { return .None }
+    let nb = std.bytes.of_str(name.clone())
+    let stem_full = std.text.from_utf8_lossy(nb.slice(0, nb.len() - 5))
+    let sb = std.bytes.of_str(stem_full.clone())
+    let of_pos = if srv_rfind_sub(sb.clone(), std.bytes.of_str("-of-")) is .Some(p) { p } else { return .None }
+    let head = std.text.from_utf8_lossy(sb.slice(0, of_pos))
+    let total_s = std.text.from_utf8_lossy(sb.slice(of_pos + 4, sb.len()))
+    let hb = std.bytes.of_str(head.clone())
+    let dash = if srv_rfind_byte(hb.clone(), 45) is .Some(p) { p } else { return .None }
+    let stem = std.text.from_utf8_lossy(hb.slice(0, dash))
+    let i_s = std.text.from_utf8_lossy(hb.slice(dash + 1, hb.len()))
+    if !srv_five_digits(i_s.clone()) || !srv_five_digits(total_s.clone()) { return .None }
+    let i = if srv_parse_usize(i_s.clone()) is .Some(v) { v } else { return .None }
+    let n = if srv_parse_usize(total_s.clone()) is .Some(v) { v } else { return .None }
+    .Some((stem, i, n))
+}
+
+priv fn srv_five_digits(s: str) -> bool {
+    let b = std.bytes.of_str(s.clone())
+    if b.len() != 5 { return false }
+    for x in b { if x < 48 || x > 57 { return false } }
+    true
+}
+
+// models(): the models among (name, bytes) files —
+// .gguf files in the given order, complete split
+// models once by their first shard with the bytes of
+// their shards summed (checked), projectors left out.
+priv fn srv_model_size(files: Vec<(str, u64)>, n: str) -> Option<u64> {
+    let v: Option<u64> = .None
+    for (sn, sz) in files { if sn == n { v = .Some(sz) } }
+    v
+}
+
+pub fn srv_models(files: Vec<(str, u64)>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    for (n, bytes) in files {
+        if !n.ends_with(".gguf") { continue }
+        if srv_is_mmproj_name(srv_basename(n.clone())) { continue }
+        if srv_shard_parts(n.clone()) is .Some(sp) {
+            if sp.1 == 1 && sp.2 > 0 && sp.2 <= files.len() {
+                let sum = 0u64
+                let ok = true
+                let k = 1u64
+                while k <= sp.2 {
+                    let sib = "${sp.0}-${srv_zero_pad(k, 5)}-of-${srv_zero_pad(sp.2, 5)}.gguf"
+                    if srv_model_size(files.clone(), sib.clone()) is .Some(sz) {
+                        if sz > std.u64.MAX - sum { ok = false; break }
+                        sum = sum + sz
+                    } else { ok = false; break }
+                    k = k + 1
+                }
+                if ok { out.push((n.clone(), sum)) }
+            }
+            // Any other shard part is not listed.
+        } else {
+            out.push((n.clone(), bytes))
+        }
+    }
+    out
+}
+
+// The --hf completion listing (hf_choices): the
+// models() choices as {"file", "bytes"} objects, or
+// the incomplete marker when shards exist but no
+// complete model does.
+pub fn srv_hf_choices(files: Vec<(str, u64)>) -> SrvJson {
+    let choices = srv_models(files.clone())
+    if choices.is_empty() {
+        let incomplete = false
+        for (name, sz) in files {
+            if srv_is_mmproj_name(srv_basename(name.clone())) { continue }
+            if srv_shard_parts(name.clone()) is .Some(sp) {
+                if sp.2 > 1 && sp.1 >= 1 && sp.1 <= sp.2 { incomplete = true }
+            }
+        }
+        if incomplete {
+            let pairs: Vec<(str, SrvJson)> = Vec.new()
+            pairs.push(("files", .Arr(Vec.new())))
+            pairs.push(("incomplete", .Bool(true)))
+            return .Obj(pairs)
+        }
+    }
+    let items: Vec<SrvJson> = Vec.new()
+    for (name, bytes) in choices {
+        let fp: Vec<(str, SrvJson)> = Vec.new()
+        fp.push(("file", .Str(name.clone())))
+        fp.push(("bytes", srv_json_num_u64(bytes)))
+        items.push(.Obj(fp))
+    }
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("files", .Arr(items)))
+    .Obj(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// messages_body: the Anthropic Messages API shape
+// translated to the chat shape.
+// ---------------------------------------------------------------------------
+
+priv fn srv_anth_text(c: SrvJson) -> str {
+    if c is .Str(t) { return t.clone() }
+    if c is .Arr(a) {
+        let parts: Vec<str> = Vec.new()
+        for b in a {
+            if srv_json_as_str(srv_json_get(b.clone(), "type")) is .Some(t) {
+                if t == "text" {
+                    if srv_json_as_str(srv_json_get(b.clone(), "text")) is .Some(x) { parts.push(x.clone()) }
+                }
+            }
+        }
+        return std.text.join(parts, "\n")
+    }
+    ""
+}
+
+priv fn srv_text_obj(t: str) -> SrvJson {
+    let pairs: Vec<(str, SrvJson)> = Vec.new()
+    pairs.push(("type", .Str("text")))
+    pairs.push(("text", .Str(t.clone())))
+    .Obj(pairs)
+}
+
+priv fn srv_image_part(b: SrvJson) -> Option<SrvJson> {
+    if srv_image_part_url(b.clone()) is .Some(url) {
+        let inner: Vec<(str, SrvJson)> = Vec.new()
+        inner.push(("url", .Str(url.clone())))
+        let pairs: Vec<(str, SrvJson)> = Vec.new()
+        pairs.push(("type", .Str("image_url")))
+        pairs.push(("image_url", .Obj(inner)))
+        return .Some(.Obj(pairs))
+    }
+    .None
+}
+
+pub enum SrvResPart {
+    Text(str),
+    Img(SrvJson),
+}
+
+pub fn srv_messages_body(body: str) -> SrvJson fails { SrvError } {
+    let j = srv_json_parse(body.clone())?
+    let msgs: Vec<SrvJson> = Vec.new()
+    let sys = srv_anth_text(srv_json_get(j.clone(), "system"))
+    if !sys.is_empty() {
+        let pairs: Vec<(str, SrvJson)> = Vec.new()
+        pairs.push(("role", .Str("system")))
+        pairs.push(("content", .Str(sys.clone())))
+        msgs.push(.Obj(pairs))
+    }
+    let ms_v = srv_json_get(j.clone(), "messages")
+    let ms_is_arr = if ms_v is .Arr(a0) { true } else { false }
+    if !ms_is_arr { fail .Msg { msg: "missing messages" } }
+    let ms = if ms_v is .Arr(a) { a } else { Vec.new() }
+    for m in ms {
+        let role = if srv_json_as_str(srv_json_get(m.clone(), "role")) is .Some(r) { r.clone() } else { fail .Msg { msg: "message without role" } }
+        let content_v = srv_json_get(m.clone(), "content")
+        let blocks: Vec<SrvJson> = Vec.new()
+        if content_v is .Str(t) {
+            blocks.push(srv_text_obj(t.clone()))
+        } else if content_v is .Arr(a) {
+            for x in a { blocks.push(x.clone()) }
+        } else {
+            fail .Msg { msg: "bad content" }
+        }
+        let texts: Vec<str> = Vec.new()
+        let parts: Vec<SrvJson> = Vec.new()
+        let calls: Vec<SrvJson> = Vec.new()
+        let reasoning = ""
+        for b in blocks {
+            let ty = srv_json_as_str(srv_json_get(b.clone(), "type")).unwrap_or("")
+            if role == "assistant" && ty == "text" {
+                texts.push(srv_json_as_str(srv_json_get(b.clone(), "text")).unwrap_or(""))
+            } else if ty == "text" {
+                parts.push(srv_text_obj(srv_json_as_str(srv_json_get(b.clone(), "text")).unwrap_or("")))
+            } else if role == "assistant" && ty == "image" {
+                // An assistant image block is dropped.
+            } else if ty == "image" {
+                if srv_image_part(b.clone()) is .Some(img) { parts.push(img.clone()) }
+            } else if role == "assistant" && ty == "thinking" {
+                reasoning = "${reasoning}${srv_json_as_str(srv_json_get(b.clone(), "thinking")).unwrap_or("")}"
+            } else if role == "assistant" && ty == "tool_use" {
+                let fnp: Vec<(str, SrvJson)> = Vec.new()
+                fnp.push(("name", srv_json_get(b.clone(), "name")))
+                fnp.push(("arguments", srv_json_get(b.clone(), "input")))
+                let cp: Vec<(str, SrvJson)> = Vec.new()
+                cp.push(("id", srv_json_get(b.clone(), "id")))
+                cp.push(("type", .Str("function")))
+                cp.push(("function", .Obj(fnp)))
+                calls.push(.Obj(cp))
+            } else if role == "user" && ty == "tool_result" {
+                if !parts.is_empty() {
+                    let pairs: Vec<(str, SrvJson)> = Vec.new()
+                    pairs.push(("role", .Str(role.clone())))
+                    pairs.push(("content", .Arr(parts.clone())))
+                    msgs.push(.Obj(pairs))
+                    parts = Vec.new()
+                }
+                let is_error = if srv_json_get(b.clone(), "is_error") is .Bool(e) { e } else { false }
+                let res: Vec<SrvResPart> = Vec.new()
+                let has_image = false
+                if srv_json_get(b.clone(), "content") is .Arr(a) {
+                    for p in a {
+                        let pty = srv_json_as_str(srv_json_get(p.clone(), "type")).unwrap_or("")
+                        if pty == "text" {
+                            if srv_json_as_str(srv_json_get(p.clone(), "text")) is .Some(t) { res.push(.Text(t.clone())) }
+                        } else if pty == "image" {
+                            if srv_image_part(p.clone()) is .Some(img) { has_image = true; res.push(.Img(img.clone())) }
+                        }
+                    }
+                }
+                let content: SrvJson = if has_image {
+                    if is_error {
+                        if res.len() > 0 {
+                            if res[0] is .Text(t0) {
+                                res[0] = .Text("Error: ${t0}")
+                            } else {
+                                let nr: Vec<SrvResPart> = Vec.new()
+                                nr.push(.Text("Error:"))
+                                for rp in res { nr.push(rp.clone()) }
+                                res = nr
+                            }
+                        } else {
+                            res.push(.Text("Error:"))
+                        }
+                    }
+                    let arr: Vec<SrvJson> = Vec.new()
+                    for rp in res {
+                        if rp is .Text(t) { arr.push(srv_text_obj(t.clone())) } else if rp is .Img(im) { arr.push(im.clone()) }
+                    }
+                    .Arr(arr)
+                } else {
+                    let c0 = srv_anth_text(srv_json_get(b.clone(), "content"))
+                    .Str(if is_error { "Error: ${c0}" } else { c0 })
+                }
+                let pairs: Vec<(str, SrvJson)> = Vec.new()
+                pairs.push(("role", .Str("tool")))
+                pairs.push(("tool_call_id", srv_json_get(b.clone(), "tool_use_id")))
+                pairs.push(("content", content.clone()))
+                msgs.push(.Obj(pairs))
+            }
+        }
+        if role == "assistant" {
+            let a: Vec<(str, SrvJson)> = Vec.new()
+            a.push(("role", .Str("assistant")))
+            a.push(("content", .Str(std.text.join(texts, "\n"))))
+            if !reasoning.is_empty() { a.push(("reasoning_content", .Str(reasoning.clone()))) }
+            if !calls.is_empty() { a.push(("tool_calls", .Arr(calls.clone()))) }
+            msgs.push(.Obj(a))
+        } else if !parts.is_empty() {
+            let pairs: Vec<(str, SrvJson)> = Vec.new()
+            pairs.push(("role", .Str(role.clone())))
+            pairs.push(("content", .Arr(parts.clone())))
+            msgs.push(.Obj(pairs))
+        }
+    }
+    let out: Vec<(str, SrvJson)> = Vec.new()
+    out.push(("messages", .Arr(msgs.clone())))
+    if srv_json_get(j.clone(), "tools") is .Arr(ts) {
+        let tools: Vec<SrvJson> = Vec.new()
+        for t in ts {
+            if srv_json_get(t.clone(), "input_schema") is .Null { continue }
+            let fnp: Vec<(str, SrvJson)> = Vec.new()
+            fnp.push(("name", srv_json_get(t.clone(), "name")))
+            fnp.push(("description", srv_json_get(t.clone(), "description")))
+            fnp.push(("parameters", srv_json_get(t.clone(), "input_schema")))
+            let tp: Vec<(str, SrvJson)> = Vec.new()
+            tp.push(("type", .Str("function")))
+            tp.push(("function", .Obj(fnp)))
+            tools.push(.Obj(tp))
+        }
+        out.push(("tools", .Arr(tools)))
+    }
+    let tcv = srv_json_get(j.clone(), "tool_choice")
+    if srv_json_as_str(srv_json_get(tcv.clone(), "type")) is .Some(tct) {
+        if tct == "any" {
+            out.push(("tool_choice", .Str("required")))
+        } else if tct == "none" {
+            out.push(("tool_choice", .Str("none")))
+        } else if tct == "tool" {
+            let fnp: Vec<(str, SrvJson)> = Vec.new()
+            fnp.push(("name", srv_json_get(tcv.clone(), "name")))
+            let tp: Vec<(str, SrvJson)> = Vec.new()
+            tp.push(("type", .Str("function")))
+            tp.push(("function", .Obj(fnp)))
+            out.push(("tool_choice", .Obj(tp)))
+        }
+    }
+    let passthrough: Vec<(str, str)> = Vec.new()
+    passthrough.push(("max_tokens", "max_tokens"))
+    passthrough.push(("temperature", "temperature"))
+    passthrough.push(("top_p", "top_p"))
+    passthrough.push(("min_p", "min_p"))
+    passthrough.push(("top_k", "top_k"))
+    passthrough.push(("stop_sequences", "stop"))
+    passthrough.push(("stream", "stream"))
+    passthrough.push(("cvec", "cvec"))
+    for (from, to) in passthrough {
+        let val = srv_json_get(j.clone(), from.clone())
+        if !(val is .Null) { out.push((to.clone(), val.clone())) }
+    }
+    let think_type = srv_json_as_str(srv_json_get(srv_json_get(j.clone(), "thinking"), "type"))
+    if think_type is .Some(tt) {
+        if tt == "enabled" {
+            let kp: Vec<(str, SrvJson)> = Vec.new()
+            kp.push(("enable_thinking", .Bool(true)))
+            out.push(("chat_template_kwargs", .Obj(kp)))
+            let budget = srv_json_get(srv_json_get(j.clone(), "thinking"), "budget_tokens")
+            if !(budget is .Null) { out.push(("thinking_budget", budget.clone())) }
+        } else if tt == "disabled" {
+            let kp: Vec<(str, SrvJson)> = Vec.new()
+            kp.push(("enable_thinking", .Bool(false)))
+            out.push(("chat_template_kwargs", .Obj(kp)))
+        }
+    }
+    .Obj(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The oracle's serve tests ported (cargo
+// test --release serve:: = 26: usage_tests 4,
+// messages_tests 7, stats_tests 7,
+// phase_request_tests 1, progress_tests 3,
+// error_reply_tests 1, call_id_tests 2, and the
+// hf_choices test), plus the port's own tests for
+// the surfaces the oracle tests only reach through
+// the runtime. Stays Rust-side, declared per test:
+// usage_from_two_servers (process spawning),
+// progress_tests (TCP and threads; its one
+// chat_request assertion is ported below), the
+// response_format case of
+// server_default_effort_respects_request_thinking_switch
+// (grammar::response_format is not ported) with its
+// Qwen4 Template::with_effort assertions (chat.rs is
+// not ported), the Template::Xml render assertions
+// of the two tool_result tests, and
+// call_id_differs_in_a_row (process statics).
+// ---------------------------------------------------------------------------
+
+// Test-only helpers: run a fails function and keep
+// its error, for the rejection assertions below.
+priv fn srv_try_chat_request(body: str) -> Option<SrvError> {
+    try {
+        srv_chat_request(body.clone())?
+        .None
+    } catch {
+        SrvError.Msg { msg } => .Some(.Msg { msg: msg }),
+        SrvError.TooLarge { size, limit, chunked, origin } => .Some(.TooLarge { size: size, limit: limit, chunked: chunked, origin: origin }),
+    }
+}
+
+priv fn srv_try_keys(text: str) -> Option<SrvError> {
+    try {
+        srv_keys_parse(text.clone())?
+        .None
+    } catch {
+        SrvError.Msg { msg } => .Some(.Msg { msg: msg }),
+        SrvError.TooLarge { size, limit, chunked, origin } => .Some(.TooLarge { size: size, limit: limit, chunked: chunked, origin: origin }),
+    }
+}
+
+priv fn srv_try_read(data: [u8]) -> Option<SrvError> {
+    try {
+        srv_read_request_default(data, false, false)?
+        .None
+    } catch {
+        SrvError.Msg { msg } => .Some(.Msg { msg: msg }),
+        SrvError.TooLarge { size, limit, chunked, origin } => .Some(.TooLarge { size: size, limit: limit, chunked: chunked, origin: origin }),
+    }
+}
+
+test "cors_origins_only_answer_listed_origins" {
+    let list: Vec<str> = Vec.new()
+    list.push("http://a.example")
+    list.push("http://b.example")
+    let l = srv_cors_lines_for(list.clone(), "http://b.example", "x-stainless-os")
+    assert l.starts_with("Access-Control-Allow-Origin: http://b.example\r\n")
+    assert l.contains("x-api-key, x-stainless-os\r\n")
+    assert l.contains("Vary: Origin")
+    assert srv_cors_lines_for(list.clone(), "http://evil.example", "") == ""
+    assert srv_cors_lines_for(list.clone(), "", "") == ""
+    let star: Vec<str> = Vec.new()
+    star.push("*")
+    assert srv_cors_lines_for(star, "", "").starts_with("Access-Control-Allow-Origin: *\r\n")
+}
+
+test "slot_file_names_stay_in_the_folder" {
+    assert srv_plain_file_name("a.bin")
+    assert srv_plain_file_name("slot_0-save.bin")
+    assert srv_plain_file_name("x")
+    assert !srv_plain_file_name("")
+    assert !srv_plain_file_name(".")
+    assert !srv_plain_file_name("..")
+    assert !srv_plain_file_name("../x")
+    assert !srv_plain_file_name("a/b")
+    assert !srv_plain_file_name("a\\b")
+    assert !srv_plain_file_name(".hidden")
+    assert !srv_plain_file_name("c:x")
+    assert !srv_plain_file_name("a b")
+    assert !srv_plain_file_name("é")
+}
+
+test "hf_choices_explain_incomplete_splits" {
+    let first: (str, u64) = ("q/model-00001-of-00002.gguf", 10)
+    let second: (str, u64) = ("q/model-00002-of-00002.gguf", 20)
+    let incomplete = srv_json_parse("{\"files\": [], \"incomplete\": true}")?
+    assert srv_json_eq(srv_hf_choices(Vec.new()), srv_json_parse("{\"files\": []}")?)
+    let one: Vec<(str, u64)> = Vec.new()
+    one.push(first.clone())
+    assert srv_json_eq(srv_hf_choices(one.clone()), incomplete.clone())
+    let two: Vec<(str, u64)> = Vec.new()
+    two.push(second.clone())
+    assert srv_json_eq(srv_hf_choices(two), incomplete.clone())
+    let misc: Vec<(str, u64)> = Vec.new()
+    misc.push(("readme.md", 1))
+    misc.push(("q/mmproj-00001-of-00002.gguf", 2))
+    assert srv_json_eq(srv_hf_choices(misc), srv_json_parse("{\"files\": []}")?)
+    let with_ok: Vec<(str, u64)> = Vec.new()
+    with_ok.push(first.clone())
+    with_ok.push(("ok.gguf", 7))
+    assert srv_json_eq(srv_hf_choices(with_ok), srv_json_parse("{\"files\": [{\"file\": \"ok.gguf\", \"bytes\": 7}]}")?)
+    let both: Vec<(str, u64)> = Vec.new()
+    both.push(first.clone())
+    both.push(second.clone())
+    assert srv_json_eq(srv_hf_choices(both), srv_json_parse("{\"files\": [{\"file\": \"q/model-00001-of-00002.gguf\", \"bytes\": 30}]}")?)
+}
+
+test "usage_adds_and_persists" {
+    // The file persistence of Usage::add/load stays
+    // Rust-side; the in-memory add, the date and the
+    // table are the oracle test's assertions.
+    assert srv_date(0) == "1970-01-01"
+    assert srv_date(1795728053) == "2026-11-26"
+    assert srv_date(951782400) == "2000-02-29"
+    let u = srv_usage_default()
+    let l1 = SrvLast { at: 10, model: "a", system_tokens: 0, cached_tokens: 40, prompt_tokens: 100, completion_tokens: 20, prefill_ms: 60.0, decode_ms: 400.0, finish: "" }
+    let l2 = SrvLast { at: 20, model: "a", system_tokens: 0, cached_tokens: 40, prompt_tokens: 100, completion_tokens: 20, prefill_ms: 60.0, decode_ms: 400.0, finish: "" }
+    let l3 = SrvLast { at: 30, model: "b", system_tokens: 0, cached_tokens: 40, prompt_tokens: 100, completion_tokens: 20, prefill_ms: 60.0, decode_ms: 400.0, finish: "" }
+    srv_usage_add(mut u, "open", l1.clone())
+    srv_usage_add(mut u, "open", l2.clone())
+    srv_usage_add(mut u, "bob", l3.clone())
+    let a = u.models[0].1
+    assert u.models[0].0 == "a"
+    assert a.requests == 2 && a.prompt_tokens == 200 && a.cached_tokens == 80 && a.completion_tokens == 40 && a.first == 10 && a.last == 20
+    assert u.keys[0].0 == "bob" && u.keys[0].1.requests == 1
+    assert u.keys[1].0 == "open" && u.keys[1].1.requests == 2
+    assert u.models[1].0 == "b" && u.models[1].1.first == 30
+    let t = srv_usage_table(u.clone())
+    let rows = srv_lines(t.clone())
+    let saw_a = false
+    let saw_all = false
+    for r in rows {
+        if r.starts_with("a ") && r.contains(" 1000.0 ") && r.contains(" 50.0 ") { saw_a = true }
+        if r.starts_with("all ") { saw_all = true }
+    }
+    assert saw_a
+    assert saw_all
+}
+
+test "server_default_effort" {
+    let q = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    srv_default_effort(mut q, .Some("xhigh"))
+    if q.reasoning_effort is .Some(e) { assert e == "xhigh" } else { assert false }
+    assert q.think is .None
+    let q2 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"low\"}")?
+    srv_default_effort(mut q2, .Some("xhigh"))
+    if q2.reasoning_effort is .Some(e) { assert e == "low" } else { assert false }
+    let q3 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    srv_default_effort(mut q3, .Some("none"))
+    assert q3.think is .Some(false)
+    let q4 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    srv_default_effort(mut q4, .Some("off"))
+    if q4.reasoning_effort is .Some(e) { assert e == "none" } else { assert false }
+    assert q4.think is .Some(false)
+    let q5 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"off\"}")?
+    if q5.reasoning_effort is .Some(e) { assert e == "none" } else { assert false }
+    assert q5.think is .Some(false)
+    let q6 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    srv_default_effort(mut q6, .None)
+    assert q6.reasoning_effort is .None
+    assert q6.think is .None
+}
+
+test "server_default_effort_respects_request_thinking_switch" {
+    // The oracle test's response_format case stays
+    // Rust-side (grammar::response_format is not
+    // ported), as do its Qwen4 Template::with_effort
+    // assertions (chat.rs is not ported). The family
+    // assertions run through the families' ported
+    // effort surfaces with the same inputs.
+    let off1 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}")?
+    let anth = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"}}")?
+    let off2 = srv_chat_request(srv_json_dump(anth.clone()))?
+    let offs: Vec<SrvChatRequest> = Vec.new()
+    offs.push(off1)
+    offs.push(off2)
+    for q0 in offs {
+        let q = q0.clone()
+        srv_default_effort(mut q, .Some("high"))
+        assert q.reasoning_effort is .None
+        assert q.think is .Some(false)
+        assert (ink_parse_effort(q.reasoning_effort.clone(), q.think.clone(), true)?) == "0"
+        assert kolibri_effort(q.think.clone(), q.reasoning_effort.clone()) == "none"
+        assert nemo_effort(q.think.clone(), q.reasoning_effort.clone()) == "low"
+    }
+    let srv_defaults: Vec<str> = Vec.new()
+    srv_defaults.push("none")
+    srv_defaults.push("off")
+    srv_defaults.push("0")
+    srv_defaults.push("0.0")
+    let on1 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true}}")?
+    let anth2 = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":256}}")?
+    let on2 = srv_chat_request(srv_json_dump(anth2.clone()))?
+    let ons: Vec<SrvChatRequest> = Vec.new()
+    ons.push(on1)
+    ons.push(on2)
+    for srv in srv_defaults {
+        for q0 in ons {
+            let q = q0.clone()
+            srv_default_effort(mut q, .Some(srv.clone()))
+            assert q.reasoning_effort is .None
+            assert q.think is .Some(true)
+            assert (ink_parse_effort(q.reasoning_effort.clone(), q.think.clone(), false)?) == "0.9"
+            assert kolibri_effort(q.think.clone(), q.reasoning_effort.clone()) == "high"
+            assert nemo_effort(q.think.clone(), q.reasoning_effort.clone()) == "high"
+        }
+    }
+    let q7 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true}}")?
+    srv_default_effort(mut q7, .Some("low"))
+    if q7.reasoning_effort is .Some(e) { assert e == "low" } else { assert false }
+    assert q7.think is .Some(true)
+}
+
+test "thinking_turns_thinking_on_and_off" {
+    let b1 = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":512}}")?
+    assert srv_json_eq(srv_json_get(srv_json_get(b1.clone(), "chat_template_kwargs"), "enable_thinking"), .Bool(true))
+    assert srv_json_eq(srv_json_get(b1.clone(), "thinking_budget"), srv_json_num_u64(512))
+    let b2 = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"}}")?
+    assert srv_json_eq(srv_json_get(srv_json_get(b2.clone(), "chat_template_kwargs"), "enable_thinking"), .Bool(false))
+    assert srv_json_get(b2.clone(), "thinking_budget") is .Null
+    let b3 = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    assert srv_json_get(b3.clone(), "chat_template_kwargs") is .Null
+    assert srv_json_get(b3.clone(), "thinking_budget") is .Null
+}
+
+test "user_messages_preserve_text_and_image_order" {
+    let mark = SRV_IMAGE_MARK
+    let t1 = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA==\"}},{\"type\":\"text\",\"text\":\"What is this?\"}]}]}")?
+    let q1 = srv_chat_request(srv_json_dump(t1.clone()))?
+    assert q1.messages[0].content == "${mark}\nWhat is this?"
+    assert q1.messages[0].images.len() == 1
+    assert q1.messages[0].images[0] == "data:image/png;base64,AA=="
+    let t2 = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Before:\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA==\"}},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"\"}},{\"type\":\"text\",\"text\":\"After:\"},{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://example.com/b.png\"}}]}]}")?
+    let q2 = srv_chat_request(srv_json_dump(t2.clone()))?
+    assert q2.messages[0].content == "Before:\n${mark}\nAfter:\n${mark}"
+    assert q2.messages[0].images.len() == 2
+    assert q2.messages[0].images[0] == "data:image/png;base64,AA=="
+    assert q2.messages[0].images[1] == "https://example.com/b.png"
+}
+
+test "tool_result_preserves_images_and_error_prefix" {
+    // The oracle test's Template::Xml render
+    // assertions stay Rust-side (chat.rs unported).
+    let mark = SRV_IMAGE_MARK
+    let body = "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"snap\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"Screenshot:\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA==\"}},{\"type\":\"text\",\"text\":\"Done\"}]},{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"failed\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"BB==\"}}]},{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"is_error\":true,\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://example.com/err.png\"}}]},{\"type\":\"tool_result\",\"tool_use_id\":\"t4\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"plain\"}]}]}]}"
+    let translated = srv_messages_body(body)?
+    let msgs_v = srv_json_get(translated.clone(), "messages")
+    let fourth_is_str = false
+    if msgs_v is .Arr(ms) {
+        if srv_json_get(ms[4].clone(), "content") is .Str(sv) { fourth_is_str = true }
+    }
+    assert fourth_is_str
+    let q = srv_chat_request(srv_json_dump(translated.clone()))?
+    assert q.messages[1].role == "tool"
+    assert q.messages[1].content == "Screenshot:\n${mark}\nDone"
+    assert q.messages[1].images.len() == 1
+    assert q.messages[1].images[0] == "data:image/png;base64,AA=="
+    assert q.messages[2].content == "Error: failed\n${mark}"
+    assert q.messages[2].images.len() == 1
+    assert q.messages[2].images[0] == "data:image/jpeg;base64,BB=="
+    assert q.messages[3].content == "Error:\n${mark}"
+    assert q.messages[3].images.len() == 1
+    assert q.messages[3].images[0] == "https://example.com/err.png"
+    assert q.messages[4].content == "Error: plain"
+    assert q.messages[4].images.is_empty()
+    // A local file path inside a tool_result image is
+    // still rejected by chat_request.
+    let bad = srv_messages_body("{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"/etc/hostname\"}}]}]}]}")?
+    if srv_try_chat_request(srv_json_dump(bad.clone())) is .Some(t) {
+        assert srv_error_text(t.clone()).contains("is not a data: or http(s) URL")
+    } else { assert false }
+}
+
+test "text_only_assistant_turns_are_preserved" {
+    let body = "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"plain string reply\"},{\"role\":\"user\",\"content\":\"second\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"line 1\"},{\"type\":\"text\",\"text\":\"line 2\"}]},{\"role\":\"user\",\"content\":\"third\"}]}"
+    let q = srv_chat_request(srv_json_dump(srv_messages_body(body)?))?
+    assert q.messages.len() == 5
+    assert q.messages[0].role == "user" && q.messages[0].content == "first"
+    assert q.messages[1].role == "assistant" && q.messages[1].content == "plain string reply"
+    assert q.messages[2].role == "user" && q.messages[2].content == "second"
+    assert q.messages[3].role == "assistant" && q.messages[3].content == "line 1\nline 2"
+    assert q.messages[4].role == "user" && q.messages[4].content == "third"
+    for m in q.messages {
+        assert m.calls.is_empty()
+        assert m.reasoning is .None
+    }
+}
+
+test "mixed_user_tool_result_preserves_surrounding_text_and_image_order" {
+    // The render-order assertions of the oracle test
+    // stay Rust-side (chat.rs unported).
+    let mark = SRV_IMAGE_MARK
+    let body = "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"snap\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"check\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Before:\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA==\"}},{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"Tool shot:\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"BB==\"}}]},{\"type\":\"text\",\"text\":\"Between\"},{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"ok\"},{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://example.com/c.png\"}},{\"type\":\"text\",\"text\":\"After\"}]}]}"
+    let q = srv_chat_request(srv_json_dump(srv_messages_body(body)?))?
+    assert q.messages.len() == 6
+    assert q.messages[1].role == "user" && q.messages[1].content == "Before:\n${mark}"
+    assert q.messages[2].role == "tool" && q.messages[2].content == "Tool shot:\n${mark}"
+    assert q.messages[3].role == "user" && q.messages[3].content == "Between"
+    assert q.messages[4].role == "tool" && q.messages[4].content == "ok"
+    assert q.messages[5].role == "user" && q.messages[5].content == "${mark}\nAfter"
+    let imgs: Vec<str> = Vec.new()
+    for m in q.messages {
+        for u in m.images { imgs.push(u.clone()) }
+    }
+    assert imgs.len() == 3
+    assert imgs[0] == "data:image/png;base64,AA=="
+    assert imgs[1] == "data:image/png;base64,BB=="
+    assert imgs[2] == "https://example.com/c.png"
+}
+
+test "efforts_stay_out_of_the_stats_json" {
+    let s = srv_stats_default()
+    assert s.efforts.is_empty()
+    assert srv_json_get(srv_stats_json(s.clone()), "efforts") is .Null
+}
+
+test "live_state_transitions" {
+    let s = srv_stats_default()
+    assert s.state == "idle"
+    assert s.live_prompt == 0 && s.live_prompt_read == 0
+    srv_stats_start_prefill(mut s, 1500, 0)
+    assert s.state == "reading"
+    assert s.live_prompt == 1500 && s.live_prompt_read == 0 && s.live_prefill_tok_s == 0.0
+    srv_stats_finish_prefill(mut s, 1200, 2.0)
+    assert s.state == "generating"
+    assert s.live_prompt_read == 1200
+    assert (s.live_prefill_tok_s - 600.0).abs() < 1e-9
+    s.busy = 0
+    s.live_tokens = 120
+    srv_stats_finish_request(mut s)
+    assert s.state == "idle" && s.live_tokens == 0 && s.live_prompt == 0 && s.live_prompt_read == 0 && s.live_prefill_tok_s == 0.0
+}
+
+test "finish_request_keeps_live_values_while_others_are_busy" {
+    let s = srv_stats_default()
+    srv_stats_start_prefill(mut s, 800, 0)
+    srv_stats_finish_prefill(mut s, 800, 1.0)
+    s.busy = 1
+    srv_stats_finish_request(mut s)
+    assert s.state == "generating"
+    assert s.live_prompt_read == 800
+    s.busy = 0
+    srv_stats_finish_request(mut s)
+    assert s.state == "idle"
+}
+
+test "live_fields_and_draft_kind_serialize" {
+    let s = srv_stats_default()
+    s.draft_kind = .Some("mtp")
+    srv_stats_start_prefill(mut s, 2048, 0)
+    let v = srv_stats_json(s.clone())
+    assert srv_json_eq(srv_json_get(v.clone(), "state"), .Str("reading"))
+    assert srv_json_eq(srv_json_get(v.clone(), "live_prompt"), srv_json_num_u64(2048))
+    assert srv_json_eq(srv_json_get(v.clone(), "live_prompt_read"), srv_json_num_u64(0))
+    assert srv_json_eq(srv_json_get(v.clone(), "live_prefill_tok_s"), srv_json_num_f64(0.0))
+    assert srv_json_eq(srv_json_get(v.clone(), "draft_kind"), .Str("mtp"))
+}
+
+test "oom_clears_after_success_or_unload" {
+    let s = srv_stats_default()
+    s.last_error = .Some("out of memory")
+    s.notes.push("no drafts")
+    let e1 = srv_last_default()
+    let bad = SrvLast { at: e1.at, model: e1.model.clone(), system_tokens: e1.system_tokens, cached_tokens: e1.cached_tokens, prompt_tokens: e1.prompt_tokens, completion_tokens: e1.completion_tokens, prefill_ms: e1.prefill_ms, decode_ms: e1.decode_ms, finish: "error" }
+    srv_stats_record(mut s, bad.clone())
+    assert !(s.last_error is .None)
+    let good = SrvLast { at: e1.at, model: e1.model.clone(), system_tokens: e1.system_tokens, cached_tokens: e1.cached_tokens, prompt_tokens: e1.prompt_tokens, completion_tokens: e1.completion_tokens, prefill_ms: e1.prefill_ms, decode_ms: e1.decode_ms, finish: "stop" }
+    srv_stats_record(mut s, good.clone())
+    assert s.last_error is .None
+    s.last_error = .Some("out of memory")
+    let s2 = srv_stats_unload(s.clone(), .None)
+    assert s2.last_error is .None
+    assert s2.notes.is_empty()
+}
+
+test "unload_marks_loading" {
+    let s = srv_stats_default()
+    let s1 = srv_stats_unload(s.clone(), .Some("m"))
+    assert s1.state == "loading" && s1.loading
+    let s2 = srv_stats_unload(s1.clone(), .None)
+    assert s2.state == "idle" && !s2.loading
+}
+
+test "unload_clears_efforts" {
+    let s = srv_stats_default()
+    s.efforts.push("none")
+    s.efforts.push("low")
+    let s2 = srv_stats_unload(s.clone(), .None)
+    assert s2.efforts.is_empty()
+}
+
+test "chat_request_parses_phase_temperatures" {
+    let q = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"think_temperature\":0.9,\"answer_temperature\":0.6}")?
+    if q.think_temperature is .Some(t) { assert t == 0.9 } else { assert false }
+    if q.answer_temperature is .Some(t) { assert t == 0.6 } else { assert false }
+    let q2 = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    assert q2.think_temperature is .None
+    assert q2.answer_temperature is .None
+}
+
+test "a_failed_request_is_a_400_or_a_line_of_its_stream" {
+    // error_reply with the connection's CORS lines
+    // supplied empty (no --cors-origin in the test).
+    let msg = srv_too_long_for(9000, 4096, "no room for 96 MiB, 12 MiB are free")
+    assert msg == "prompt is too long: 9000 tokens, the limit is 4096 (the request exceeds the available context size; no room for 96 MiB, 12 MiB are free)"
+    let whole = srv_error_reply("", false, msg.clone())
+    let hb = std.bytes.of_str(whole.clone())
+    let split = srv_find_sub(hb.clone(), std.bytes.of_str("\r\n\r\n"), 0)
+    let split_ok = if split is .Some(spx) { true } else { false }
+    assert split_ok
+    if split is .Some(sp) {
+        let head = std.text.from_utf8_lossy(hb[0..sp])
+        let body = std.text.from_utf8_lossy(hb[(sp + 4)..hb.len()])
+        assert head.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert head.contains("Content-Length: ${body.len()}\r\n")
+        let parsed = srv_json_parse(body.clone())?
+        assert srv_json_eq(srv_json_get(srv_json_get(parsed.clone(), "error"), "message"), .Str(msg.clone()))
+    }
+    let line = srv_error_reply("", true, msg.clone())
+    assert !line.contains("HTTP/1.1")
+    assert line.starts_with("data: ")
+    assert line.ends_with("\n\n")
+    let lb = std.bytes.of_str(line.clone())
+    let inner = std.text.from_utf8_lossy(lb[6..(lb.len() - 2)])
+    let parsed2 = srv_json_parse(inner.clone())?
+    assert srv_json_eq(srv_json_get(srv_json_get(parsed2.clone(), "error"), "message"), .Str(msg.clone()))
+}
+
+test "call_id_differs_after_restart" {
+    assert srv_call_id_at(100, 1, 0) != srv_call_id_at(101, 1, 0)
+    assert srv_call_id_at(100, 1, 0) != srv_call_id_at(100, 2, 0)
+    assert srv_call_id_at(100, 1, 0) == "call_64_1_0"
+}
+
+// The port's own tests: surfaces the oracle tests
+// reach only through the runtime.
+
+test "srv_read_request_parses_a_simple_get" {
+    let raw = "GET /api/models HTTP/1.1\r\nHost: localhost:1234\r\n\r\n"
+    let (q, used) = srv_read_request_default(std.bytes.of_str(raw), false, false)?
+    assert q.method == "GET"
+    assert q.path == "/api/models"
+    assert q.host == "localhost:1234"
+    assert q.body.is_empty()
+    assert used == raw.len()
+}
+
+test "srv_read_request_decodes_chunked_and_strips_bom" {
+    let data: Vec<u8> = Vec.new()
+    for c in std.bytes.of_str("POST /v1/chat HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n") { data.push(c) }
+    data.push(239)
+    data.push(187)
+    data.push(191)
+    for c in std.bytes.of_str("\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n") { data.push(c) }
+    let total = data.len()
+    let (q, used) = srv_read_request_default(data, false, false)?
+    assert q.json
+    assert q.body.len() == 2
+    assert q.body[0] == 123 && q.body[1] == 125
+    assert used == total
+}
+
+test "srv_read_request_rejects_oversized_bodies" {
+    let raw = "POST /x HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n"
+    if srv_try_read(std.bytes.of_str(raw)) is .Some(t) {
+        assert srv_error_text(t.clone()) == "body too large: 9000000 bytes, limit 8388608"
+    } else { assert false }
+}
+
+test "srv_host_ok_accepts_local_names" {
+    let allowed: Vec<str> = Vec.new()
+    assert srv_host_ok("localhost:8080", "0.0.0.0:1", allowed.clone())
+    assert srv_host_ok("127.0.0.1", "0.0.0.0:1", allowed.clone())
+    assert srv_host_ok("[::1]:9", "0.0.0.0:1", allowed.clone())
+    assert srv_host_ok("Example.COM.", "example.com", allowed.clone())
+    assert !srv_host_ok("evil.example", "example.com", allowed.clone())
+    let a2: Vec<str> = Vec.new()
+    a2.push("other.example")
+    assert srv_host_ok("other.example:5", "example.com", a2.clone())
+    assert !srv_host_ok("", "example.com", allowed.clone())
+}
+
+test "srv_vram_reserve_request_reads_mib" {
+    if srv_vram_reserve_request("{\"reserve_mib\": 4096}")? is .Some(v) { assert v == 4294967296 } else { assert false }
+    assert (srv_vram_reserve_request("{\"reserve_mib\": null}")?) is .None
+    assert (srv_vram_reserve_request("{}")?) is .None
+}
+
+test "srv_keys_parse_names_errors_and_who" {
+    let users = srv_keys_parse("# keys\nalice key-alice-123456\nbob key-bob-12345678\n")?
+    assert users.len() == 2
+    assert users[0].0 == "alice" && users[0].1 == "key-alice-123456"
+    let keys = SrvKeys { admin: .Some("admin-key-1234567"), users: users.clone() }
+    assert srv_keys_any(keys.clone())
+    if srv_keys_who(keys.clone(), "Bearer key-bob-12345678") is .Some(w) {
+        assert w.name == "bob" && !w.admin
+    } else { assert false }
+    if srv_keys_who(keys.clone(), "Bearer admin-key-1234567") is .Some(w) {
+        assert w.name == "admin" && w.admin
+    } else { assert false }
+    assert srv_keys_who(keys.clone(), "Bearer nope-nope-nope") is .None
+    let open = SrvKeys { admin: .None, users: Vec.new() }
+    if srv_keys_who(open.clone(), "") is .Some(w) {
+        assert w.admin && w.id == 0
+    } else { assert false }
+    if srv_try_keys("alice short") is .Some(t) {
+        assert srv_error_text(t.clone()) == "line 1: key of alice is shorter than 16 characters"
+    } else { assert false }
+    if srv_try_keys("alice key-alice-123456\nalice key-other-123456") is .Some(t) {
+        assert srv_error_text(t.clone()) == "line 2: name or key of alice repeats"
+    } else { assert false }
+    if srv_try_keys("alice") is .Some(t) {
+        assert srv_error_text(t.clone()) == "line 1: want `name key`"
+    } else { assert false }
+}
+
+test "srv_draft_labels_deltas_and_suffix" {
+    assert srv_draft_kind(.DFlash, true) == "FlashCascade (DFlash + suffix/ngram)"
+    assert srv_draft_kind(.DFlash, false) == "DFlash"
+    assert srv_draft_kind(.External, true) == "FlashCascade (external draft + suffix/ngram)"
+    assert srv_draft_kind(.External, false) == "external draft"
+    assert srv_draft_kind(.Dspark, true) == "DSpark + speculative ngram"
+    assert srv_draft_kind(.Dspark, false) == "DSpark"
+    assert srv_draft_kind(.Mtp, true) == "speculative ngram"
+    assert srv_draft_kind(.Mtp, false) == "MTP"
+    assert srv_draft_kind(.None, true) == "speculative ngram"
+    assert srv_draft_kind(.None, false) == "speculative"
+    if srv_draft_delta("DFlash", (10, 4), (25, 30)) is .Some(d) {
+        assert d.0 == "DFlash" && d.1 == 15 && d.2 == 15
+    } else { assert false }
+    assert srv_draft_delta("DFlash", (10, 4), (10, 9)) is .None
+    assert srv_format_drafts_suffix(.Some(("DFlash", 40, 30))) == ", DFlash drafts accepted 30/40 (75.0%)"
+    assert srv_format_drafts_suffix(.None) == ""
+    assert srv_format_drafts_suffix(.Some(("DFlash", 0, 0))) == ""
+}
+
+test "srv_timings_render_the_oracle_values" {
+    let t = srv_timings(100, 40, 50, 120.0, 800.0, .Some((10, 7)))
+    assert srv_json_eq(srv_json_get(t.clone(), "prompt_n"), srv_json_num_u64(60))
+    assert srv_json_eq(srv_json_get(t.clone(), "prompt_ms"), srv_json_num_f64(120.0))
+    assert srv_json_eq(srv_json_get(t.clone(), "prompt_per_token_ms"), srv_json_num_f64(2.0))
+    assert srv_json_eq(srv_json_get(t.clone(), "prompt_per_second"), srv_json_num_f64(500.0))
+    assert srv_json_eq(srv_json_get(t.clone(), "predicted_n"), srv_json_num_u64(50))
+    assert srv_json_eq(srv_json_get(t.clone(), "predicted_per_second"), srv_json_num_f64(62.5))
+    assert srv_json_eq(srv_json_get(t.clone(), "cache_n"), srv_json_num_u64(40))
+    assert srv_json_eq(srv_json_get(t.clone(), "draft_n"), srv_json_num_u64(10))
+    assert srv_json_eq(srv_json_get(t.clone(), "draft_n_accepted"), srv_json_num_u64(7))
+    let d = SrvDone { prompt: 100, cached: 40, completion: 50, prefill_s: 0.12, finish: "stop", drafts: .None }
+    let t2 = srv_done_timings(d.clone(), 0.92)
+    assert srv_json_eq(srv_json_get(t2.clone(), "predicted_ms"), srv_json_num_f64(800.0))
+}
+
+test "srv_models_lists_complete_splits_once" {
+    let files: Vec<(str, u64)> = Vec.new()
+    files.push(("b.gguf", 5))
+    files.push(("q/model-00001-of-00002.gguf", 10))
+    files.push(("q/model-00002-of-00002.gguf", 20))
+    files.push(("q/mmproj-x.gguf", 3))
+    files.push(("readme.md", 1))
+    files.push(("solo-00002-of-00002.gguf", 9))
+    let m = srv_models(files.clone())
+    assert m.len() == 2
+    assert m[0].0 == "b.gguf" && m[0].1 == 5
+    assert m[1].0 == "q/model-00001-of-00002.gguf" && m[1].1 == 30
+    if srv_shard_parts("dir/name-00002-of-00003.gguf") is .Some(sp) {
+        assert sp.0 == "dir/name" && sp.1 == 2 && sp.2 == 3
+    } else { assert false }
+    assert srv_shard_parts("plain.gguf") is .None
+}
+
+test "srv_slots_reply_states" {
+    let s0 = srv_stats_default()
+    let (code0, body0) = srv_inline_slots_reply(s0.clone(), .None)
+    assert code0 == "503 Service Unavailable"
+    assert srv_json_eq(srv_json_get(srv_json_get(body0.clone(), "error"), "message"), .Str("no model loaded"))
+    let s1 = srv_stats_default()
+    s1.model = .Some("m")
+    let (code1, body1) = srv_inline_slots_reply(s1.clone(), .None)
+    assert code1 == "501 Not Implemented"
+    assert srv_json_eq(srv_json_get(srv_json_get(body1.clone(), "error"), "type"), .Str("not_supported_error"))
+    let s2 = srv_stats_default()
+    s2.model = .Some("m")
+    let snap = SrvSlotSnapshot { id: 0, n_ctx: 100, is_processing: false, n_prompt_tokens: 0, n_prompt_tokens_processed: 0, n_ctx_processed: 0, n_cache_tokens: 0, owner: 7, search_start: 0, n_evaluated_tokens: 0 }
+    s2.slot_list.push(snap.clone())
+    let (code2, body2) = srv_inline_slots_reply(s2.clone(), .None)
+    assert code2 == "200 OK"
+    // No keys: the caller's id is u64::MAX, so the
+    // owner's slot is filtered out, as in the oracle.
+    assert srv_json_eq(srv_json_get(body2.clone(), "n_slots"), srv_json_num_u64(1))
+    let slots_empty = false
+    if srv_json_get(body2.clone(), "slots") is .Arr(a) { slots_empty = a.is_empty() }
+    assert slots_empty
+    let admin = SrvWho { name: "admin", id: 0, admin: true }
+    let (code3, body3) = srv_inline_slots_reply(s2.clone(), .Some(admin.clone()))
+    assert code3 == "200 OK"
+    let slots_one = false
+    if srv_json_get(body3.clone(), "slots") is .Arr(a) { slots_one = a.len() == 1 }
+    assert slots_one
+}
+
+test "srv_hold_counts_takes_and_drops" {
+    let open: Vec<(u64, u64)> = Vec.new()
+    if srv_hold_take(open.clone(), 7, 2) is .Some(a) {
+        assert a.len() == 1
+        if srv_hold_take(a.clone(), 7, 2) is .Some(b) {
+            assert srv_hold_take(b.clone(), 7, 2) is .None
+            let back = srv_hold_drop(b.clone(), 7)
+            assert back.len() == 1 && back[0].1 == 1
+            let empty = srv_hold_drop(back.clone(), 7)
+            assert empty.is_empty()
+        } else { assert false }
+    } else { assert false }
+    assert srv_hold_take(open.clone(), 7, 0) is .None
+}
+
+test "srv_key_ok_compares_in_full" {
+    assert srv_key_ok("Bearer secret-key-123456", "secret-key-123456")
+    assert !srv_key_ok("Bearer secret-key-123457", "secret-key-123456")
+    assert !srv_key_ok("Bearer secret-key-12345", "secret-key-123456")
+    assert !srv_key_ok("secret-key-123456", "secret-key-123456")
+    assert !srv_key_ok("Bearer anything", "")
+}
+
+test "srv_sse_head_and_response_texts" {
+    assert srv_sse_head("") == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    assert srv_sse_head("Access-Control-Allow-Origin: *\r\n") == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+    assert srv_response("200 OK", "text/plain", "hi", "") == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+}
+
+test "srv_return_progress_flag_is_read" {
+    // The one chat_request assertion of the oracle's
+    // progress_tests (the rest is TCP and threads).
+    let q = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"return_progress\":true}")?
+    assert q.return_progress
+}
+
+test "srv_chat_request_validation" {
+    if srv_try_chat_request("{}") is .Some(t) {
+        assert srv_error_text(t.clone()) == "missing messages"
+    } else { assert false }
+    if srv_try_chat_request("{\"messages\":[]}") is .Some(t) {
+        assert srv_error_text(t.clone()) == "no messages"
+    } else { assert false }
+    if srv_try_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":-1}") is .Some(t) {
+        assert srv_error_text(t.clone()) == "temperature must be a number >= 0"
+    } else { assert false }
+    if srv_try_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":0}") is .Some(t) {
+        assert srv_error_text(t.clone()) == "top_p must be a number in (0, 1]"
+    } else { assert false }
+    if srv_try_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":2}") is .Some(t) {
+        assert srv_error_text(t.clone()) == "only n = 1 is supported"
+    } else { assert false }
+    if srv_try_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"bogus\"}") is .Some(t) {
+        assert srv_error_text(t.clone()) == "tool_choice must be \"auto\", \"required\", \"none\" or a function"
+    } else { assert false }
+    let q = srv_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":5,\"stop\":\"END\",\"seed\":42}")?
+    assert q.max_tokens is .Some(5)
+    assert q.stop.len() == 1 && q.stop[0] == "END"
+    assert q.seed is .Some(42)
+}
