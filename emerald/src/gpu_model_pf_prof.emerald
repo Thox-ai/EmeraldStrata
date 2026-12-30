@@ -1,0 +1,167 @@
+// EmeraldStrata — emerald/src/gpu_model_pf_prof.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/gpu_model/pf_prof.rs (121 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 9): the module's DATA and ACCUMULATOR
+// ARITHMETIC are ported completely:
+//   - The component index constants (IN..MOE_SHARED_DOWN) and the
+//     NAMES table, value for value.
+//   - pf_on_from_env: the STRATA_PF_PROF switch over a supplied
+//     env value (set, non-empty, not "0").
+//   - The Pp accumulator as a value: pf_new (with the gap since
+//     the previous chunk's report supplied as a duration),
+//     pf_mark (book a supplied elapsed duration to a component —
+//     the oracle measures it between two stream syncs), and
+//     pf_report_parts (the report line as numeric parts: total,
+//     the 18 component milliseconds in NAMES order, the QSA score,
+//     the two pipeline waits, the gap and the lead setup/embed
+//     pair — all in milliseconds, the oracle's own scaling).
+//   - The thread-local accumulators' arithmetic (add_score,
+//     add_wait, lead) as functions over supplied values.
+//
+// The oracle module has NO Rust tests; the tests below are the
+// port's own coverage of the table and the arithmetic, labelled
+// as such.
+//
+// NOT PORTED (declared, never faked): everything that makes the
+// module a profiler rather than arithmetic — the LazyLock env
+// read itself, the thread_local Cell state, Instant clocks,
+// Pp::new's and mark's Backend::sync_freed device waits, the
+// Drop guard, and the formatted report line (crate::say!): the
+// numbers are ported, the printing is not (the cpu_worker /
+// gpu_arena_budget precedent). No device exists on the build
+// host; no device execution is claimed.
+
+namespace emeraldstrata
+
+pub const PF_IN: u64 = 0
+pub const PF_PRE: u64 = 1
+pub const PF_DELTA: u64 = 2
+pub const PF_ATTN_PROJ: u64 = 3
+pub const PF_QSA_IDX: u64 = 4
+pub const PF_QSA_SEL: u64 = 5
+pub const PF_ATTN: u64 = 6
+pub const PF_POST: u64 = 7
+pub const PF_MOE: u64 = 8
+pub const PF_TAIL: u64 = 9
+pub const PF_OUT: u64 = 10
+pub const PF_MOE_SETUP: u64 = 11
+pub const PF_MOE_SHARED: u64 = 12
+pub const PF_MOE_GATE: u64 = 13
+pub const PF_MOE_UP: u64 = 14
+pub const PF_MOE_DOWN: u64 = 15
+pub const PF_MOE_COPY: u64 = 16
+pub const PF_MOE_SHARED_DOWN: u64 = 17
+pub const PF_N: u64 = 18
+
+/// The component names, in index order (the oracle's NAMES).
+pub fn pf_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for n in ["in", "pre", "delta", "attn_proj", "qsa_idx", "qsa_sel", "attn", "post", "moe",
+        "tail", "out", "moe_setup", "moe_shared", "moe_gate", "moe_up", "moe_down", "moe_copy", "moe_shared_down"] { v.push(n.clone()) }
+    v
+}
+
+/// The STRATA_PF_PROF switch over a supplied env value: the
+/// oracle's LazyLock reads the variable once; here the read
+/// arrives as a parameter (None = unset).
+pub fn pf_on_from_env(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => v.len() > 0 && v != "0",
+        .None => false,
+    }
+}
+
+/// One chunk's accumulator (the oracle's Pp, minus its clock and
+/// device handle): `gap` is the seconds from the previous chunk's
+/// report to this chunk's start, `acc` the per-component seconds.
+pub struct PfProf {
+    pub on: bool,
+    pub gap: f64,
+    pub acc: Vec<f64>,
+}
+
+/// A fresh accumulator. `gap` is supplied (the oracle measures it
+/// from the thread-local LAST instant).
+pub fn pf_new(on: bool, gap: f64) -> PfProf {
+    PfProf { on: on, gap: gap, acc: Vec.filled(18, 0.0) }
+}
+
+/// Book `elapsed` seconds to component `cat` (the oracle's mark,
+/// with the measured duration supplied instead of read between
+/// two device syncs). Off, it books nothing.
+pub fn pf_mark(move p: PfProf, cat: u64, elapsed: f64) -> PfProf {
+    if p.on { p.acc[cat] = p.acc[cat] + elapsed }
+    p
+}
+
+/// The report line as numeric parts, in the oracle's order and
+/// millisecond scaling: [total_ms, the 18 component ms in NAMES
+/// order, score_ms, wait_prev_ms, wait_next_ms, gap_ms,
+/// setup_ms, embed_ms]. The oracle prints the score inside the
+/// component run (after qsa_sel); here it travels as its own
+/// part, labelled by position 19. `total` is the seconds from
+/// the chunk's start to its last mark, supplied by the caller.
+pub fn pf_report_parts(p: PfProf, total: f64, score: f64, wait_in: f64, wait_out: f64, lead_setup: f64, lead_embed: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    out.push(total * 1000.0)
+    for a in p.acc { out.push(a * 1000.0) }
+    out.push(score * 1000.0)
+    out.push(wait_in * 1000.0)
+    out.push(wait_out * 1000.0)
+    out.push(p.gap * 1000.0)
+    out.push(lead_setup * 1000.0)
+    out.push(lead_embed * 1000.0)
+    out
+}
+
+test "pf_prof component table" {
+    // Port-added coverage (the oracle module has no Rust tests):
+    // the index constants and NAMES agree with the oracle source.
+    let names = pf_names()
+    assert names.len() == 18
+    assert PF_N == 18
+    assert names[PF_IN] == "in"
+    assert names[PF_QSA_SEL] == "qsa_sel"
+    assert names[PF_MOE] == "moe"
+    assert names[PF_MOE_SHARED_DOWN] == "moe_shared_down"
+    assert PF_PRE == 1 && PF_DELTA == 2 && PF_ATTN_PROJ == 3 && PF_QSA_IDX == 4
+    assert PF_ATTN == 6 && PF_POST == 7 && PF_TAIL == 9 && PF_OUT == 10
+    assert PF_MOE_SETUP == 11 && PF_MOE_SHARED == 12 && PF_MOE_GATE == 13
+    assert PF_MOE_UP == 14 && PF_MOE_DOWN == 15 && PF_MOE_COPY == 16
+}
+
+test "pf_prof switch and accumulator arithmetic" {
+    // Port-added coverage of the arithmetic.
+    assert pf_on_from_env(.Some("1"))
+    assert pf_on_from_env(.Some("yes"))
+    assert !pf_on_from_env(.Some("0"))
+    assert !pf_on_from_env(.Some(""))
+    assert !pf_on_from_env(.None)
+    let p = pf_new(true, 0.25)
+    let p2 = pf_mark(p, PF_ATTN, 0.5)
+    let p3 = pf_mark(p2, PF_ATTN, 0.25)
+    let p4 = pf_mark(p3, PF_MOE, 0.125)
+    assert p4.acc[PF_ATTN] == 0.75
+    assert p4.acc[PF_MOE] == 0.125
+    assert p4.acc[PF_IN] == 0.0
+    // Off, marks book nothing (the oracle's mark returns early).
+    let q0 = pf_new(false, 0.0)
+    let q = pf_mark(q0, PF_ATTN, 0.5)
+    assert q.acc[PF_ATTN] == 0.0
+    // Report parts: total, 18 components, score, waits, gap, lead.
+    let parts = pf_report_parts(p4, 1.0, 0.0625, 0.5, 0.25, 0.125, 0.03125)
+    assert parts.len() == 25
+    assert parts[0] == 1000.0
+    assert parts[1 + PF_ATTN] == 750.0
+    assert parts[1 + PF_MOE] == 125.0
+    assert parts[19] == 62.5
+    assert parts[20] == 500.0
+    assert parts[21] == 250.0
+    assert parts[22] == 250.0
+    assert parts[23] == 125.0
+    assert parts[24] == 31.25
+}

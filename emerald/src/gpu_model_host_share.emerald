@@ -1,0 +1,131 @@
+// EmeraldStrata — emerald/src/gpu_model_host_share.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/gpu_model/host_share.rs (133 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 9): the module's PURE arithmetic is ported
+// completely, with the oracle's own test:
+//   - host_device_address: the span translation, over supplied
+//     (host base, length, device base) spans and a tensor given as a
+//     (start address, length) pair of plain integers — the oracle's
+//     pointers become u64 addresses, its checked arithmetic is kept
+//     check for check, including the find_map fall-through to the
+//     next span when one span cannot hold the tensor.
+//   - hs_device_bytes: 4 * TMAX * n_expert_used (TMAX = 17, the
+//     cpu_worker constant the oracle multiplies by).
+//   - hs_will_build: the build predicate over the five supplied
+//     conditions (host_share >= 2, the backend pins the arena, the
+//     arena span list is non-empty, no Hadamard rotation, no LoRA).
+//   - hs_host_layer: the per-layer address/stride arithmetic of
+//     HostShare::new (gate/up/down device addresses, the wrapping
+//     up - gate offset as i64, the per-expert strides as integer
+//     divisions). The offset is computed as a signed difference of
+//     the two addresses, which equals the oracle's wrapping u64
+//     difference reinterpreted as i64 for every address pair whose
+//     difference fits i64 — every real mapping pair.
+//   - HOST_BLOCKS, the per-matrix thread-block count.
+//
+// NOT PORTED (declared, never faked): HostShare::new itself — it
+// registers the arena with the backend (host_register FFI), reads
+// the model's weight tensors and allocates the hidden device
+// buffer (gpu.zeros) — and the HostShare struct, which holds a
+// device Buf. No device exists on the build host; no device
+// execution is claimed.
+
+namespace emeraldstrata
+
+/// Thread blocks of a host-share GEMV (per matrix).
+pub const HS_HOST_BLOCKS: u64 = 8
+
+/// The cpu_worker TMAX the oracle's device_bytes multiplies by.
+pub const HS_TMAX: u64 = 17
+
+/// One registered span: (host base, length, device base).
+pub struct HsSpan {
+    pub host: u64,
+    pub len: u64,
+    pub device: u64,
+}
+
+/// One layer's expert tensors in host memory, in address form.
+@derive(Copy, Eq, Show)
+pub struct HsHostLayer {
+    pub gate: u64,
+    pub up_off: i64,
+    pub down: u64,
+    pub stride_gu: u64,
+    pub stride_d: u64,
+}
+
+/// Translate a tensor contained entirely in one registered span
+/// into its device address. `start`/`len` are the tensor's host
+/// address and byte length (the oracle's `data: &[u8]`).
+pub fn hs_host_device_address(start: u64, len: u64, pinned: [HsSpan]) -> Option<u64> {
+    for sp in pinned {
+        if start < sp.host { continue }
+        let offset = start - sp.host
+        if sp.len < len { continue }
+        if offset > sp.len - len { continue }
+        if sp.device > std.u64.MAX - offset { continue }
+        return .Some(sp.device + offset)
+    }
+    .None
+}
+
+/// Whether a host share can build for a model, without registering
+/// or allocating anything (the oracle's HostShare::will_build, with
+/// the model/backend facts supplied as values).
+pub fn hs_will_build(host_share: i32, backend_host_share: bool, anon_spans_nonempty: bool, hadamard_none: bool, loras_empty: bool) -> bool {
+    host_share >= 2 && backend_host_share && anon_spans_nonempty && hadamard_none && loras_empty
+}
+
+/// Bytes HostShare::new allocates on the GPU: the hidden buffer, a
+/// TMAX x n_expert_used i32 table.
+pub fn hs_device_bytes(n_expert_used: u64) -> u64 {
+    4 * HS_TMAX * n_expert_used
+}
+
+/// The HostLayer arithmetic of HostShare::new for one MoE layer:
+/// `up_off` is up - gate as a signed byte offset, the strides are
+/// the per-expert byte strides of the gate/up and down tensors.
+pub fn hs_host_layer(gate: u64, up: u64, down: u64, gate_len: u64, down_len: u64, n_expert: u64) -> HsHostLayer {
+    let up_off: i64 = if up >= gate { (up - gate).to_i64() } else { 0 - (gate - up).to_i64() }
+    HsHostLayer { gate: gate, up_off: up_off, down: down, stride_gu: gate_len / n_expert, stride_d: down_len / n_expert }
+}
+
+test "host_device_address uses the cuda base of each span" {
+    // The oracle's own test, with the byte slice replaced by its
+    // (start, len) address pair over a base address H.
+    let h: u64 = 1048576
+    let spans = [HsSpan { host: h, len: 4, device: 4096 }, HsSpan { host: h + 8, len: 4, device: 8192 }]
+    assert hs_host_device_address(h + 2, 2, spans) == .Some(4098)
+    assert hs_host_device_address(h + 9, 3, spans) == .Some(8193)
+    assert hs_host_device_address(h + 3, 2, spans) == .None
+    assert hs_host_device_address(h + 7, 2, spans) == .None
+    assert hs_host_device_address(h + 2, 8, spans) == .None
+}
+
+test "host share arithmetic" {
+    // device_bytes: 4 * 17 * n_expert_used.
+    assert hs_device_bytes(128) == 8704
+    assert hs_device_bytes(0) == 0
+    // will_build: every condition is required.
+    assert hs_will_build(2, true, true, true, true)
+    assert hs_will_build(8, true, true, true, true)
+    assert !hs_will_build(1, true, true, true, true)
+    assert !hs_will_build(0, true, true, true, true)
+    assert !hs_will_build(2, false, true, true, true)
+    assert !hs_will_build(2, true, false, true, true)
+    assert !hs_will_build(2, true, true, false, true)
+    assert !hs_will_build(2, true, true, true, false)
+    // HostLayer strides and the signed up offset (up below gate
+    // wraps negative, as in the oracle's wrapping_sub as i64).
+    let l = hs_host_layer(10000, 14000, 50000, 8000, 4000, 8)
+    assert l.gate == 10000 && l.up_off == 4000 && l.down == 50000
+    assert l.stride_gu == 1000 && l.stride_d == 500
+    let l2 = hs_host_layer(14000, 10000, 50000, 8000, 4000, 8)
+    assert l2.up_off == 0 - 4000
+    assert HS_HOST_BLOCKS == 8
+}

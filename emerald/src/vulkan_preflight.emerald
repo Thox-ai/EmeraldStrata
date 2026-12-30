@@ -1,0 +1,323 @@
+// EmeraldStrata — emerald/src/vulkan_preflight.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/vulkan/preflight.rs (141 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 9): the module's PURE pair-generation core
+// is ported completely:
+//   - pf_mmq / pf_mmq_ty: the int8-GEMM type policy the pair
+//     generation branches on — cuda's Gpu::mmq (a type is int8
+//     when it is not a float type and either STRATA_MMQ names it
+//     or, with the variable unset, it is not IQ2XS/IQ2S or llama
+//     numerics are on) plus Vk::mmq_ty's dp4a extension for
+//     IQ2XS/IQ2S. The env values arrive as parameters.
+//   - pf_wspec: the 5-word weight specialization vector
+//     [llama, type id, block_bytes * 256 / block_elems, table
+//     address lo, table address hi] — the oracle searches the
+//     type id from the type; here the id arrives as a parameter
+//     (the quant port's from_u32 direction is the oracle's too;
+//     the reverse search is a table walk, declared).
+//   - pf_shared_memory_pairs: the (kernel, specialization) pair
+//     list, transcribed branch for branch from the oracle —
+//     the gemm_raw kernel choice (coop / r2 / mm / dp forms for
+//     both the float and int8 families), the gemv_q NT sweep,
+//     the moe_gemv_q NM set, dequant, and the float family's
+//     gemv_f NT x wpb grid — over supplied device flags and
+//     per-type (wspec, float_x, type) inputs.
+//   - pf_dedup (the oracle's HashSet first-occurrence filter),
+//     pf_summarize (checked count + worst pair) and
+//     pf_first_over (the first pair whose supplied byte count
+//     exceeds the limit — the pair at which the oracle's
+//     check_shared_memory would fail). The byte counts
+//     themselves come from the spv_smem port.
+//
+// NOT PORTED (declared, never faked): Vk::preflight's second
+// half — the pipeline-warming loop that CREATES pipelines for
+// the gemv/moe/route/deltanet/rms_norm families (device work),
+// its verbose printing and timing — and Vk::shared_bytes /
+// max_shared_bytes as methods (their arithmetic is the
+// spv_smem port's; the device KV modes and smem limit arrive
+// as parameters there). No device exists on the build host;
+// no device execution is claimed.
+
+namespace emeraldstrata
+
+/// Device capability flags the pair generation branches on
+/// (the oracle's Vk fields, plus the two env reads as values).
+pub struct PfFlags {
+    pub coop: bool,
+    pub coop_i8: u32,
+    pub dp4: bool,
+    pub rdna2: bool,
+    pub mm: bool,
+    pub r2_env_present: bool,
+    pub mmq_env: Option<str>,
+    pub llama: bool,
+}
+
+/// One weight type's pair-generation input: its wspec vector,
+/// its float_x flag and the type itself (for the mmq policy).
+pub struct PfTypeInput {
+    pub ws: Vec<u32>,
+    pub float_x: bool,
+    pub ty: GgmlType,
+}
+
+/// One (kernel, specialization) pair.
+pub struct PfPair {
+    pub name: str,
+    pub spec: Vec<u32>,
+}
+
+/// cuda's Gpu::mmq over supplied env values: `mmq_env` is the
+/// STRATA_MMQ variable (None = unset), `llama` is
+/// llama_numerics(). The env list is comma-separated type
+/// names, matched exactly (the oracle does not trim).
+pub fn pf_mmq(ty: GgmlType, mmq_env: Option<str>, llama: bool) -> bool {
+    if ggml_float_x(ty) { return false }
+    match mmq_env {
+        .Some(list) => {
+            let name = ggml_name(ty)
+            let start: u64 = 0
+            let i: u64 = 0
+            let n = list.len()
+            while i <= n {
+                if i == n || list[i..i + 1] == "," {
+                    if list[start..i] == name { return true }
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            false
+        }
+        .None => ty != .IQ2XS && ty != .IQ2S || llama,
+    }
+}
+
+/// Vk::mmq_ty: Gpu::mmq, or the dp4a IQ2 extension when the
+/// device has no int8 cooperative matrices but does have dp4,
+/// and STRATA_MMQ is unset.
+pub fn pf_mmq_ty(ty: GgmlType, coop_i8: u32, dp4: bool, mmq_env: Option<str>, llama: bool) -> bool {
+    pf_mmq(ty, mmq_env, llama)
+        || (coop_i8 == 0 && dp4 && (ty == .IQ2XS || ty == .IQ2S) && mmq_env is .None)
+}
+
+/// The 5-word weight specialization (the oracle's Vk::wspec,
+/// with the type id supplied — see the header).
+pub fn pf_wspec(llama: u32, ty: GgmlType, ty_id: u32, table_addr: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.new()
+    v.push(llama)
+    v.push(ty_id)
+    v.push((ggml_block_bytes(ty) * 256 / ggml_block_elems(ty)).to_u32())
+    v.push((table_addr & 4294967295).to_u32())
+    v.push((table_addr >> 32).to_u32())
+    v
+}
+
+priv fn pf_cat(ws: Vec<u32>, extra: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for x in ws { out.push(x) }
+    for x in extra { out.push(x) }
+    out
+}
+
+priv fn pf_push(mut pairs: Vec<PfPair>, name: str, move spec: Vec<u32>) {
+    pairs.push(PfPair { name: name.clone(), spec: spec })
+}
+
+/// The (kernel, specialization) pairs the weight types reach:
+/// the same vectors gemm_raw, gemvq, moe_gemv and dequant pass
+/// to pipeline (the oracle's shared_memory_pairs, transcribed).
+pub fn pf_shared_memory_pairs(f: PfFlags, types: [PfTypeInput]) -> Vec<PfPair> {
+    let no_i8 = f.coop_i8 == 0 && !f.dp4
+    let r2 = f.rdna2 && !f.mm && !f.r2_env_present
+    let pairs: Vec<PfPair> = Vec.new()
+    for t in types {
+        let ws = t.ws
+        let float = t.float_x
+        // gemm_raw: f = !mmq_ty(ty) || cols % 128 != 0; the float
+        // kernel takes every type, the int8 one the rest. Without
+        // int8 cooperative matrices or hardware int8 dot products
+        // every type takes the float kernel.
+        if float || !pf_mmq_ty(t.ty, f.coop_i8, f.dp4, f.mmq_env, f.llama) || no_i8 {
+            if f.coop {
+                pf_push(mut pairs, "gemm_f", ws.clone())
+                pf_push(mut pairs, "gemm_fs", ws.clone())
+            } else if r2 {
+                pf_push(mut pairs, "gemm_f_r2", pf_cat(ws.clone(), [64u32, 256, 0, 128]))
+            } else {
+                pf_push(mut pairs, if f.mm { "gemm_f_mm" } else { "gemm_f_dp" }, ws.clone())
+            }
+        }
+        if !float {
+            if f.coop_i8 == 32 {
+                pf_push(mut pairs, "gemmi", ws.clone())
+                pf_push(mut pairs, "gemmi_s", ws.clone())
+            } else if f.coop_i8 == 16 {
+                pf_push(mut pairs, "gemmi_16", ws.clone())
+                pf_push(mut pairs, "gemmi_s_16", ws.clone())
+                pf_push(mut pairs, "gemmi_r", ws.clone())
+                pf_push(mut pairs, "gemmi_rt", ws.clone())
+            } else if !no_i8 {
+                if r2 {
+                    pf_push(mut pairs, "gemmi_r2", pf_cat(ws.clone(), [64u32, 256, 0, 128]))
+                } else {
+                    pf_push(mut pairs, if f.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone())
+                }
+            }
+            for nt in 1..5 { pf_push(mut pairs, "gemv_q", pf_cat(ws.clone(), [nt.to_u32()])) }
+            for nm in [1u32, 4, 8, 17] { pf_push(mut pairs, "moe_gemv_q", pf_cat(ws.clone(), [nm])) }
+            pf_push(mut pairs, "dequant", ws.clone())
+        } else {
+            for nt in 1..5 {
+                for wpb in [1u32, 8] { pf_push(mut pairs, "gemv_f", pf_cat(ws.clone(), [nt.to_u32(), 32 * wpb])) }
+            }
+            pf_push(mut pairs, "moe_gemv_f", ws.clone())
+        }
+    }
+    pairs
+}
+
+/// The oracle's dedup: first occurrence of each (name, spec).
+pub fn pf_dedup(pairs: [PfPair]) -> Vec<PfPair> {
+    let out: Vec<PfPair> = Vec.new()
+    for p in pairs {
+        let seen = false
+        for q in out {
+            if q.name == p.name && q.spec == p.spec { seen = true; break }
+        }
+        if !seen { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Count and worst pair over supplied byte counts (parallel to
+/// `pairs`, as computed by the spv_smem port).
+pub fn pf_worst(pairs: [PfPair], bytes: [u32]) -> (u64, u32, str, Vec<u32>) {
+    let worst: u32 = 0
+    let name = ""
+    let spec: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < pairs.len() {
+        if bytes[i] > worst {
+            worst = bytes[i]
+            name = pairs[i].name.clone()
+            spec = pairs[i].spec.clone()
+        }
+        i = i + 1
+    }
+    (pairs.len(), worst, name, spec)
+}
+
+/// Index of the first pair whose byte count exceeds `limit`
+/// (the pair at which check_shared_memory would fail), if any.
+pub fn pf_first_over(bytes: [u32], limit: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] > limit { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn pf_flags(coop: bool, coop_i8: u32, dp4: bool, rdna2: bool, mm: bool) -> PfFlags {
+    PfFlags { coop: coop, coop_i8: coop_i8, dp4: dp4, rdna2: rdna2, mm: mm, r2_env_present: false, mmq_env: .None, llama: false }
+}
+
+priv fn pf_ty(ty: GgmlType, id: u32) -> PfTypeInput {
+    PfTypeInput { ws: pf_wspec(0, ty, id, 0), float_x: ggml_float_x(ty), ty: ty }
+}
+
+test "pf mmq policy" {
+    // Port-added coverage (preflight.rs has no Rust tests; the
+    // policy is cuda Gpu::mmq + Vk::mmq_ty, transcribed above).
+    assert pf_mmq(.Q4K, .None, false)
+    assert !pf_mmq(.F32, .None, false)
+    assert !pf_mmq(.IQ2XS, .None, false)
+    assert pf_mmq(.IQ2XS, .None, true)
+    assert pf_mmq(.Q4K, .Some("Q4_K"), false)
+    assert !pf_mmq(.Q8_0, .Some("Q4_K"), false)
+    assert pf_mmq(.Q8_0, .Some("Q8_0,Q4_K"), false)
+    assert pf_mmq_ty(.IQ2XS, 0, true, .None, false)
+    assert !pf_mmq_ty(.IQ2XS, 0, false, .None, false)
+    assert !pf_mmq_ty(.IQ2XS, 32, true, .None, false)
+}
+
+test "pf wspec words" {
+    // Q4_K: 144 block bytes over 256 elems -> 144; the table
+    // address splits lo/hi.
+    let ws = pf_wspec(1, .Q4K, 12, 4886718345)
+    assert ws == [1, 12, 144, 591751049, 1]
+}
+
+test "pf pairs without int8 take the float kernel for every type" {
+    // coop off, coop_i8 = 0, no dp4: no_i8 holds.
+    let f = pf_flags(false, 0, false, false, false)
+    let pairs = pf_shared_memory_pairs(f, [pf_ty(.F32, 0), pf_ty(.Q4K, 12)])
+    // F32: gemm_f_dp + 8 gemv_f + moe_gemv_f = 10.
+    // Q4K: gemm_f_dp + 4 gemv_q + 4 moe_gemv_q + dequant = 10.
+    assert pairs.len() == 20
+    assert pairs[0].name == "gemm_f_dp"
+    assert pairs[1].name == "gemv_f"
+    assert pairs[1].spec == [0, 0, 1024, 0, 0, 1, 32]
+    assert pairs[10].name == "gemm_f_dp"
+    assert pairs[11].name == "gemv_q"
+    assert pairs[19].name == "dequant"
+}
+
+test "pf pairs with cooperative matrices" {
+    let f = pf_flags(true, 32, false, false, false)
+    let pairs = pf_shared_memory_pairs(f, [pf_ty(.Q4K, 12)])
+    // mmq_ty holds for Q4K, so no float kernel pair: gemmi,
+    // gemmi_s, 4 gemv_q, 4 moe_gemv_q, dequant = 11.
+    assert pairs.len() == 11
+    assert pairs[0].name == "gemmi"
+    assert pairs[1].name == "gemmi_s"
+    // coop_i8 = 16 with mm: the _16 family, no float kernel
+    // (mmq holds and no_i8 does not).
+    let f16 = pf_flags(false, 16, false, false, true)
+    let p16 = pf_shared_memory_pairs(f16, [pf_ty(.Q4K, 12)])
+    assert p16.len() == 13
+    assert p16[0].name == "gemmi_16"
+    assert p16[3].name == "gemmi_rt"
+}
+
+test "pf pairs dp4a iq2 and r2 forms" {
+    // IQ2_XS on a dp4a device (coop_i8 = 0): mmq_ty holds via
+    // the dp4a extension, so the int8 dp kernel is paired.
+    let f = pf_flags(false, 0, true, false, false)
+    let pairs = pf_shared_memory_pairs(f, [pf_ty(.IQ2XS, 15)])
+    assert pairs.len() == 10
+    assert pairs[0].name == "gemmi_dp"
+    // RDNA2 without mm: Q4K still takes the int8 path (mmq
+    // holds), as gemmi_r2 with the extra spec words; a float
+    // type takes gemm_f_r2.
+    let fr = pf_flags(false, 8, false, true, false)
+    let pr = pf_shared_memory_pairs(fr, [pf_ty(.Q4K, 12)])
+    assert pr.len() == 10
+    assert pr[0].name == "gemmi_r2"
+    assert pr[0].spec.len() == 9
+    assert pr[0].spec[8] == 128
+    assert pr[1].name == "gemv_q"
+    let pf32 = pf_shared_memory_pairs(fr, [pf_ty(.F32, 0)])
+    assert pf32[0].name == "gemm_f_r2"
+    assert pf32[0].spec.len() == 9
+}
+
+test "pf dedup worst and first over" {
+    let f = pf_flags(false, 0, false, false, false)
+    let pairs = pf_shared_memory_pairs(f, [pf_ty(.Q4K, 12), pf_ty(.Q4K, 12)])
+    assert pairs.len() == 20
+    let ded = pf_dedup(pairs)
+    assert ded.len() == 10
+    let bytes: Vec<u32> = Vec.filled(10, 100)
+    bytes[3] = 49152
+    let w = pf_worst(ded, bytes)
+    assert w.0 == 10
+    assert w.1 == 49152
+    assert w.2 == ded[3].name
+    assert pf_first_over(bytes, 49152) == .None
+    assert pf_first_over(bytes, 40960) == .Some(3)
+}
