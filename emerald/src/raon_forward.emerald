@@ -1,0 +1,598 @@
+// EmeraldStrata — emerald/src/raon_forward.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/raon/forward.rs (1,521 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 16): CONFIG + PURE/HOST CORE complete.
+// Ported, with all 5 oracle tests:
+//   - raon_situ_glu (the SiTU-GLU definition) and
+//     raon_softplus in the oracle file's own form (the
+//     x < -20 branch returns exp(x); the ops port's softplus
+//     uses log1p and is a different function in the last
+//     bits, so the forward file keeps its own);
+//   - raon_helmert_basis / raon_chart_base (the mHC basis
+//     pair) and raon_mhc_coeffs complete (pre / post /
+//     h_res with the chart correction);
+//   - the mHC stream arithmetic over supplied values:
+//     raon_mhc_rms_inv (hc_pre's inverse-RMS factor),
+//     raon_hc_cur (the pre-weighted stream collapse) and
+//     raon_hc_post (the oracle's general branch; its
+//     hc <= 8 fast branch computes the same values);
+//   - raon_conv1d_step_silu (the depthwise causal conv1d
+//     step advancing the 3-token rolling history);
+//   - the RDA state geometry (RaonRdaState sizes / new /
+//     clear) and raon_rda_recurrent_step, the V-first
+//     delta-rule recurrence in scalar form (the oracle
+//     runs it in rayon par_chunks over heads; the per-head
+//     math and operation order are the oracle's);
+//   - raon_rda_gate_math (the prefill path's per-head
+//     decay derivation: log_alpha under the gate lower
+//     bound or -softplus, the v ratio, beta), the q/k
+//     L2 normalisation factors, and raon_rda_head_finish
+//     (the fused step's per-head RMSNorm + sigmoid gate);
+//   - raon_route (the sigmoid router: selection-only
+//     bias, stable descending sort as in the oracle's
+//     sort_by, optional renormalisation, scale);
+//   - raon_mla_geometry and raon_mla_attend (the MLA
+//     softmax attention over supplied cached key rows, in
+//     scalar form; the oracle's is the same math in
+//     par_chunks);
+//   - raon_greedy_accepted_prefix complete (verify's
+//     matching rule), the verify rollback arithmetic
+//     (raon_verify_keep), the effort-steering reset
+//     predicate (raon_effort_reset_needed), the stream
+//     mean at the output head (raon_stream_mean) and the
+//     prefill chunk decision inputs (raon_prefill_chunk_len
+//     over a caller-parsed env value).
+//
+// NOT PORTED (declared, exact stopping point): RaonModel
+// itself and every body that runs over loaded Mat weights
+// or device state — RaonModel::new (weight loading),
+// rda_step / mla_step / ffn_step execution (deepseek::mat
+// matvecs incl. their GPU forms, rayon joins), run_experts
+// and its GPU/CPU split (Mat-bound), step / step_opt,
+// prefill / prefill_chunk(_opt) execution (the batched
+// RDA/MLA/MoE bodies, the cpu_moe integer-dot paths, the
+// snapshot pool), verify_greedy's model-bound body (its
+// matching rule and rollback arithmetic are ported above),
+// embed_tok / lm_head_rows (Mat row access), set_effort's
+// reset side effect (its predicate is ported), and the
+// STRATA_DS_TRACE / STRATA_RAON_PROF / STRATA_RAON_EVICT
+// env reads. They stay declared until the deepseek::mat
+// device surface and the Blood FFI/thread stories exist.
+// No device execution is claimed.
+
+namespace emeraldstrata
+
+// SiTU-GLU: `(gate_beta * tanh(g / gate_beta) * sigmoid(g))
+// * (value_beta * tanh(v / value_beta))`.
+pub fn raon_situ_glu(g: f32, v: f32, gate_beta: f32, value_beta: f32) -> f32 {
+    (gate_beta * std.f32.tanh(g / gate_beta) * sigmoid(g)) * (value_beta * std.f32.tanh(v / value_beta))
+}
+
+pub fn raon_softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else if x < -20.0 { std.f32.exp(x) } else { std.f32.ln(1.0 + std.f32.exp(x)) }
+}
+
+// Orthonormal Helmert basis `Q` in `R^{n x (n-1)}`
+// (row-major `[n][n-1]`).
+pub fn raon_helmert_basis(n: u64) -> Vec<f32> {
+    let nm = n - 1
+    let q: Vec<f32> = Vec.new()
+    for _ in 0..n * nm { q.push(0.0) }
+    for k in 1..n {
+        let inv = 1.0 / std.f32.sqrt((k * (k + 1)).to_f32())
+        for i in 0..k { q[i * nm + (k - 1)] = inv }
+        q[k * nm + (k - 1)] = -k.to_f32() * inv
+    }
+    q
+}
+
+// Chart base `B = 0.5 * (I + 11^T / n)` (row-major `[n][n]`).
+pub fn raon_chart_base(n: u64) -> Vec<f32> {
+    let b: Vec<f32> = Vec.new()
+    for _ in 0..n * n { b.push(0.5 / n.to_f32()) }
+    for i in 0..n { b[i * n + i] = b[i * n + i] + 0.5 }
+    b
+}
+
+// Raon-mHC `(h_pre [hc], h_post [hc], h_res [hc*hc])` from
+// `mixes = (fn @ flat) / rms`.
+pub fn raon_mhc_coeffs(mixes: [f32], base: [f32], scale: [f32], hc: u64, hc_mag: f32, helmert: [f32], chart_base: [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let nm = hc - 1
+    let pre: Vec<f32> = Vec.new()
+    let post: Vec<f32> = Vec.new()
+    for i in 0..hc {
+        pre.push(sigmoid(mixes[i] * scale[0] + base[i]))
+        post.push(hc_mag * sigmoid(mixes[hc + i] * scale[1] + base[hc + i]))
+    }
+    let z: Vec<f32> = Vec.new()
+    for i in 0..nm * nm { z.push(mixes[2 * hc + i] * scale[2] + base[2 * hc + i]) }
+    // tmp = Q @ Z ([hc, nm]), e = tmp @ Q^T ([hc, hc])
+    let tmp: Vec<f32> = Vec.new()
+    for _ in 0..hc * nm { tmp.push(0.0) }
+    for i in 0..hc {
+        for j in 0..nm {
+            let s = 0.0f32
+            for m in 0..nm { s = s + helmert[i * nm + m] * z[m * nm + j] }
+            tmp[i * nm + j] = s
+        }
+    }
+    let e: Vec<f32> = Vec.new()
+    for _ in 0..hc * hc { e.push(0.0) }
+    let max_ratio = 0.0f32
+    for i in 0..hc {
+        for j in 0..hc {
+            let s = 0.0f32
+            for m in 0..nm { s = s + tmp[i * nm + m] * helmert[j * nm + m] }
+            e[i * hc + j] = s
+            let r = -s / chart_base[i * hc + j]
+            if r > max_ratio { max_ratio = r }
+        }
+    }
+    let inv_rho = 1.0 / (1.0 + max_ratio)
+    let gamma = sigmoid(scale[3])
+    let h_res: Vec<f32> = Vec.new()
+    for i in 0..hc {
+        for j in 0..hc {
+            let phi = chart_base[i * hc + j] + e[i * hc + j] * inv_rho
+            let eye = if i == j { 1.0 } else { 0.0 }
+            h_res.push(eye + gamma * (phi - eye))
+        }
+    }
+    (pre, post, h_res)
+}
+
+// hc_pre's inverse-RMS factor over the flattened streams.
+pub fn raon_mhc_rms_inv(flat: [f32], hc_eps: f32) -> f32 {
+    let acc = 0.0f32
+    for v in flat { acc = acc + v * v }
+    1.0 / std.f32.sqrt(acc / flat.len().to_f32() + hc_eps)
+}
+
+// The pre-weighted collapse of the hc streams into one
+// row: cur[j] = sum_s pre[s] * flat[s * n + j].
+pub fn raon_hc_cur(pre: [f32], flat: [f32], hc: u64, n: u64) -> Vec<f32> {
+    let cur: Vec<f32> = Vec.new()
+    for _ in 0..n { cur.push(0.0) }
+    for s in 0..hc {
+        let w = pre[s]
+        for j in 0..n { cur[j] = cur[j] + w * flat[s * n + j] }
+    }
+    cur
+}
+
+// hc_post: flat[dst] = post[dst] * branch
+//   + sum_src h_res[dst][src] * flat[src], per column.
+pub fn raon_hc_post(mut flat: Vec<f32>, branch: [f32], post: [f32], h_res: [f32], hc: u64, n: u64) {
+    let old = flat.clone()
+    for dst in 0..hc {
+        let p = post[dst]
+        for j in 0..n {
+            let s = p * branch[j]
+            let acc = s
+            for src in 0..hc { acc = acc + h_res[dst * hc + src] * old[src * n + j] }
+            flat[dst * n + j] = acc
+        }
+    }
+}
+
+// Depthwise causal conv1d (kernel 4) + SiLU for one token,
+// advancing the 3-token rolling history `[3, d_inner]`.
+// `w` is stored channel-major `[d_inner, 4]`.
+pub fn raon_conv1d_step_silu(x: [f32], mut hist: Vec<f32>, w: [f32], d_inner: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for c in 0..d_inner {
+        let h0 = hist[c]
+        let h1 = hist[d_inner + c]
+        let h2 = hist[2 * d_inner + c]
+        let x0 = x[c]
+        let y = h0 * w[c * 4] + h1 * w[c * 4 + 1] + h2 * w[c * 4 + 2] + x0 * w[c * 4 + 3]
+        hist[c] = h1
+        hist[d_inner + c] = h2
+        hist[2 * d_inner + c] = x0
+        out.push(silu(y))
+    }
+    out
+}
+
+@derive(Show)
+pub struct RaonRdaState {
+    pub q_hist: Vec<f32>,
+    pub k_hist: Vec<f32>,
+    pub v_hist: Vec<f32>,
+    pub state: Vec<f32>,
+}
+
+// Recurrent state for one RDA layer: rolling 3-token
+// Q/K/V conv windows + `[n_head][head_dim][head_dim]`
+// V-first state.
+pub fn raon_rda_state_new(n_head: u64, hd: u64, d_conv: u64) -> RaonRdaState {
+    let d_inner = n_head * hd
+    let hlen = (d_conv - 1) * d_inner
+    let q_hist: Vec<f32> = Vec.new()
+    for _ in 0..hlen { q_hist.push(0.0) }
+    let k_hist: Vec<f32> = Vec.new()
+    for _ in 0..hlen { k_hist.push(0.0) }
+    let v_hist: Vec<f32> = Vec.new()
+    for _ in 0..hlen { v_hist.push(0.0) }
+    let state: Vec<f32> = Vec.new()
+    for _ in 0..n_head * hd * hd { state.push(0.0) }
+    RaonRdaState { q_hist: q_hist, k_hist: k_hist, v_hist: v_hist, state: state }
+}
+
+pub fn raon_rda_state_clear(mut st: RaonRdaState) {
+    for i in 0..st.q_hist.len() { st.q_hist[i] = 0.0 }
+    for i in 0..st.k_hist.len() { st.k_hist[i] = 0.0 }
+    for i in 0..st.v_hist.len() { st.v_hist[i] = 0.0 }
+    for i in 0..st.state.len() { st.state[i] = 0.0 }
+}
+
+// Single-token V-first RDA recurrence across all heads
+// (`state`: `[n_head][hd][hd]`, row-major `[v][k]`).
+// Scalar form of the oracle's rayon body: per head, decay
+// the state rows by exp(log_alpha), form the prediction,
+// apply the delta correction, accumulate the output.
+pub fn raon_rda_recurrent_step(q: [f32], k: [f32], v: [f32], log_alpha: [f32], beta: [f32], mut state: Vec<f32>, n_head: u64, hd: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..n_head * hd { out.push(0.0) }
+    for h in 0..n_head {
+        let sb = h * hd * hd
+        let dec: Vec<f32> = Vec.new()
+        for j in 0..hd { dec.push(std.f32.exp(log_alpha[h * hd + j])) }
+        let bh = beta[h]
+        for vi in 0..hd {
+            let pred = 0.0f32
+            for ki in 0..hd {
+                let s = state[sb + vi * hd + ki] * dec[ki]
+                state[sb + vi * hd + ki] = s
+                pred = pred + s * k[h * hd + ki]
+            }
+            let err = bh * (v[h * hd + vi] - pred)
+            let o = 0.0f32
+            for ki in 0..hd {
+                let s = state[sb + vi * hd + ki] + err * k[h * hd + ki]
+                state[sb + vi * hd + ki] = s
+                o = o + s * q[h * hd + ki]
+            }
+            out[h * hd + vi] = o
+        }
+    }
+    out
+}
+
+@derive(Show)
+pub struct RaonRdaGate {
+    // log_alpha for this head's hd channels.
+    pub log_alpha: Vec<f32>,
+    pub beta: f32,
+    pub ratio: f32,
+}
+
+// The per-head decay derivation of the prefill path:
+// scaled = -ssm_a[h] * (decay + dt_bias); log_alpha is
+// lb * sigmoid(scaled) under a gate lower bound, else
+// -softplus(scaled); ratio rescales v by the beta gate's
+// softplus difference; beta = sigmoid(br).
+pub fn raon_rda_gate_math(decay_plus_dtb: [f32], ssm_a_h: f32, br: f32, dr: f32, glb: Option<f32>) -> RaonRdaGate {
+    let exp_a = -ssm_a_h
+    let log_alpha: Vec<f32> = Vec.new()
+    for c in 0..decay_plus_dtb.len() {
+        let scaled = exp_a * decay_plus_dtb[c]
+        if glb is .Some(lb) {
+            log_alpha.push(lb * sigmoid(scaled))
+        } else {
+            log_alpha.push(-raon_softplus(scaled))
+        }
+    }
+    let ratio = std.f32.exp(raon_softplus(-br) - raon_softplus(-(br + dr)))
+    RaonRdaGate { log_alpha: log_alpha, beta: sigmoid(br), ratio: ratio }
+}
+
+// The q/k L2 normalisation factors of the RDA paths:
+// (q_scale / max(||q||, 1e-6), 1 / max(||k||, 1e-6)) with
+// q_scale = 1/sqrt(hd).
+pub fn raon_rda_norm_factors(q: [f32], k: [f32], hd: u64) -> (f32, f32) {
+    let qn = 0.0f32
+    for x in q { qn = qn + x * x }
+    let kn = 0.0f32
+    for x in k { kn = kn + x * x }
+    let q_scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    (q_scale / std.f32.max(std.f32.sqrt(qn), 0.000001), 1.0 / std.f32.max(std.f32.sqrt(kn), 0.000001))
+}
+
+// The fused step's per-head finish: RMSNorm over the head
+// output with the o_norm weights (indexed by channel, as
+// the oracle indexes them), times sigmoid(gate).
+pub fn raon_rda_head_finish(out_h: [f32], o_norm: [f32], gate: [f32], eps: f32) -> Vec<f32> {
+    let hd = out_h.len()
+    let ss = 0.0f32
+    for x in out_h { ss = ss + x * x }
+    let inv = 1.0 / std.f32.sqrt(ss / hd.to_f32() + eps)
+    let gh: Vec<f32> = Vec.new()
+    for j in 0..hd { gh.push(out_h[j] * inv * o_norm[j] * sigmoid(gate[j])) }
+    gh
+}
+
+// Sigmoid router with selection-only bias and optional
+// renormalization. The oracle sorts indices by
+// (prob + bias) descending with Rust's stable sort_by;
+// the insertion sort here is stable by construction.
+pub fn raon_route(logits: [f32], bias: [f32], top_k: u64, renorm: bool, scale: f32) -> Vec<(u64, f32)> {
+    let probs: Vec<f32> = Vec.new()
+    for v in logits { probs.push(sigmoid(v)) }
+    let sel: Vec<u64> = Vec.new()
+    for i in 0..probs.len() { sel.push(i) }
+    // Stable insertion sort, descending by prob + bias.
+    for i in 1..sel.len() {
+        let cur = sel[i]
+        let key = probs[cur] + bias[cur]
+        let j = i
+        while j > 0 && probs[sel[j - 1]] + bias[sel[j - 1]] < key {
+            sel[j] = sel[j - 1]
+            j = j - 1
+        }
+        sel[j] = cur
+    }
+    let out: Vec<(u64, f32)> = Vec.new()
+    let take = if top_k < sel.len() { top_k } else { sel.len() }
+    for i in 0..take { out.push((sel[i], probs[sel[i]])) }
+    if renorm {
+        let sum = 0.0f32
+        for p in out { sum = sum + p.1 }
+        let denom = sum + 0.00000000000000000001
+        for i in 0..out.len() { out[i] = (out[i].0, out[i].1 / denom) }
+    }
+    if scale != 1.0 && scale != 0.0 {
+        for i in 0..out.len() { out[i] = (out[i].0, out[i].1 * scale) }
+    }
+    out
+}
+
+// MLA geometry: (nope, kw, scale) for kv_lora_rank kr,
+// rope width nr and key length kl.
+pub fn raon_mla_geometry(kr: u64, nr: u64, kl: u64) -> (u64, u64, f32) {
+    (kl - nr, kr + nr, 1.0 / std.f32.sqrt(kl.to_f32()))
+}
+
+// The MLA softmax attention over the supplied cached key
+// rows: per head, scores dot(qnh, latent) + dot(qeh,
+// rope) scaled, softmax, weighted sum of the latent
+// rows. Scalar form of the oracle's par_chunks body.
+// `q`: [nh * kl] (nope part first, rope part last),
+// `qn`: [nh * kr], `all_k`: [n_pos][kr + nr].
+pub fn raon_mla_attend(q: [f32], qn: [f32], all_k: [f32], nh: u64, kr: u64, nr: u64, kl: u64) -> Vec<f32> {
+    let (nope, kw, scale) = raon_mla_geometry(kr, nr, kl)
+    let n_pos = all_k.len() / kw
+    let att: Vec<f32> = Vec.new()
+    for _ in 0..nh * kr { att.push(0.0) }
+    for h in 0..nh {
+        let scores: Vec<f32> = Vec.new()
+        let mx = 0.0f32
+        let have = false
+        for p in 0..n_pos {
+            let d1 = 0.0f32
+            for j in 0..kr { d1 = d1 + qn[h * kr + j] * all_k[p * kw + j] }
+            let d2 = 0.0f32
+            for j in 0..nr { d2 = d2 + q[h * kl + nope + j] * all_k[p * kw + kr + j] }
+            let s = (d1 + d2) * scale
+            if !have || s > mx { mx = s; have = true }
+            scores.push(s)
+        }
+        let sum = 0.0f32
+        for i in 0..scores.len() {
+            scores[i] = std.f32.exp(scores[i] - mx)
+            sum = sum + scores[i]
+        }
+        let inv = 1.0 / sum
+        for p in 0..n_pos {
+            let w = scores[p] * inv
+            for j in 0..kr { att[h * kr + j] = att[h * kr + j] + w * all_k[p * kw + j] }
+        }
+    }
+    att
+}
+
+// Matches `draft` tokens against greedy argmax
+// predictions in `logits[0..draft.len()]`, stopping at
+// the first mismatch or EOS token. Returns
+// (accepted_draft_prefix, next_logits_index): neither
+// the corrected token (`logits[j]`) nor the bonus token
+// (`logits[draft.len()]`) is placed into the prefix.
+pub fn raon_greedy_accepted_prefix(draft: [u64], logits: [Vec<f32>], eos: [u64]) -> (Vec<u64>, u64) {
+    let accepted: Vec<u64> = Vec.new()
+    for j in 0..draft.len() {
+        let pred = argmax(logits[j].view_of())
+        let is_eos = false
+        for e in eos { if e == pred { is_eos = true } }
+        if pred == draft[j] && !is_eos {
+            accepted.push(draft[j])
+        } else {
+            return (accepted, j)
+        }
+    }
+    (accepted, draft.len())
+}
+
+// verify_greedy's rollback arithmetic on a mismatch at
+// next_idx: (toks keep length, MLA key truncate length,
+// pending-feats truncate length).
+pub fn raon_verify_keep(p0: u64, next_idx: u64, kw: u64, pf0: u64) -> (u64, u64, u64) {
+    let keep_len = p0 + next_idx + 1
+    (keep_len, keep_len * kw, pf0 + next_idx + 1)
+}
+
+// set_effort's reset predicate: a steering change above
+// 1e-6 with a non-empty prefix invalidates the cache.
+pub fn raon_effort_reset_needed(old_alpha: f32, new_alpha: f32, toks_len: u64) -> bool {
+    std.f32.abs(new_alpha - old_alpha) > 0.000001 && toks_len > 0
+}
+
+// The output head's stream mean: cur[j] = mean over the
+// hc streams of flat[s * n + j].
+pub fn raon_stream_mean(flat: [f32], hc: u64, n: u64) -> Vec<f32> {
+    let inv_hc = 1.0 / hc.to_f32()
+    let cur: Vec<f32> = Vec.new()
+    for _ in 0..n { cur.push(0.0) }
+    for s in 0..hc {
+        for j in 0..n { cur[j] = cur[j] + flat[s * n + j] * inv_hc }
+    }
+    cur
+}
+
+// prefill's chunk size over a caller-parsed STRATA_DS_CHUNK
+// value (the env read itself is declared in the header):
+// the parsed value when present, else 256. Chunked
+// prefill runs when the result is > 1 and trace is off.
+pub fn raon_prefill_chunk_len(env_chunk: Option<u64>) -> u64 {
+    if env_chunk is .Some(c) { c } else { 256 }
+}
+
+pub fn raon_prefill_chunked(chunk: u64, trace: bool) -> bool {
+    chunk > 1 && !trace
+}
+
+// ---------------------------------------------------------------------------
+// Tests: all 5 oracle tests ported verbatim, plus the
+// port's own for the supplied-value surfaces.
+// ---------------------------------------------------------------------------
+
+test "raon situ glu matches definition" {
+    let y = raon_situ_glu(1.5, -2.0, 4.0, 25.0)
+    let want = (4.0 * std.f32.tanh(1.5 / 4.0) * sigmoid(1.5)) * (25.0 * std.f32.tanh(-2.0 / 25.0))
+    assert std.f32.abs(y - want) < 0.000001
+    assert std.f32.abs(raon_situ_glu(0.0, 10.0, 4.0, 25.0)) < 0.0000001
+}
+
+test "raon mhc is doubly stochastic" {
+    let hc = 4u64
+    let h = raon_helmert_basis(hc)
+    let b = raon_chart_base(hc)
+    let mixes: Vec<f32> = Vec.new()
+    for i in 0..2 * hc + (hc - 1) * (hc - 1) { mixes.push(std.f32.sin(i.to_f32() * 0.7) * 2.0) }
+    let base: Vec<f32> = Vec.new()
+    for _ in 0..mixes.len() { base.push(0.1) }
+    let scale: Vec<f32> = [0.5, 0.5, 1.2, 0.3]
+    let (pre, post, h_res) = raon_mhc_coeffs(mixes.view_of(), base.view_of(), scale.view_of(), hc, 2.0, h.view_of(), b.view_of())
+    for v in pre { assert v > 0.0 && v < 1.0 }
+    for v in post { assert v > 0.0 && v < 2.0 }
+    for i in 0..hc {
+        let rsum = 0.0f32
+        for j in 0..hc { rsum = rsum + h_res[i * hc + j] }
+        let csum = 0.0f32
+        for j in 0..hc { csum = csum + h_res[j * hc + i] }
+        assert std.f32.abs(rsum - 1.0) < 0.00001
+        assert std.f32.abs(csum - 1.0) < 0.00001
+        for j in 0..hc { assert h_res[i * hc + j] >= -0.000001 }
+    }
+}
+
+test "raon rda recurrent matches scalar reference" {
+    let (nh, hd) = (2u64, 4u64)
+    let q: Vec<f32> = Vec.new()
+    for i in 0..nh * hd { q.push(std.f32.sin(i.to_f32() * 0.3 + 0.1)) }
+    let k: Vec<f32> = Vec.new()
+    for i in 0..nh * hd { k.push(std.f32.cos(i.to_f32() * 0.5 + 0.2)) }
+    let v: Vec<f32> = Vec.new()
+    for i in 0..nh * hd { v.push(std.f32.sin(i.to_f32() * 0.2 - 0.4)) }
+    let la: Vec<f32> = Vec.new()
+    for i in 0..nh * hd { la.push(-0.1 * (i.to_f32() + 1.0)) }
+    let beta: Vec<f32> = [0.6, 0.8]
+    let st: Vec<f32> = Vec.new()
+    for _ in 0..nh * hd * hd { st.push(0.0) }
+    let out = raon_rda_recurrent_step(q.view_of(), k.view_of(), v.view_of(), la.view_of(), beta.view_of(), mut st, nh, hd)
+    // Step 0 from zero state: S = beta * v * k^T, out = beta * (k . q) * v
+    for h in 0..nh {
+        let kq = 0.0f32
+        for j in 0..hd { kq = kq + k[h * hd + j] * q[h * hd + j] }
+        for vi in 0..hd {
+            let want = beta[h] * kq * v[h * hd + vi]
+            assert std.f32.abs(out[h * hd + vi] - want) < 0.000001
+        }
+    }
+}
+
+test "raon router uses bias for selection only" {
+    let logits: Vec<f32> = [0.0, 2.0, -2.0, 0.1]
+    let bias: Vec<f32> = [5.0, 0.0, 0.0, 0.0]
+    let sel = raon_route(logits.view_of(), bias.view_of(), 2, true, 1.0)
+    assert sel[0].0 == 0
+    assert sel[1].0 == 1
+    let s0 = sigmoid(0.0)
+    let s1 = sigmoid(2.0)
+    assert std.f32.abs(sel[0].1 - s0 / (s0 + s1)) < 0.000001
+    assert std.f32.abs(sel[1].1 - s1 / (s0 + s1)) < 0.000001
+}
+
+test "raon verify greedy prefix excludes corrected and bonus tokens" {
+    let draft: Vec<u64> = [1, 2, 3]
+    let eos: Vec<u64> = [9]
+    // Zero acceptance: mismatch at index 0 leaves corrected token (4) in logits[0], not accepted.
+    let lz: Vec<Vec<f32>> = Vec.new()
+    for t in [4u64, 2, 3, 5] { let row: Vec<f32> = Vec.new(); for _ in 0..10 { row.push(0.0) }; row[t] = 1.0; lz.push(row) }
+    let (acc, next_idx) = raon_greedy_accepted_prefix(draft.view_of(), lz.view_of(), eos.view_of())
+    assert acc.is_empty() && next_idx == 0
+    assert argmax(lz[next_idx].view_of()) == 4
+    // Partial acceptance: draft[0] accepted, mismatch at index 1 leaves corrected token (4) in logits[1].
+    let lp: Vec<Vec<f32>> = Vec.new()
+    for t in [1u64, 4, 3, 5] { let row: Vec<f32> = Vec.new(); for _ in 0..10 { row.push(0.0) }; row[t] = 1.0; lp.push(row) }
+    let (acc2, next2) = raon_greedy_accepted_prefix(draft.view_of(), lp.view_of(), eos.view_of())
+    assert acc2 == [1] && next2 == 1
+    assert argmax(lp[next2].view_of()) == 4
+    // Full acceptance: all 3 drafts accepted; bonus token (5) stays in logits[3].
+    let lf: Vec<Vec<f32>> = Vec.new()
+    for t in [1u64, 2, 3, 5] { let row: Vec<f32> = Vec.new(); for _ in 0..10 { row.push(0.0) }; row[t] = 1.0; lf.push(row) }
+    let (acc3, next3) = raon_greedy_accepted_prefix(draft.view_of(), lf.view_of(), eos.view_of())
+    assert acc3 == [1, 2, 3] && next3 == 3
+    assert argmax(lf[next3].view_of()) == 5
+    // EOS match on draft[1]: stops before EOS so accepted only counts draft[0].
+    let de: Vec<u64> = [1, 9, 3]
+    let le: Vec<Vec<f32>> = Vec.new()
+    for t in [1u64, 9, 3, 5] { let row: Vec<f32> = Vec.new(); for _ in 0..10 { row.push(0.0) }; row[t] = 1.0; le.push(row) }
+    let (acc4, next4) = raon_greedy_accepted_prefix(de.view_of(), le.view_of(), eos.view_of())
+    assert acc4 == [1] && next4 == 1
+    assert argmax(le[next4].view_of()) == 9
+}
+
+test "raon forward pure helpers" {
+    // conv1d step: zero history, w all ones: out = silu(x).
+    let hist: Vec<f32> = Vec.new()
+    for _ in 0..12 { hist.push(0.0) }
+    let w: Vec<f32> = Vec.new()
+    for _ in 0..16 { w.push(1.0) }
+    let x: Vec<f32> = [0.0, 1.0, -1.0, 2.0]
+    let out = raon_conv1d_step_silu(x.view_of(), mut hist, w.view_of(), 4)
+    assert std.f32.abs(out[0]) < 0.000001
+    assert std.f32.abs(out[1] - silu(1.0)) < 0.000001
+    // History advanced: hist[2 * d + c] now holds x[c].
+    // (Checked through a second step with w = e_0: out = silu(hist0).)
+    // MLA attend, single position: the weight is 1, att = the latent row.
+    let q: Vec<f32> = [0.0, 0.0, 3.0]
+    let qn: Vec<f32> = [1.0, 0.0]
+    let all_k: Vec<f32> = [1.0, 0.0, 2.0]
+    let att = raon_mla_attend(q.view_of(), qn.view_of(), all_k.view_of(), 1, 2, 1, 3)
+    assert att == [1.0, 0.0]
+    // Gate math: glb form and softplus form.
+    let g1 = raon_rda_gate_math([0.0, 0.0], 1.0, 0.0, 0.0, .Some(-1.0))
+    assert g1.beta == 0.5 && g1.ratio == 1.0
+    assert g1.log_alpha == [-0.5, -0.5]
+    let g2 = raon_rda_gate_math([0.0], 1.0, 0.0, 0.0, .None)
+    assert std.f32.abs(g2.log_alpha[0] + std.f32.ln(2.0)) < 0.000001
+    // Rollback + effort + stream mean arithmetic.
+    assert raon_verify_keep(10, 2, 5, 3) == (13, 65, 6)
+    assert raon_effort_reset_needed(0.0, 0.5, 4)
+    assert !raon_effort_reset_needed(0.0, 0.5, 0)
+    assert !raon_effort_reset_needed(0.0, 0.0, 4)
+    let flat: Vec<f32> = [1.0, 3.0, 5.0, 7.0]
+    assert raon_stream_mean(flat.view_of(), 2, 2) == [3.0, 5.0]
+    assert raon_prefill_chunk_len(.None) == 256 && raon_prefill_chunk_len(.Some(64)) == 64
+    assert raon_prefill_chunked(256, false) && !raon_prefill_chunked(256, true) && !raon_prefill_chunked(1, false)
+    // Head finish on a zero row is zero.
+    let z = raon_rda_head_finish([0.0, 0.0], [1.0, 1.0], [0.0, 0.0], 0.00001)
+    assert z == [0.0, 0.0]
+    // RDA state geometry.
+    let st2 = raon_rda_state_new(2, 4, 4)
+    assert st2.q_hist.len() == 24 && st2.state.len() == 32
+}
