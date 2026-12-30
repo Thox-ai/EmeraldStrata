@@ -1,0 +1,155 @@
+// Port of src/vision/deepseek.rs (179 lines) - the DeepSeek41V size
+// fit, token count and channel-first unfold.
+//
+// Ported completely: tokens, size (min-pixels upscale, patch align,
+// token-limit fit incl. both degenerate branches), unfold, and the
+// preprocess LAYOUT over a supplied scaled image (centre paste into
+// the 127-filled canvas, then img_from_u8 with the config's mean/std).
+//
+// NOT PORTED, declared: the CatmullRom resize inside preprocess (the
+// image crate's filter; the scaled image arrives supplied at the
+// fit() dimensions the port computes), and encode entire (ClipModel
+// tensor execution: patch embedding, RoPE attention blocks, the
+// aligner linears and the sentinel rows).
+
+namespace emeraldstrata
+
+// f64 round, ties to even (Rust f64::round_ties_even).
+pub fn vds_rte(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    let d = x - f
+    if d < 0.5 { return f }
+    if d > 0.5 { return f + 1.0 }
+    if f % 2.0 == 0.0 { f } else { f + 1.0 }
+}
+
+pub fn vds_tokens(w: u64, h: u64, cell: u64) -> u64 {
+    2 + (h + cell - 1) / cell * ((w + cell - 1) / cell + 1)
+}
+
+pub fn vds_size(c: ClipConfig, w: u64, h: u64) -> (u64, u64) fails { ClipError } {
+    let p = c.patch_size
+    let cell = clip_merge_align(c)
+    if w == 0 || h == 0 || cell == 0 {
+        fail .Msg { msg: "invalid DeepSeek image or patch dimensions" }
+    }
+    let limit = c.image_max_pixels / (cell * cell)
+    if limit < 4 {
+        fail .Msg { msg: "DeepSeek images need at least four tokens" }
+    }
+    let scale = std.f64.max(std.f64.sqrt(c.image_min_pixels.to_f64() / (w.to_f64() * h.to_f64())), 1.0)
+    let sw = (w.to_f64() * scale).to_u64()
+    let sh = (h.to_f64() * scale).to_u64()
+    let aw = (sw + p - 1) / p * p
+    let ah = (sh + p - 1) / p * p
+    if vds_tokens(aw, ah, cell) <= limit { return (aw, ah) }
+    let r = sh.to_f64() / sw.to_f64()
+    let x = std.f64.sqrt((limit - 2).to_f64() / r + 0.25) - 0.5
+    let y = x * r
+    if x < 1.0 { return (cell, (limit - 2) / 2 * cell) }
+    if y < 1.0 { return ((limit - 3) * cell, cell) }
+    let shrink = std.f64.min(x.floor() * cell.to_f64() / sw.to_f64(), y.floor() * cell.to_f64() / sh.to_f64())
+    let fw = (sw.to_f64() * shrink / p.to_f64()).floor().to_u64() * p
+    let fh = (sh.to_f64() * shrink / p.to_f64()).floor().to_u64() * p
+    (fw, fh)
+}
+
+// The preprocess layout over the supplied CatmullRom-scaled image
+// (which has the vds_preprocess_fit dimensions for this input).
+pub fn vds_preprocess_fit(c: ClipConfig, iw: u64, ih: u64) -> (u64, u64, u64, u64) fails { ClipError } {
+    let (w, h) = vds_size(c, iw, ih)?
+    let ratio = std.f64.min(w.to_f64() / iw.to_f64(), h.to_f64() / ih.to_f64())
+    let sw = if vds_rte(iw.to_f64() * ratio).to_u64() < 1 { 1 } else { vds_rte(iw.to_f64() * ratio).to_u64() }
+    let sh = if vds_rte(ih.to_f64() * ratio).to_u64() < 1 { 1 } else { vds_rte(ih.to_f64() * ratio).to_u64() }
+    (w, h, sw, sh)
+}
+
+pub fn vds_preprocess(c: ClipConfig, iw: u64, ih: u64, scaled: VisRgb) -> PreprocessedImage fails { ClipError } {
+    let (w, h, sw, sh) = vds_preprocess_fit(c, iw, ih)?
+    let cx = vds_rte((w - sw).to_f64() * 0.5).to_u64()
+    let cy = vds_rte((h - sh).to_f64() * 0.5).to_u64()
+    let pixels: Vec<u8> = Vec.filled(w * h * 3, 127)
+    let spx = scaled.px.view_of()
+    for i in 0..sh {
+        let start = ((i + cy) * w + cx) * 3
+        for j in 0..sw * 3 { pixels[start + j] = spx[i * sw * 3 + j] }
+    }
+    let img = try { img_from_u8(w, h, pixels.view_of(), c.image_mean.clone(), c.image_std.clone())? } catch { e => fail .Msg { msg: img_err_text(e) } }
+    img
+}
+
+pub fn vds_unfold(x: [f32], w: u64, h: u64, d: u64, m: u64) -> Vec<f32> {
+    let nx = (w + m - 1) / m
+    let out: Vec<f32> = Vec.filled(nx * ((h + m - 1) / m) * d * m * m, 0.0)
+    for y in 0..h {
+        for col in 0..w {
+            let at = (y / m * nx + col / m) * d * m * m + (y % m) * m + col % m
+            for k in 0..d {
+                out[at + k * m * m] = x[(y * w + col) * d + k]
+            }
+        }
+    }
+    out
+}
+
+// ---- tests ----
+
+priv fn vds_err_is(e: ClipError, want: str) -> bool {
+    if e is .Msg { msg } { return msg == want }
+    false
+}
+
+priv fn vds_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.000001 }
+
+priv fn vds_test_cfg(min_px: u64, max_px: u64) -> ClipConfig {
+    let mean: Vec<f32> = Vec.new()
+    mean.push(0.0); mean.push(0.0); mean.push(0.0)
+    let stdv: Vec<f32> = Vec.new()
+    stdv.push(1.0); stdv.push(1.0); stdv.push(1.0)
+    ClipConfig {
+        kind: .DeepSeek41V, ffn: .Gelu, norm_rms: true, merge: .Unfold, rope_theta: 10000.0,
+        arch: "deepseek4_1_v", projector_type: "deepseek41v",
+        n_embd: 64, n_head: 4, n_head_kv: 4, d_head: 16, n_layer: 1, n_ff: 128,
+        image_size: 0, patch_size: 14, n_merge: 2, eps: 0.00001, projection_dim: 32,
+        image_mean: mean, image_std: stdv, use_gelu: false,
+        image_min_pixels: min_px, image_max_pixels: max_px, deepstack: Vec.new(),
+    }
+}
+
+test "vds unfold pads right and bottom" {
+    // Ported verbatim from the oracle's
+    // channel_first_unfold_pads_right_and_bottom.
+    let x: Vec<f32> = Vec.new()
+    for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] { x.push(v) }
+    let want: Vec<f32> = Vec.new()
+    for v in [1.0f32, 3.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0] { want.push(v) }
+    assert vds_unfold(x.view_of(), 3, 1, 2, 2) == want
+    assert vds_tokens(56, 70, 42) == 8
+}
+
+test "vds size fits aligns and shrinks" {
+    let c = vds_test_cfg(0, 200704)
+    assert vds_size(c, 100, 50)? == (112, 56)
+    let c2 = vds_test_cfg(0, 51744)
+    assert vds_size(c2, 1024, 512)? == (280, 140)
+    let c3 = vds_test_cfg(40000, 784000)
+    assert vds_size(c3, 100, 100)? == (210, 210)
+    let c4 = vds_test_cfg(0, 7840)
+    assert vds_size(c4, 100, 10000)? == (28, 112)
+    let bad = try { vds_size(vds_test_cfg(0, 100), 10, 10)?; false } catch { e => vds_err_is(e, "DeepSeek images need at least four tokens") }
+    assert bad
+}
+
+test "vds preprocess pastes the scaled image centred on grey" {
+    let c = vds_test_cfg(0, 3136)
+    let (w, h, sw, sh) = vds_preprocess_fit(c, 56, 28)?
+    assert (w, h, sw, sh) == (28, 28, 28, 14)
+    let spx: Vec<u8> = Vec.filled(28 * 14 * 3, 200)
+    let scaled = VisRgb { width: 28, height: 14, px: spx }
+    let img = vds_preprocess(c, 56, 28, scaled)?
+    assert img.width == 28 && img.height == 28
+    assert vds_near(img.rgb[0], 127.0 / 255.0)
+    assert vds_near(img.rgb[(7 * 28) * 3], 200.0 / 255.0)
+    assert vds_near(img.rgb[(20 * 28 + 27) * 3 + 2], 200.0 / 255.0)
+    assert vds_near(img.rgb[(21 * 28) * 3], 127.0 / 255.0)
+}
