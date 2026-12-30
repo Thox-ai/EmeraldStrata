@@ -1,0 +1,625 @@
+// EmeraldStrata — emerald/src/vulkan_caps.emerald
+//
+// Emerald (Blood-syntax) port of the PURE capability/feature
+// surface of upstream RustingStrata src/vulkan/mod.rs (6,087
+// lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 9): from the Vulkan entry module, ONLY
+// the pure capability/feature surface is ported — predicates
+// over supplied device properties, version/feature constants,
+// and the kernel tables as data:
+//   - The SPV kernel name tables: VK_SPV_NAMES (the 135
+//     committed shader names of the SPV table, verbatim) and
+//     VK_SPV_NOFP64_NAMES (the 20 NO_FP64 variants), with
+//     vk_spv_names / vk_spv_nofp64_names / vk_spv_has. The
+//     shader BYTES are not ported (device binaries; the
+//     spv_smem port takes them as a parameter).
+//   - The memory-type preference lists as flag words
+//     (VK_DEVICE_FLAGS / VK_HOST_FLAGS / VK_BAR_FLAGS /
+//     VK_BAR_AMD_FLAGS; flags: 1 device-local, 2 host-visible,
+//     4 host-coherent, 8 host-cached, 0x40/0x80 the AMD
+//     device-coherent bits) and the FP8 feature constants.
+//   - vk_supported_subgroup, vk_buffer_size, vk_compute_family
+//     (queue flags as words: 1 graphics, 2 compute,
+//     4 transfer).
+//   - The adaptive prefill-attention arithmetic:
+//     vk_adaptive_on, VkAttnShape + vk_shape_rate /
+//     vk_record_rate, vk_attn_target_ms, vk_attn_budget,
+//     vk_probe_queries, vk_qsa_gather_min, vk_topk_spec,
+//     vk_flush_span.
+//   - The memory placement predicates over supplied property
+//     tables: vk_mem_type_ok, vk_igpu_heaps,
+//     vk_device_local_heaps, vk_fallback_used_bytes, and
+//     vk_evicted_vram_in (the /proc fdinfo text arrives as
+//     supplied strings; the per-client dedup and KiB
+//     arithmetic are the oracle's).
+//   - vk_delta_spec / vk_delta_cfg (the deltanet
+//     specialization arithmetic over supplied device fields;
+//     None where the oracle errors) and vk_gemv_cols (with
+//     its error message as a separate function).
+//
+// NOT PORTED (declared, never faked): everything in
+// src/vulkan/mod.rs that talks to a device — instance/device
+// creation, the features() chain building, pipeline creation
+// and dispatch, buffer allocation and copies, the SPV byte
+// arrays themselves, iq_tables' device upload form, DRM sysfs
+// reads (vk_evicted_vram_in's file-walking caller), and the
+// Vk struct with its Backend implementation. The oracle's
+// device-bound tests (the vulkan_* match tests) stay
+// unported with that half. No GPU exists on the build host;
+// no device execution is claimed.
+
+namespace emeraldstrata
+
+pub const VK_STAGING: u64 = 67108864
+pub const VK_SUBMIT_BYTES: u64 = 4194304
+pub const VK_SPLIT_WG: u64 = 448
+pub const VK_SPLIT_SCR: u64 = 7340032
+pub const VK_XQ: u64 = 4194304
+pub const VK_SPARSE_ALIGN: u64 = 65536
+
+/// FP8 feature-structure type constants (the oracle's
+/// F8_FEATURES / F8_E4M3 / F8_E5M2).
+pub const VK_F8_FEATURES: i32 = 1000567000
+pub const VK_F8_E4M3: i32 = 1000491002
+pub const VK_F8_E5M2: i32 = 1000491003
+
+/// Memory types to allocate from, in order of preference
+/// (the oracle's DEVICE / HOST / BAR / BAR_AMD flag lists).
+pub fn vk_device_flags() -> Vec<u32> { [1] }
+pub fn vk_host_flags() -> Vec<u32> { [14, 6] }
+pub fn vk_bar_flags() -> Vec<u32> { [7, 14, 6] }
+pub fn vk_bar_amd_flags() -> Vec<u32> { [199, 198, 7, 14, 6] }
+
+/// The committed SPIR-V kernel names (the SPV table's names).
+pub fn vk_spv_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for n in VK_SPV_NAMES { v.push(n.clone()) }
+    v
+}
+
+/// The NO_FP64 variant kernel names.
+pub fn vk_spv_nofp64_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for n in VK_SPV_NOFP64_NAMES { v.push(n.clone()) }
+    v
+}
+
+/// Whether a kernel name is in either SPV table.
+pub fn vk_spv_has(name: str) -> bool {
+    for n in VK_SPV_NAMES { if n == name { return true } }
+    for n in VK_SPV_NOFP64_NAMES { if n == name { return true } }
+    false
+}
+
+/// Whether the device can run the kernels' subgroup size:
+/// an explicit 32 in range when sizes are requestable, or a
+/// fixed size equal to the default (32 or 64).
+pub fn vk_supported_subgroup(min: u32, max: u32, default: u32, request: bool) -> bool {
+    (request && min <= 32 && 32 <= max)
+        || (min == max && min == default && (default == 32 || default == 64))
+}
+
+/// A buffer's size in words: at least one word, rounded up.
+pub fn vk_buffer_size(bytes: u64) -> u64 {
+    let b = if bytes > 1 { bytes } else { 1 }
+    (b + 3) / 4 * 4
+}
+
+/// The queue family of the asked kind (gfx = graphics wanted
+/// or not): the first family with compute and the asked
+/// graphics bit, else the first with compute. `flags` are the
+/// families' queue flag words (1 graphics, 2 compute).
+pub fn vk_compute_family(flags: [u32], gfx: bool) -> Option<u64> {
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if (f & 2) != 0 && ((f & 1) != 0) == gfx { return .Some(i) }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < flags.len() {
+        if (flags[j] & 2) != 0 { return .Some(j) }
+        j = j + 1
+    }
+    .None
+}
+
+/// Adaptive prefill-attention slice sizing: on only for the
+/// exact value "1" (supplied).
+pub fn vk_adaptive_on(raw: Option<str>) -> bool {
+    match raw {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+/// The attention shape that keys a measured rate.
+@derive(Copy, Eq, Show)
+pub struct VkAttnShape {
+    pub hd: u64,
+    pub nh: u64,
+    pub nkv: u64,
+    pub qsa: bool,
+}
+
+/// The measured pair rate for one shape; 0 = not probed yet.
+pub fn vk_shape_rate(rates: [(VkAttnShape, u64)], hd: u64, nh: u64, nkv: u64, qsa: bool) -> u64 {
+    for e in rates {
+        if e.0.hd == hd && e.0.nh == nh && e.0.nkv == nkv && e.0.qsa == qsa { return e.1 }
+    }
+    0
+}
+
+/// Record a measured rate, replacing any earlier one for the
+/// same shape (the oracle's record_rate over its Vec).
+pub fn vk_record_rate(move rates: Vec<(VkAttnShape, u64)>, shape: VkAttnShape, rate: u64) -> Vec<(VkAttnShape, u64)> {
+    let i: u64 = 0
+    while i < rates.len() {
+        if rates[i].0 == shape {
+            rates[i] = (shape, rate)
+            return rates
+        }
+        i = i + 1
+    }
+    rates.push((shape, rate))
+    rates
+}
+
+/// STRATA_VK_ATTN_TARGET_MS over a supplied value:
+/// unparseable or zero stays at the 1000 default.
+pub fn vk_attn_target_ms(raw: Option<str>) -> u64 {
+    match raw {
+        .Some(v) => match cu_parse_usize(v) {
+            .Some(ms) => if ms > 0 { ms } else { 1000 },
+            .None => 1000,
+        },
+        .None => 1000,
+    }
+}
+
+/// Slice budget: the manual override always wins (0 = slicing
+/// off), else target_ms of the measured rate, else the default.
+pub fn vk_attn_budget(over: Option<u64>, rate: u64, adaptive: bool, default: u64, target_ms: u64) -> u64 {
+    match over {
+        .Some(b) => return b,
+        .None => {}
+    }
+    if adaptive && rate > 0 { return std.u64.saturating_mul(rate, target_ms) / 1000 }
+    default
+}
+
+/// Probe size in queries: default/8 pairs at the current
+/// depth, clamped to [1, t].
+pub fn vk_probe_queries(default: u64, pos: u64, t: u64) -> u64 {
+    let depth = std.u64.saturating_add(pos, t)
+    let v = (default / 8) / (if depth > 1 { depth } else { 1 })
+    if v < 1 { 1 } else if v > t { t } else { v }
+}
+
+/// Vulkan's QSA gather threshold over a supplied value: a
+/// positive explicit position, and a cache the gather reads.
+pub fn vk_qsa_gather_min(value: Option<str>, has: bool) -> Option<u64> {
+    if !has { return .None }
+    match value {
+        .Some(v) => match cu_parse_usize(cu_trim(v)) {
+            .Some(n) => if n > 0 { .Some(n) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Specialization of the router top-k kernels: 8 up to 256
+/// experts, nothing above.
+pub fn vk_topk_spec(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.new()
+    if n <= 256 { v.push(0); v.push(8) }
+    v
+}
+
+/// GPU span of a flush in timestamp ticks; 0 for a flush with
+/// no dispatches.
+pub fn vk_flush_span(t: [u64], n: u64) -> u64 {
+    if n == 0 || t.len() < 2 * n { return 0 }
+    std.u64.saturating_sub(t[2 * n - 1], t[0])
+}
+
+priv fn vk_flags_ok(f: u32, want: u32) -> bool {
+    (f & want) == want && (f & 192) & (want & 192) == (f & 192)
+}
+
+/// Does memory type `f` serve an allocation wanted for
+/// `want`? Uncached (0xc0) memory only when asked for; on a
+/// discrete GPU a device-local type serves no host allocation,
+/// on a UMA iGPU it does.
+pub fn vk_mem_type_ok(f: u32, want: u32, igpu: bool) -> bool {
+    vk_flags_ok(f, want) && (igpu || (f & 1) == 0 || (want & 1) != 0)
+}
+
+/// One memory type of a supplied property table.
+@derive(Copy, Eq, Show)
+pub struct VkMemType {
+    pub flags: u32,
+    pub heap: u64,
+}
+
+/// One memory heap of a supplied property table.
+@derive(Copy, Eq, Show)
+pub struct VkHeap {
+    pub flags: u32,
+    pub size: u64,
+}
+
+/// Unique heap indices usable by DEVICE or HOST allocations
+/// on an integrated GPU (excluding the 0xc0 uncached flags).
+pub fn vk_igpu_heaps(types: [VkMemType], heap_count: u64) -> Vec<u64> {
+    let heaps: Vec<u64> = Vec.new()
+    for mt in types {
+        let h = mt.heap
+        if h >= heap_count { continue }
+        let ok = false
+        for w in vk_device_flags() { if vk_flags_ok(mt.flags, w) { ok = true } }
+        for w in vk_host_flags() { if vk_flags_ok(mt.flags, w) { ok = true } }
+        if ok && !heaps.contains(h) { heaps.push(h) }
+    }
+    heaps
+}
+
+/// The device-local heaps of a discrete GPU: the first always
+/// counts; a later one only above 256 MiB (the BAR window).
+pub fn vk_device_local_heaps(heaps: [VkHeap]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < heaps.len() {
+        let mh = heaps[i]
+        if (mh.flags & 1) != 0 && (v.len() == 0 || mh.size > 268435456) { v.push(i) }
+        i = i + 1
+    }
+    v
+}
+
+/// One live buffer's byte count and selected heap.
+@derive(Copy, Eq, Show)
+pub struct VkBufHeap {
+    pub bytes: u64,
+    pub heap: u64,
+}
+
+/// Sum bytes of live buffers whose heap belongs to `heaps`
+/// (saturating, as the oracle folds).
+pub fn vk_fallback_used_bytes(bufs: [VkBufHeap], heaps: [u64]) -> u64 {
+    let total: u64 = 0
+    for b in bufs {
+        let in_heaps = false
+        for h in heaps { if h == b.heap { in_heaps = true } }
+        if in_heaps { total = std.u64.saturating_add(total, b.bytes) }
+    }
+    total
+}
+
+priv fn vk_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s[i..i + 1] == "\n" {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n { out.push(s[start..n].clone()) }
+    out
+}
+
+priv fn vk_field(s: str, key: str) -> Option<str> {
+    for line in vk_lines(s) {
+        if line.starts_with(key) { return .Some(cu_trim(line[key.len()..line.len()]).clone()) }
+    }
+    .None
+}
+
+priv fn vk_kib(s: str, key: str) -> Option<u64> {
+    match vk_field(s, key) {
+        .Some(v) => {
+            if v.ends_with("KiB") {
+                return cu_parse_usize(cu_trim(v[0..v.len() - 3]))
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// The bytes of this process's VRAM buffers the amdgpu driver
+/// keeps in system memory, once per DRM client, over supplied
+/// fdinfo texts (the oracle's evicted_vram_in).
+pub fn vk_evicted_vram_in(fdinfos: [str]) -> Option<u64> {
+    let seen: Vec<str> = Vec.new()
+    let sum: Option<u64> = .None
+    for s in fdinfos {
+        let id = vk_field(s, "drm-client-id:")
+        let want = vk_kib(s, "amd-requested-vram:")
+        let has = vk_kib(s, "drm-resident-vram:")
+        if id is .Some(idv) {
+            if want is .Some(w) {
+                if has is .Some(h) {
+                    let ev = vk_kib(s, "amd-evicted-vram:") ?? 0
+                    let out = if w > h { w - h } else { 0 }
+                    let out2 = if out > ev { out } else { ev }
+                    if !seen.contains(idv) {
+                        seen.push(idv.clone())
+                        sum = .Some((sum ?? 0) + (out2 << 10))
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// The deltanet specialization (the oracle's delta_spec over
+/// supplied device fields).
+pub fn vk_delta_spec(snap_stride: u64, nc: u32, sgs: u32, strided: bool) -> Vec<u32> {
+    let v: Vec<u32> = Vec.new()
+    if nc != 4 || sgs != 32 {
+        v.push(0)
+        v.push((if snap_stride > 1 { snap_stride } else { 1 }).to_u32())
+        v.push(nc)
+        v.push(sgs)
+        return v
+    }
+    if strided && snap_stride > 1 {
+        v.push(0)
+        v.push(snap_stride.to_u32())
+    }
+    v
+}
+
+/// The deltanet shape configuration (the oracle's delta_cfg
+/// over supplied device fields; None where the oracle errors
+/// — and for the rows == 0 corner the oracle's division would
+/// trap on, declared in the header of the phase record).
+@derive(Copy, Eq, Show)
+pub struct VkDeltaCfg {
+    pub nc: u32,
+    pub sgs: u32,
+    pub rows: u64,
+}
+
+pub fn vk_delta_cfg(dk: u64, dv: u64, delta_nc: u32, delta_sg: u32) -> Option<VkDeltaCfg> {
+    let nc = delta_nc
+    let denom = 4 * nc.to_u64()
+    let l = dk / (if denom > 1 { denom } else { 1 })
+    let dk_ok = dk == 32 || dk == 64 || dk == 128 || dk == 256
+    if !dk_ok || l < 2 || l > 32 { return .None }
+    let sgs: u32 = if delta_sg.to_u64() < l { 32 } else { delta_sg }
+    let rows = 32 * 128 * nc.to_u64() / 32 / (if dk > 1 { dk } else { 1 })
+    if rows == 0 { return .None }
+    if dv % (sgs.to_u64() / l) != 0 || dv % rows != 0 { return .None }
+    .Some(VkDeltaCfg { nc: nc, sgs: sgs, rows: rows })
+}
+
+/// GEMV column count: a multiple of 32 and of the type's
+/// block (llama numerics: whole 256 super-blocks). None where
+/// the oracle errors.
+pub fn vk_gemv_cols(llama: u32, ty: GgmlType, cols: u64) -> Option<u64> {
+    let b = if llama != 0 { 256 } else { let e = ggml_block_elems(ty); if e > 32 { e } else { 32 } }
+    if cols % b != 0 { return .None }
+    .Some(cols)
+}
+
+/// The oracle's gemv_cols error message for the failing case.
+pub fn vk_gemv_cols_error(llama: u32, ty: GgmlType, cols: u64) -> str {
+    let b = if llama != 0 { 256 } else { let e = ggml_block_elems(ty); if e > 32 { e } else { 32 } }
+    let out = ggml_name(ty)
+    out.push(" tensor with ")
+    out.push(std.text.show(cols))
+    out.push(" columns: GEMV needs a multiple of ")
+    out.push(std.text.show(b))
+    out
+}
+
+/// The SPV kernel names (135, verbatim from the oracle's SPV
+/// table; the byte arrays themselves are not ported).
+pub const VK_SPV_NAMES: [str; 135] = [
+    "add", "argmax_rows", "attn_decode", "attn_decode_llama", "attn_merge", "attn_prefill_64",
+    "attn_prefill_dp", "attn_prefill_llama", "attn_prefill_tile", "attn_prefill_tile_dot", "attn_prefill_128", "attn_prefill_256",
+    "attn_prefill_gather", "conv_silu", "conv_seq", "conv_state", "cvec_apply", "deltanet",
+    "deltanet_chunk", "dequant", "dflash2_conv", "dspark_attn", "dspark_markov", "dspark_mix_norm",
+    "gemm_f", "gemm_f_dp", "gemm_f_r2", "gemm_fs", "gemmi", "gemmi_16",
+    "gemmi_dp", "gemmi_r2", "gemmi_mm", "gemmi_r", "gemmi_rt", "coop_layout",
+    "gemm_f_mm", "gemmi_s", "gemm_red", "gemmi_s_16", "gemmi_s2", "gemmi_s2_16",
+    "gemv_f", "gemv_q", "hadamard", "hc_mix", "hc_mix_q", "hc_up_mix_q",
+    "hc_silu", "hc_write", "hc_write_norm", "ink_attn", "ink_attn_merge", "ink_attn_prefill",
+    "ink_attn_prefill_tile", "ink_attn_verify", "ink_attn_verify_1p", "ink_attn_verify_merge", "attn_sel", "vit_attn",
+    "vit_attn_cm", "vit_norm", "vit_bias", "vit_rope", "ink_clip", "ink_commit_verify",
+    "ink_conv", "ink_conv_batch", "ink_conv_clip_kv", "ink_conv_fused", "ink_ctrl_gate", "ink_ctrl_out",
+    "ink_ffn_sum", "ink_mix", "ink_mix_norm_q", "ink_route", "ink_route_compact", "kv_store",
+    "l2_norm", "moe_combine", "moe_down_combine", "moe_combine_seq", "moe_gemv_f", "moe_gemv_q",
+    "moe_gemv_q8", "moe_gemv_iq8", "moe_route", "norm_gate", "ple_conv", "ple_gate",
+    "quant_q8", "quant_xq", "qsa_pool", "qsa_score", "qsa_select", "rms_norm",
+    "rope_neox", "router_topk", "ssm_gates", "situ", "situ_q", "softcap",
+    "swiglu", "hy4_attn", "geglu", "gather_mul", "wsum", "add_scale",
+    "swiglu_clamp", "relu_sqr", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_gram",
+    "nemo_gdp_ring", "nemo_gdp_norm", "nemo_read", "nemo_write", "nemo_kv", "nemo_kv_rows",
+    "nemo_attn", "nemo_scores", "idx_scores_cm", "nemo_select", "nemo_attend", "nemo_attn_chunk",
+    "attn_sel_wide", "attn_sel_cm", "swiglu_q", "topk_rows", "quant_f8", "moe_f8",
+    "moe_f8_256", "gemm_h_bf16", "gemm_h_mxfp8",
+]
+
+/// The NO_FP64 variant kernel names (20, verbatim).
+pub const VK_SPV_NOFP64_NAMES: [str; 20] = [
+    "attn_merge", "dspark_mix_norm", "ink_attn_verify_1p", "ink_attn_verify_merge", "hc_mix_q", "hc_up_mix_q",
+    "hc_write_norm", "ink_clip", "ink_conv_clip_kv", "ink_mix_norm_q", "kv_store", "norm_gate",
+    "qsa_pool", "quant_q8", "quant_xq", "rms_norm", "rope_neox", "situ_q",
+    "swiglu_q", "vit_rope",
+]
+
+test "vk subgroup and buffer size" {
+    // The oracle's fixed_subgroup_without_size_requests.
+    assert vk_supported_subgroup(32, 32, 32, false)
+    assert vk_supported_subgroup(64, 64, 64, false)
+    assert !vk_supported_subgroup(32, 32, 64, false)
+    assert !vk_supported_subgroup(16, 16, 16, false)
+    assert !vk_supported_subgroup(16, 64, 32, false)
+    assert vk_supported_subgroup(16, 64, 16, true)
+    // The oracle's buffer_size_covers_partial_words.
+    for n in 0..5 { assert vk_buffer_size(n) == 4 }
+    for n in 5..9 { assert vk_buffer_size(n) == 8 }
+    assert vk_buffer_size(4294967297) == 4294967300
+}
+
+test "vk compute family" {
+    // The oracle's compute_family_takes_the_asked_kind
+    // (flags: both = 3, compute = 2, copy = 4).
+    assert vk_compute_family([3, 4, 2], true) == .Some(0)
+    assert vk_compute_family([3, 4, 2], false) == .Some(2)
+    assert vk_compute_family([2, 3], true) == .Some(1)
+    assert vk_compute_family([2, 3], false) == .Some(0)
+    assert vk_compute_family([4, 2], true) == .Some(1)
+    assert vk_compute_family([4, 3], false) == .Some(1)
+    assert vk_compute_family([4], true) == .None
+}
+
+test "vk memory placement predicates" {
+    // The oracle's mem_type_ok Intel UMA cases (HOST[0] = 14,
+    // HOST[1] = 6, DEVICE[0] = 1).
+    assert !vk_mem_type_ok(1, 14, true)
+    assert !vk_mem_type_ok(7, 14, true)
+    assert vk_mem_type_ok(15, 14, true)
+    assert vk_mem_type_ok(7, 6, true)
+    assert vk_mem_type_ok(1, 1, true)
+    assert !vk_mem_type_ok(15, 14, false)
+    assert vk_mem_type_ok(14, 14, false)
+    // The oracle's igpu_heaps case: VRAM carveout + GTT, the
+    // 0xc6 uncached type excluded, duplicates collapsed.
+    let types = [
+        VkMemType { flags: 1, heap: 0 },
+        VkMemType { flags: 7, heap: 0 },
+        VkMemType { flags: 14, heap: 1 },
+        VkMemType { flags: 198, heap: 2 },
+        VkMemType { flags: 6, heap: 1 },
+    ]
+    assert vk_igpu_heaps(types, 3) == [0, 1]
+    // The oracle's three device_local_heaps cases.
+    assert vk_device_local_heaps([VkHeap { flags: 1, size: 25769803776 }, VkHeap { flags: 0, size: 4294967296 }, VkHeap { flags: 1, size: 8589934592 }]) == [0, 2]
+    assert vk_device_local_heaps([VkHeap { flags: 1, size: 25769803776 }, VkHeap { flags: 0, size: 4294967296 }]) == [0]
+    assert vk_device_local_heaps([VkHeap { flags: 1, size: 12884901888 }, VkHeap { flags: 0, size: 17179869184 }, VkHeap { flags: 1, size: 257949696 }]) == [0]
+    // Fallback accounting over supplied buffers.
+    let bufs = [VkBufHeap { bytes: 100, heap: 0 }, VkBufHeap { bytes: 50, heap: 1 }, VkBufHeap { bytes: 25, heap: 0 }]
+    assert vk_fallback_used_bytes(bufs, [0]) == 125
+    assert vk_fallback_used_bytes(bufs, [0, 1]) == 175
+    assert vk_fallback_used_bytes(bufs, [2]) == 0
+}
+
+test "vk evicted vram sums each client once" {
+    // The oracle's evicted_vram_sums_each_drm_client_once.
+    let f7 = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-resident-vram:\t4096 KiB\namd-evicted-vram:\t0 KiB\namd-requested-vram:\t5120 KiB\n"
+    let f9 = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-resident-vram:\t2048 KiB\namd-evicted-vram:\t0 KiB\namd-requested-vram:\t4096 KiB\n"
+    let f11 = "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t11\ndrm-resident-vram:\t4096 KiB\namd-evicted-vram:\t0 KiB\namd-requested-vram:\t4096 KiB\n"
+    let files = [f7.clone(), f7, f9, f11, "pos:\t0\nflags:\t02\n"]
+    assert vk_evicted_vram_in(files) == .Some(3145728)
+    assert vk_evicted_vram_in(["pos:\t0\n"]) == .None
+}
+
+test "vk adaptive attention arithmetic" {
+    // The oracle's attn_budget / target / adaptive cases.
+    assert vk_attn_budget(.Some(0), 1073741824, true, 33554432, 750) == 0
+    assert vk_attn_budget(.Some(123), 1073741824, true, 33554432, 750) == 123
+    assert vk_attn_budget(.None, 4000000, true, 33554432, 750) == 3000000
+    assert vk_attn_budget(.None, 4000000, true, 33554432, 1500) == 6000000
+    assert vk_attn_budget(.None, 0, true, 33554432, 750) == 33554432
+    assert vk_attn_budget(.None, 4000000, false, 33554432, 750) == 33554432
+    assert vk_attn_target_ms(.None) == 1000
+    assert vk_attn_target_ms(.Some("1500")) == 1500
+    assert vk_attn_target_ms(.Some("0")) == 1000
+    assert vk_attn_target_ms(.Some("x")) == 1000
+    assert !vk_adaptive_on(.None)
+    assert vk_adaptive_on(.Some("1"))
+    assert !vk_adaptive_on(.Some("0"))
+    assert !vk_adaptive_on(.Some("true"))
+    // The oracle's measured_rates_are_keyed_per_attention_shape.
+    let s = VkAttnShape { hd: 128, nh: 32, nkv: 8, qsa: false }
+    let rates: Vec<(VkAttnShape, u64)> = Vec.new()
+    assert vk_shape_rate(rates, 128, 32, 8, false) == 0
+    let rates2 = vk_record_rate(rates, s, 161805383)
+    assert vk_shape_rate(rates2, 128, 32, 8, false) == 161805383
+    assert vk_shape_rate(rates2, 256, 32, 8, false) == 0
+    assert vk_shape_rate(rates2, 128, 64, 8, false) == 0
+    assert vk_shape_rate(rates2, 128, 32, 4, false) == 0
+    assert vk_shape_rate(rates2, 128, 32, 8, true) == 0
+    let rates3 = vk_record_rate(rates2, s, 160000000)
+    assert vk_shape_rate(rates3, 128, 32, 8, false) == 160000000
+    assert rates3.len() == 1
+    // The oracle's probe_sizing_stays_small_at_any_depth.
+    assert vk_probe_queries(33554432, 0, 2048) == 2048
+    assert vk_probe_queries(268435456, 0, 2048) == 2048
+    assert vk_probe_queries(33554432, 262144, 2048) == 15
+    assert vk_probe_queries(33554432, 1073741824, 2048) == 1
+    assert vk_probe_queries(33554432, 0, 7) == 7
+    // The oracle's vk_qsa_gather_requires cases.
+    assert vk_qsa_gather_min(.None, true) == .None
+    assert vk_qsa_gather_min(.Some("0"), true) == .None
+    assert vk_qsa_gather_min(.Some("no"), true) == .None
+    assert vk_qsa_gather_min(.Some(" 8192 "), true) == .Some(8192)
+    assert vk_qsa_gather_min(.Some("8192"), false) == .None
+    // topk_spec and flush_span (the oracle's label test).
+    assert vk_topk_spec(256) == [0, 8]
+    assert vk_topk_spec(257).len() == 0
+    assert vk_topk_spec(8) == [0, 8]
+    assert vk_flush_span([], 0) == 0
+    assert vk_flush_span([5, 9], 0) == 0
+    assert vk_flush_span([3, 4, 7, 12], 2) == 9
+    assert vk_flush_span([3, 4], 2) == 0
+}
+
+test "vk delta and gemv columns" {
+    // delta_spec: the (4, 32) default collapses; a non-default
+    // pair carries all four words.
+    assert vk_delta_spec(1, 4, 32, false).len() == 0
+    assert vk_delta_spec(4, 4, 32, false).len() == 0
+    assert vk_delta_spec(4, 4, 32, true) == [0, 4]
+    assert vk_delta_spec(2, 8, 64, false) == [0, 2, 8, 64]
+    assert vk_delta_spec(0, 8, 64, false) == [0, 1, 8, 64]
+    // delta_cfg over supplied device fields.
+    let c1 = vk_delta_cfg(128, 128, 4, 32) ?? VkDeltaCfg { nc: 0, sgs: 0, rows: 0 }
+    assert c1.nc == 4 && c1.sgs == 32 && c1.rows == 4
+    let c2 = vk_delta_cfg(32, 64, 4, 32) ?? VkDeltaCfg { nc: 0, sgs: 0, rows: 0 }
+    assert c2.rows == 16
+    assert vk_delta_cfg(100, 128, 4, 32) == .None
+    assert vk_delta_cfg(256, 128, 4, 32) is .Some(_)
+    // gemv_cols: multiples of the block (256 under llama).
+    assert vk_gemv_cols(0, .Q4K, 512) == .Some(512)
+    assert vk_gemv_cols(0, .Q4K, 100) == .None
+    assert vk_gemv_cols(1, .Q4K, 256) == .Some(256)
+    assert vk_gemv_cols(1, .Q4K, 512) == .Some(512)
+    assert vk_gemv_cols(0, .F32, 64) == .Some(64)
+    assert vk_gemv_cols(0, .F32, 33) == .None
+    assert vk_gemv_cols_error(0, .Q4K, 100) == "Q4_K tensor with 100 columns: GEMV needs a multiple of 256"
+}
+
+test "vk spv name tables" {
+    // The SPV tables as data: 135 + 20 names, extracted
+    // value-for-value from the oracle source.
+    let names = vk_spv_names()
+    assert names.len() == 135
+    assert names[0] == "add"
+    assert names.contains("gemmi_dp")
+    assert names.contains("attn_prefill_tile_dot")
+    let nofp = vk_spv_nofp64_names()
+    assert nofp.len() == 20
+    assert nofp.contains("attn_merge")
+    assert vk_spv_has("gemmi_dp")
+    assert vk_spv_has("hc_mix_q")
+    assert !vk_spv_has("no_such_kernel")
+    // The memory preference lists and FP8 constants.
+    assert vk_device_flags() == [1]
+    assert vk_host_flags() == [14, 6]
+    assert vk_bar_flags() == [7, 14, 6]
+    assert vk_bar_amd_flags() == [199, 198, 7, 14, 6]
+    assert VK_F8_FEATURES == 1000567000 && VK_F8_E4M3 == 1000491002 && VK_F8_E5M2 == 1000491003
+}

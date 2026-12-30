@@ -1,0 +1,905 @@
+// EmeraldStrata — emerald/src/cuda_caps.emerald
+//
+// Emerald (Blood-syntax) port of the PURE capability/feature
+// surface of upstream RustingStrata src/cuda/mod.rs (4,298
+// lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 9): from the CUDA entry module, ONLY the
+// pure capability/feature surface is ported — predicates over
+// supplied device properties and env values, version/capability
+// comparisons, and the kernel-variant selection tables as data
+// + pure functions:
+//   - The KV cache mode table: cu_parse_kv_mode (the name
+//     table), cu_kv_k_mode / cu_kv_v_mode (the STRATA_KV_K /
+//     STRATA_KV_V / STRATA_KV / STRATA_KV_Q8 resolution over
+//     supplied values, including the turbo*v* pair names and
+//     the "a-b" split), cu_kv_mode_from (10 for a mixed
+//     layout), cu_kv_q8, cu_kv_turbo, cu_kv_legacy_symmetric,
+//     cu_tq_bits and cu_kv_mode_words.
+//   - The architecture capability predicates: cu_arch_support_
+//     error and cu_min_arch_error (the oracle's user-facing
+//     messages, built from cloned parts — Blood interpolation
+//     of str views is unreliable, Phase 8 record),
+//     cu_device_log (the startup line, verbatim), cu_no_tensor_
+//     cores (the TU11x product-name table), cu_turing_fma,
+//     cu_int8_gemm_arch, cu_chain_requested.
+//   - The QSA gather policy: cu_parse_qsa_gather_policy (the
+//     fail-closed parse with the oracle's diagnostic strings)
+//     and cu_resolve_qsa_gather (checked multiplication).
+//   - The shared-memory geometry: cu_attn_prefill_smem family
+//     (FA_BQ = 64, FA_BK = 32, ATTN_SMEM_PAD = 8),
+//     cu_attn_prefill_geom, cu_attn_prefill_gather_smem,
+//     cu_ink_wm_smem, the gather fits/reads gates,
+//     cu_dyn_shmem_need (the per-family table over kernel
+//     names) and cu_dyn_shmem_optin.
+//   - The carveout policy: CuCarveoutMode, cu_carveout_mode_
+//     from, cu_carveout, cu_carveout_min, cu_carveout_for and
+//     cu_smem_log (the oracle's line, verbatim).
+//   - cu_nr_block and the kernel-variant selection table:
+//     CU_KERNELS (the 105 base names, verbatim), CU_QTYPES
+//     (the 31-type list) and cu_kernel_names_with — the full
+//     name list a device loads, with the oracle's own counts
+//     (620/545/595 + the cvec entry) asserted in the tests.
+//
+// NOT PORTED (declared, never faked): everything in
+// src/cuda/mod.rs that loads the driver or the NVRTC library,
+// compiles or caches cubins (cache_key is a SipHash of the
+// source text — no Blood counterpart; nvrtc_tag and the cubin
+// file cache go with it), builds the kernel source (source() /
+// device_source() inject quant tables into kernels.cu — the
+// .cu text is not ported), allocates device memory, launches
+// kernels, or reads the environment itself (every env value
+// above arrives as a parameter). The Gpu struct and its Backend
+// implementation stay with the device runtime. No GPU exists
+// on the build host; no device execution is claimed.
+
+namespace emeraldstrata
+
+pub const CU_FA_BQ: u64 = 64
+pub const CU_FA_BK: u64 = 32
+pub const CU_ATTN_SMEM_PAD: u64 = 8
+pub const CU_QSA_GATHER_AUTO_FACTOR_DEFAULT: u64 = 50
+
+priv fn cu_trim(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n {
+        let c = s[a..a + 1]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" { a = a + 1 } else { break }
+    }
+    let b = n
+    while b > a {
+        let c = s[b - 1..b]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" { b = b - 1 } else { break }
+    }
+    s[a..b]
+}
+
+/// A usize parse with the Rust semantics (digits only, no sign,
+/// overflow fails): None where the oracle's parse fails.
+pub fn cu_parse_usize(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let n: u64 = 0
+    for ch in s.chars() {
+        if ch < 48 || ch > 57 { return .None }
+        let d = (ch - 48).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+priv fn cu_split_dash(s: str) -> (str, Option<str>) {
+    let i: u64 = 0
+    for ch in s.chars() {
+        if ch == 45 { return (s[0..i].clone(), .Some(s[i + 1..s.len()].clone())) }
+        i = i + 1
+    }
+    (s.clone(), .None)
+}
+
+/// The per-side cache mode name table: 0 = f16, 1 = q8, 2 = q4,
+/// 3 = q2, 4 = turbo4, 5 = turbo3, 6 = turbo2, 7 = q5.
+pub fn cu_parse_kv_mode(s: str) -> u32 {
+    if s == "q2" { return 3 }
+    if s == "q4" { return 2 }
+    if s == "q5" { return 7 }
+    if s == "q8" { return 1 }
+    if s == "turbo4" || s == "turboquant" || s == "4" { return 4 }
+    if s == "turbo3" || s == "3" { return 5 }
+    if s == "turbo2" || s == "2" { return 6 }
+    0
+}
+
+/// STRATA_KV_K, else the K half of STRATA_KV, else STRATA_KV_Q8
+/// (each supplied; q8 as a presence flag).
+pub fn cu_kv_k_mode(kv_k: Option<str>, kv: Option<str>, q8: bool) -> u32 {
+    match kv_k {
+        .Some(s) => return cu_parse_kv_mode(s),
+        .None => {}
+    }
+    match kv {
+        .Some(s) => {
+            if s == "turbo4v3" || s == "turbo4v2" { return 4 }
+            if s == "turbo3v2" { return 5 }
+            let parts = cu_split_dash(s)
+            return cu_parse_kv_mode(parts.0)
+        }
+        .None => {}
+    }
+    if q8 { 1 } else { 0 }
+}
+
+/// STRATA_KV_V, else the V half of STRATA_KV, else STRATA_KV_Q8.
+pub fn cu_kv_v_mode(kv_v: Option<str>, kv: Option<str>, q8: bool) -> u32 {
+    match kv_v {
+        .Some(s) => return cu_parse_kv_mode(s),
+        .None => {}
+    }
+    match kv {
+        .Some(s) => {
+            if s == "turbo4v3" || s == "turbo3v2" { return 5 }
+            if s == "turbo4v2" { return 6 }
+            let parts = cu_split_dash(s)
+            match parts.1 {
+                .Some(v) => return cu_parse_kv_mode(v),
+                .None => return cu_parse_kv_mode(parts.0),
+            }
+        }
+        .None => {}
+    }
+    if q8 { 1 } else { 0 }
+}
+
+/// The shared mode when K and V match, 10 for a mixed layout.
+pub fn cu_kv_mode_from(k: u32, v: u32) -> u32 {
+    if k == v { k } else { 10 }
+}
+
+/// `--kv q8`: KV cache rows in ggml q8_0 form.
+pub fn cu_kv_q8(k: u32, v: u32) -> bool { cu_kv_mode_from(k, v) == 1 }
+
+pub fn cu_kv_turbo(mode: u32) -> bool { mode >= 4 && mode < 7 }
+
+/// Backends without per-side formats only handle a symmetric
+/// legacy layout.
+pub fn cu_kv_legacy_symmetric(k: u32, v: u32) -> bool { k == v && k <= 3 }
+
+/// TurboQuant bits of a cache side in mode `m`.
+pub fn cu_tq_bits(m: u32) -> u32 {
+    if m == 5 { return 3 }
+    if m == 6 { return 2 }
+    4
+}
+
+/// u16 words a cache buffer of `n` values at head width `hd`
+/// occupies in mode `m`.
+pub fn cu_kv_mode_words(m: u32, n: u64, hd: u64) -> u64 {
+    if m == 1 { return n * 17 / 32 }
+    if m == 2 || m == 4 || m == 6 { return n * 9 / 32 }
+    if m == 7 { return n * 11 / 32 }
+    if m == 5 {
+        let h = if hd > 1 { hd } else { 1 }
+        return 3 * n / 16 + (n / h) * ((h + 127) / 128)
+    }
+    if m == 3 { return n * 3 / 16 }
+    n
+}
+
+priv fn cu_cc_lt(a0: i32, a1: i32, b0: i32, b1: i32) -> bool {
+    a0 < b0 || (a0 == b0 && a1 < b1)
+}
+
+/// The user-facing error for a device compute capability with
+/// an NVRTC that cannot target it, None when the pair is fine
+/// (cc < (7,5) with NVRTC 13+).
+pub fn cu_arch_support_error(cc0: i32, cc1: i32, nv0: i32, nv1: i32) -> Option<str> {
+    if cu_cc_lt(cc0, cc1, 7, 5) && nv0 >= 13 {
+        return .Some("NVRTC ${std.text.show(nv0)}.${std.text.show(nv1)} cannot compile for sm_${std.text.show(cc0)}${std.text.show(cc1)}: 13.x removed Volta (sm_70) support; install toolkit/NVRTC 12.x")
+    }
+    .None
+}
+
+/// The user-facing error for a device older than Pascal sm_61,
+/// None for sm_61 and newer.
+pub fn cu_min_arch_error(name: str, cc0: i32, cc1: i32) -> Option<str> {
+    if cu_cc_lt(cc0, cc1, 6, 1) {
+        let nm = name.clone()
+        return .Some("${nm} is sm_${std.text.show(cc0)}${std.text.show(cc1)}: the CUDA backend requires sm_61 or newer (Pascal, Volta, Turing, Ampere and later); older cards have no __dp4a and are not supported")
+    }
+    .None
+}
+
+/// The startup line for the device (the oracle's device_log,
+/// verbatim).
+pub fn cu_device_log(device: u64, name: str, arch: str, cc0: i32, cc1: i32, gemm_fma: bool) -> str {
+    let path = ""
+    if cu_cc_lt(cc0, cc1, 7, 0) {
+        path = " (Pascal, CUDA-core FMA)"
+    } else if !gemm_fma && cu_cc_lt(cc0, cc1, 7, 5) {
+        path = " (Volta, m8n8k4)"
+    } else if gemm_fma && cu_cc_lt(cc0, cc1, 7, 5) {
+        path = " (Volta fallback)"
+    } else if gemm_fma && cu_cc_lt(cc0, cc1, 8, 0) {
+        path = " (Turing, CUDA-core FMA)"
+    } else if cu_cc_lt(cc0, cc1, 8, 0) {
+        path = " (Turing, m16n8k8)"
+    }
+    let nm = name.clone()
+    let ar = arch.clone()
+    "cuda device ${std.text.show(device)}: ${nm}, ${ar}${path}"
+}
+
+/// The Turing chips without tensor cores, TU116 and TU117: the
+/// product name decides (the oracle's table).
+pub fn cu_no_tensor_cores(name: str) -> bool {
+    if name.contains("GTX 16") { return true }
+    let tu11x = ["MX450", "MX550", "T400", "T500", "T550", "T600", "T1000", "T1200", "T2000", "30HX"]
+    let word = ""
+    let i: u64 = 0
+    let n = name.len()
+    while i <= n {
+        let at_end = i == n
+        let is_ws = if at_end { false } else { let c = name[i..i + 1]; c == " " || c == "\t" || c == "\n" || c == "\r" }
+        if at_end || is_ws {
+            if word.len() > 0 {
+                for t in tu11x { if word == t { return true } }
+                word = ""
+            }
+        } else {
+            word.push(name[i..i + 1])
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Whether the device compiles the CUDA-core branch of the f16
+/// prefill kernels (MMA_FMA): Pascal always, TU11x / gemm_fma
+/// Turing unless keep_tc holds.
+pub fn cu_turing_fma(name: str, cc0: i32, cc1: i32, gemm_fma: bool, keep_tc: bool) -> bool {
+    (!cu_cc_lt(cc0, cc1, 6, 1) && cu_cc_lt(cc0, cc1, 7, 0))
+        || (cc0 == 7 && cc1 == 5 && !keep_tc && (gemm_fma || cu_no_tensor_cores(name)))
+}
+
+/// Whether the device has int8 tensor cores (sm_80+).
+pub fn cu_int8_gemm_arch(cc0: i32) -> bool { cc0 >= 8 }
+
+/// The prefill chain is an explicit opt-in: only "1".
+pub fn cu_chain_requested(flag: Option<str>) -> bool {
+    match flag {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CuQsaGatherPolicy {
+    Disabled,
+    Threshold(u64),
+    Auto { factor: u64 },
+}
+
+/// Pure parse of STRATA_CUDA_QSA_GATHER and its factor
+/// variable (supplied values): unset and "0" stay silently
+/// disabled, a positive integer is the exact threshold, "auto"
+/// takes the factor, anything invalid fails closed with one
+/// diagnostic (the oracle's strings, verbatim).
+pub fn cu_parse_qsa_gather_policy(value: Option<str>, factor: Option<str>) -> (CuQsaGatherPolicy, Option<str>) {
+    let v = match value {
+        .Some(s) => cu_trim(s),
+        .None => return (.Disabled, .None),
+    }
+    if v.len() == 0 {
+        return (.Disabled, .Some("STRATA_CUDA_QSA_GATHER is empty; CUDA QSA gather stays disabled"))
+    }
+    if v == "0" { return (.Disabled, .None) }
+    if v == "auto" {
+        let f = match factor {
+            .Some(s) => cu_trim(s),
+            .None => "",
+        }
+        if f.len() == 0 { return (.Auto { factor: CU_QSA_GATHER_AUTO_FACTOR_DEFAULT }, .None) }
+        match cu_parse_usize(f) {
+            .Some(n) => {
+                if n > 0 { return (.Auto { factor: n }, .None) }
+                let fc = f.clone()
+                return (.Disabled, .Some("STRATA_CUDA_QSA_GATHER_FACTOR=${fc}: factor must be a positive integer; CUDA QSA gather stays disabled"))
+            }
+            .None => {
+                let fc = f.clone()
+                return (.Disabled, .Some("STRATA_CUDA_QSA_GATHER_FACTOR=${fc}: not a positive integer; CUDA QSA gather stays disabled"))
+            }
+        }
+    }
+    match cu_parse_usize(v) {
+        .Some(n) => {
+            if n > 0 { return (.Threshold(n), .None) }
+            let vc = v.clone()
+            (.Disabled, .Some("STRATA_CUDA_QSA_GATHER=${vc}: threshold must be positive; CUDA QSA gather stays disabled"))
+        }
+        .None => {
+            let vc = v.clone()
+            (.Disabled, .Some("STRATA_CUDA_QSA_GATHER=${vc}: not a positive integer or `auto`; CUDA QSA gather stays disabled"))
+        }
+    }
+}
+
+/// Resolve the policy to a threshold: Threshold is exact, Auto
+/// multiplies idx_top_k with checked arithmetic, and an
+/// unsupported cache shape or a missing top-k keeps gather off.
+pub fn cu_resolve_qsa_gather(policy: CuQsaGatherPolicy, idx_top_k: u64, supported: bool) -> Option<u64> {
+    if !supported { return .None }
+    match policy {
+        .Disabled => .None,
+        .Threshold(n) => .Some(n),
+        .Auto { factor } => {
+            if factor != 0 && idx_top_k > std.u64.MAX / factor { return .None }
+            let t = idx_top_k * factor
+            if t > 0 { .Some(t) } else { .None }
+        }
+    }
+}
+
+/// Shared memory one attn_prefill_* launch requests for a
+/// query tile of `bq` rows and K/V tile depth `bk`.
+pub fn cu_attn_prefill_smem_bq_bk(hd: u64, bq: u64, bk: u64) -> u64 {
+    let pq = hd + CU_ATTN_SMEM_PAD
+    2 * (bq + 2 * bk) * pq + 2 * bq * (bk + CU_ATTN_SMEM_PAD)
+}
+
+/// attn_prefill_smem for a K/V tile depth of `bk` keys.
+pub fn cu_attn_prefill_smem_bk(hd: u64, bk: u64) -> u64 {
+    cu_attn_prefill_smem_bq_bk(hd, CU_FA_BQ, bk)
+}
+
+/// Shared memory one attn_prefill_* launch requests.
+pub fn cu_attn_prefill_smem(hd: u64) -> u64 { cu_attn_prefill_smem_bk(hd, CU_FA_BK) }
+
+/// Host launch geometry of attn_prefill_{hd}.
+@derive(Copy, Eq, Show)
+pub struct CuGeom {
+    pub bq: u64,
+    pub bk: u64,
+    pub threads: u32,
+    pub smem: u64,
+}
+
+pub fn cu_attn_prefill_geom(hd: u64, pascal: bool, turing: bool, llama: bool) -> CuGeom {
+    if pascal && hd == 256 && !llama {
+        CuGeom { bq: 32, bk: 16, threads: 64, smem: cu_attn_prefill_smem_bq_bk(256, 32, 16) }
+    } else if turing && hd == 256 {
+        CuGeom { bq: CU_FA_BQ, bk: 16, threads: 128, smem: cu_attn_prefill_smem_bk(256, 16) }
+    } else {
+        CuGeom { bq: CU_FA_BQ, bk: CU_FA_BK, threads: 128, smem: cu_attn_prefill_smem_bk(hd, CU_FA_BK) }
+    }
+}
+
+/// Shared memory one attn_prefill_gather launch requests.
+pub fn cu_attn_prefill_gather_smem(g: u64, hd: u64) -> u64 {
+    (g * hd + 4 * hd + g * 32 + 3 * g) * 4
+}
+
+/// Shared memory one ink_attn_prefill_128_wm launch requests.
+pub fn cu_ink_wm_smem() -> u64 {
+    cu_attn_prefill_smem_bk(128, CU_FA_BK) + 4 * CU_FA_BQ * (CU_FA_BK + CU_ATTN_SMEM_PAD) + 4 * 64 * 32
+}
+
+/// Whether attn_prefill_gather has a variant for these heads.
+pub fn cu_attn_prefill_gather_fits(nh: u64, nkv: u64, hd: u64) -> bool {
+    if hd != 256 || nkv == 0 || nh % nkv != 0 { return false }
+    let g = nh / nkv
+    g == 1 || g == 2 || g == 4 || g == 8 || g == 12 || g == 16
+}
+
+/// Whether attn_prefill_gather reads a cache of these modes:
+/// every stored format (0 to 7).
+pub fn cu_attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool {
+    k_mode <= 7 && v_mode <= 7
+}
+
+/// The dynamic shared memory a launch of kernel `name` can
+/// request, with its family: None for every kernel that never
+/// asks for more than the 48 KiB default.
+pub fn cu_dyn_shmem_need(name: str) -> Option<(str, u64)> {
+    if name == "attn_prefill_gather_wmma" { return .None }
+    let family = ""
+    if name.starts_with("attn_prefill_gather") { family = "attn_prefill_gather" }
+    else if name.starts_with("attn_prefill") { family = "attn_prefill_*" }
+    else if name.starts_with("attn_decode_gqa") { family = "attn_decode_gqa*" }
+    else if name.starts_with("gemvn") || name.starts_with("gemvr") { family = "gemvn_*" }
+    else if name.starts_with("mla_attn") { family = "mla_attn*" }
+    else if name.starts_with("ink_attn_prefill_128_wm") { family = "ink_attn_prefill_128_wm" }
+    else { return .None }
+    if family == "attn_prefill_gather" {
+        return .Some((family, cu_attn_prefill_gather_smem(16, 256)))
+    }
+    if family == "attn_prefill_*" {
+        match cu_parse_usize(name[13..name.len()]) {
+            .Some(hd) => return .Some((family, cu_attn_prefill_smem(hd))),
+            .None => return .None,
+        }
+    }
+    if family == "ink_attn_prefill_128_wm" {
+        return .Some((family, cu_ink_wm_smem()))
+    }
+    if family == "attn_decode_gqa*" {
+        let rest = name[15..name.len()]
+        let i: u64 = 0
+        while i < rest.len() && rest[i..i + 1] == "4" { i = i + 1 }
+        let tail = rest[i..rest.len()]
+        if tail.len() == 0 || tail[0..1] != "_" { return .None }
+        match cu_parse_usize(tail[1..tail.len()]) {
+            .Some(hd) => {
+                let cp = if hd == 128 || hd == 256 { 2 * 2 * 32 * hd * 2 } else { 0 }
+                return .Some((family, 8 * hd * 4 + cp))
+            }
+            .None => return .None,
+        }
+    }
+    .Some((family, std.u64.MAX))
+}
+
+/// The dynamic shared memory to opt in to, or None to leave
+/// the attribute alone (the 48 KiB default covers the launch).
+pub fn cu_dyn_shmem_optin(need: u64, stat: u64, optin: u64) -> Option<u64> {
+    if need > 49152 {
+        let room = if optin > stat { optin - stat } else { 0 }
+        return .Some(if need < room { need } else { room })
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum CuCarveoutMode {
+    Off,
+    Policy,
+    Min,
+}
+
+/// STRATA_SMEM_CARVEOUT over a supplied value.
+pub fn cu_carveout_mode_from(v: Option<str>) -> CuCarveoutMode {
+    match v {
+        .Some(s) => {
+            let t = cu_trim(s)
+            if t == "policy" { return .Policy }
+            if t == "min" { return .Min }
+            .Off
+        }
+        .None => .Off,
+    }
+}
+
+/// The preferred shared-memory carveout percentage for a
+/// function, or None to leave the driver's default.
+pub fn cu_carveout(dynamic: u64, stat: u64, blocks_wanted: u64, optin: u64) -> Option<i32> {
+    if blocks_wanted == 0 || optin == 0 { return .None }
+    if dynamic > std.u64.MAX - stat { return .None }
+    let need = dynamic + stat
+    if need == 0 { return .None }
+    if need > std.u64.MAX / blocks_wanted { return .None }
+    let total = need * blocks_wanted
+    if total <= 49152 { return .None }
+    if total > optin { return .None }
+    let pct = (total * 100 + optin - 1) / optin
+    .Some((if pct < 1 { 1 } else if pct > 100 { 100 } else { pct }).to_i32())
+}
+
+/// The smallest carveout that still fits `need` bytes.
+pub fn cu_carveout_min(need: u64, optin: u64) -> Option<i32> {
+    if need == 0 || need > optin { return .None }
+    let pct = (need * 100 + optin - 1) / optin
+    .Some((if pct < 1 { 1 } else if pct > 100 { 100 } else { pct }).to_i32())
+}
+
+/// The carveout to set on kernel `name`.
+pub fn cu_carveout_for(name: str, need: Option<u64>, stat: u64, optin: u64, mode: CuCarveoutMode) -> Option<i32> {
+    if mode == .Off { return .None }
+    let dynamic: u64 = 0
+    let blocks: u64 = 1
+    match need {
+        .Some(v) => {
+            dynamic = v
+            if name.starts_with("attn_prefill") { blocks = 2 }
+        }
+        .None => {}
+    }
+    match cu_carveout(dynamic, stat, blocks, optin) {
+        .Some(p) => return .Some(p),
+        .None => {}
+    }
+    let gemm = name.starts_with("gemm_") || name.starts_with("gemms_")
+    if mode == .Min && gemm {
+        return cu_carveout_min(dynamic + stat, optin)
+    }
+    .None
+}
+
+/// One startup line per kernel family (the oracle's smem_log,
+/// verbatim).
+pub fn cu_smem_log(family: str, optin: u64, stat: u64, set: Option<u64>, carveout: Option<i32>) -> str {
+    let dynamic = match set {
+        .Some(v) => "${std.text.show(v)} B",
+        .None => "default (48 KiB)",
+    }
+    let car = match carveout {
+        .Some(p) => "${std.text.show(p)}%",
+        .None => "default",
+    }
+    let fam = family.clone()
+    "cuda shared memory: opt-in ${std.text.show(optin)} B per block, ${fam}: ${std.text.show(stat)} B static, dynamic max ${dynamic}, carveout ${car}"
+}
+
+/// rms_norm_rope's block: 128 threads for a head of 128 or
+/// less, else 256.
+pub fn cu_nr_block(n: u64) -> u32 { if n <= 128 { 128 } else { 256 } }
+
+/// The 105 base kernel names (the oracle's KERNELS, verbatim).
+pub const CU_KERNELS: [str; 105] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score",
+    "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part",
+    "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu",
+    "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q",
+    "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate", "hc_mix_q",
+    "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk",
+    "moe_combine", "moe_route", "conv_seq", "conv_state", "moe_combine_seq", "moe_prefetch", "attn_prefill_64",
+    "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16", "hc_silu",
+    "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
+    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch",
+    "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge",
+    "ink_attn_merge_ws", "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16",
+    "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb",
+    "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score",
+    "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
+]
+
+/// The 31 GGUF types the per-type kernel names are built over
+/// (the oracle's QTYPES, verbatim).
+pub const CU_QTYPES: [GgmlType; 31] = [GgmlType.F32, GgmlType.BF16, GgmlType.F8E4M3, GgmlType.Q8_0, GgmlType.Q2K, GgmlType.Q3K, GgmlType.Q4K, GgmlType.Q5K, GgmlType.Q6K, GgmlType.IQ1S, GgmlType.IQ1M, GgmlType.IQ2XXS, GgmlType.IQ2XS, GgmlType.IQ2S, GgmlType.IQ3XXS, GgmlType.IQ3S, GgmlType.IQ4XS, GgmlType.IQ4NL, GgmlType.Q2_0, GgmlType.TQ1_0, GgmlType.PTQ1_0, GgmlType.TQ2_0, GgmlType.TQ2T, GgmlType.TQK6, GgmlType.TQK7, GgmlType.Q4_1, GgmlType.Q5_1, GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.NVFP4, GgmlType.MXFP4]
+
+/// The per-type kernel name suffix (the oracle's
+/// ty.name().to_lowercase(), as a table).
+priv fn cu_type_suffix(t: GgmlType) -> str {
+    match t {
+        .F32 => "f32",
+        .F16 => "f16",
+        .BF16 => "bf16",
+        .F8E4M3 => "f8_e4m3",
+        .Q1_0 => "q1_0",
+        .Q2_0 => "q2_0",
+        .PQ2_0 => "pq2_0",
+        .TQ1_0 => "tq1_0",
+        .TQ2_0 => "tq2_0",
+        .PTQ1_0 => "ptq1_0",
+        .PTQ1R => "ptq1_0r",
+        .TQ2T => "tq2_t",
+        .TQK6 => "tqk6",
+        .TQK7 => "tqk7",
+        .Q4_0 => "q4_0",
+        .Q4_1 => "q4_1",
+        .Q5_0 => "q5_0",
+        .Q5_1 => "q5_1",
+        .Q8_0 => "q8_0",
+        .Q8_1 => "q8_1",
+        .Q8K => "q8_k",
+        .Q2K => "q2_k",
+        .Q3K => "q3_k",
+        .Q4K => "q4_k",
+        .Q5K => "q5_k",
+        .Q6K => "q6_k",
+        .IQ1S => "iq1_s",
+        .IQ1M => "iq1_m",
+        .IQ2XXS => "iq2_xxs",
+        .IQ2XS => "iq2_xs",
+        .IQ2S => "iq2_s",
+        .IQ3XXS => "iq3_xxs",
+        .IQ3S => "iq3_s",
+        .IQ4XS => "iq4_xs",
+        .IQ4NL => "iq4_nl",
+        .MXFP4 => "mxfp4",
+        .NVFP4 => "nvfp4",
+        .MXFP8 => "mxfp8",
+    }
+}
+
+/// The oracle's kname: "{prefix}_{type}".
+pub fn cu_kname(prefix: str, ty: GgmlType) -> str {
+    let out = prefix.clone()
+    out.push("_")
+    out.push(cu_type_suffix(ty))
+    out
+}
+
+/// The kernel names to load from the cubin: the full list on
+/// sm_80+, without the int8 GEMM on a device where that code
+/// is not compiled in; `dp4a` adds the gemmi names without
+/// gemmd. `cvec` is the oracle's cvec feature (on by default).
+pub fn cu_kernel_names_with(sm80: bool, dp4a: bool, cvec: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in CU_KERNELS { out.push(s.clone()) }
+    if cvec { out.push("cvec_apply") }
+    for t in CU_QTYPES {
+        for p in ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"] {
+            out.push(cu_kname(p, t))
+        }
+    }
+    for t in CU_QTYPES {
+        for p in ["gemv", "gemvn", "moe_gemv"] {
+            let n = cu_kname(p, t)
+            n.push("_p")
+            out.push(n)
+        }
+    }
+    for t in CU_QTYPES {
+        if !ggml_float_x(t) {
+            out.push(cu_kname("gemvr", t))
+            let n = cu_kname("gemvr", t)
+            n.push("_p")
+            out.push(n)
+        }
+    }
+    for t in CU_QTYPES {
+        if (sm80 || dp4a) && !ggml_float_x(t) {
+            out.push(cu_kname("gemmi", t))
+            out.push(cu_kname("gemmis", t))
+        }
+    }
+    for t in CU_QTYPES {
+        if sm80 && !ggml_float_x(t) {
+            out.push(cu_kname("gemmd", t))
+        }
+    }
+    for h in [64u64, 128, 256, 512] {
+        out.push("attn_decode_${std.text.show(h)}")
+        out.push("attn_decode_gqa_${std.text.show(h)}")
+    }
+    out.push("attn_decode_gqa4_128")
+    for s in ["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"] {
+        out.push(s.clone())
+    }
+    out
+}
+
+test "cu kv mode table and resolution" {
+    // The name table (the oracle's parse_kv_mode).
+    assert cu_parse_kv_mode("q2") == 3
+    assert cu_parse_kv_mode("q4") == 2
+    assert cu_parse_kv_mode("q5") == 7
+    assert cu_parse_kv_mode("q8") == 1
+    assert cu_parse_kv_mode("turbo4") == 4
+    assert cu_parse_kv_mode("turboquant") == 4
+    assert cu_parse_kv_mode("4") == 4
+    assert cu_parse_kv_mode("turbo3") == 5
+    assert cu_parse_kv_mode("3") == 5
+    assert cu_parse_kv_mode("turbo2") == 6
+    assert cu_parse_kv_mode("2") == 6
+    assert cu_parse_kv_mode("f16") == 0
+    assert cu_parse_kv_mode("") == 0
+    // Pair names and the a-b split (the oracle's kv_k/v_mode).
+    assert cu_kv_k_mode(.None, .Some("f16-q8"), false) == 0
+    assert cu_kv_v_mode(.None, .Some("f16-q8"), false) == 1
+    assert cu_kv_k_mode(.None, .Some("turbo4v3"), false) == 4
+    assert cu_kv_v_mode(.None, .Some("turbo4v3"), false) == 5
+    assert cu_kv_k_mode(.None, .Some("turbo4v2"), false) == 4
+    assert cu_kv_v_mode(.None, .Some("turbo4v2"), false) == 6
+    assert cu_kv_k_mode(.None, .Some("turbo3v2"), false) == 5
+    assert cu_kv_v_mode(.None, .Some("turbo3v2"), false) == 5
+    assert cu_kv_k_mode(.None, .Some("q8"), false) == 1
+    assert cu_kv_v_mode(.None, .Some("q8"), false) == 1
+    // A per-side variable wins over the pair; the q8 flag is last.
+    assert cu_kv_k_mode(.Some("q4"), .Some("q8"), false) == 2
+    assert cu_kv_v_mode(.Some("q2"), .Some("q8"), false) == 3
+    assert cu_kv_k_mode(.None, .None, true) == 1
+    assert cu_kv_v_mode(.None, .None, false) == 0
+    // The legacy symmetric view (the oracle's legacy_symmetric_kv).
+    assert cu_kv_mode_from(1, 1) == 1
+    assert cu_kv_mode_from(1, 2) == 10
+    assert cu_kv_q8(1, 1)
+    assert !cu_kv_q8(1, 2)
+    assert cu_kv_legacy_symmetric(0, 0)
+    assert cu_kv_legacy_symmetric(3, 3)
+    assert !cu_kv_legacy_symmetric(4, 4)
+    assert !cu_kv_legacy_symmetric(1, 2)
+    assert !cu_kv_legacy_symmetric(10, 10)
+    assert cu_kv_turbo(4) && cu_kv_turbo(6) && !cu_kv_turbo(3) && !cu_kv_turbo(7)
+    // TurboQuant bits and the word geometry.
+    assert cu_tq_bits(5) == 3 && cu_tq_bits(6) == 2 && cu_tq_bits(4) == 4 && cu_tq_bits(0) == 4
+    assert cu_kv_mode_words(1, 3200, 128) == 1700
+    assert cu_kv_mode_words(2, 3200, 128) == 900
+    assert cu_kv_mode_words(7, 3200, 128) == 1100
+    assert cu_kv_mode_words(3, 3200, 128) == 600
+    assert cu_kv_mode_words(5, 256, 128) == 50
+    assert cu_kv_mode_words(0, 3200, 128) == 3200
+}
+
+test "cu arch capability predicates" {
+    // The oracle's arch_support_error cases.
+    assert cu_arch_support_error(7, 0, 13, 0) is .Some(_)
+    assert (cu_arch_support_error(7, 0, 13, 0) ?? "").contains("NVRTC 13.0 cannot compile for sm_70")
+    assert (cu_arch_support_error(7, 0, 13, 0) ?? "").contains("install toolkit/NVRTC 12.x")
+    assert cu_arch_support_error(7, 5, 13, 0) == .None
+    assert cu_arch_support_error(7, 0, 12, 2) == .None
+    assert cu_arch_support_error(8, 0, 13, 1) == .None
+    assert cu_arch_support_error(6, 1, 13, 0) is .Some(_)
+    // The oracle's min_arch_error cases.
+    assert (cu_min_arch_error("Old Card", 5, 0) ?? "").contains("Old Card is sm_50")
+    assert (cu_min_arch_error("Old Card", 5, 0) ?? "").contains("requires sm_61 or newer")
+    assert cu_min_arch_error("GTX 1080", 6, 1) == .None
+    assert cu_min_arch_error("P100", 6, 0) is .Some(_)
+    // int8 tensor cores are sm_80+.
+    assert cu_int8_gemm_arch(8)
+    assert cu_int8_gemm_arch(12)
+    assert !cu_int8_gemm_arch(7)
+    // The TU11x name table and turing_fma (the oracle's
+    // turing_fma_only_for_turing_without_tensor_cores +
+    // pascal_takes_the_cuda_core_path).
+    assert cu_no_tensor_cores("GeForce GTX 1660 SUPER")
+    assert cu_no_tensor_cores("Quadro T1000")
+    assert cu_no_tensor_cores("CMP 30HX")
+    assert cu_no_tensor_cores("MX450")
+    assert !cu_no_tensor_cores("GeForce RTX 2070")
+    assert !cu_no_tensor_cores("Tesla T4")
+    assert cu_turing_fma("GeForce GTX 1660 SUPER", 7, 5, false, false)
+    assert !cu_turing_fma("GeForce RTX 2070", 7, 5, false, false)
+    assert cu_turing_fma("GeForce RTX 2070", 7, 5, true, false)
+    assert !cu_turing_fma("GeForce RTX 2070", 7, 5, true, true)
+    assert cu_turing_fma("GeForce GTX 1080", 6, 1, false, false)
+    assert !cu_turing_fma("A100", 8, 0, true, false)
+    // The startup line (the oracle's device_log cases).
+    assert cu_device_log(0, "Tesla V100", "sm_70", 7, 0, false) == "cuda device 0: Tesla V100, sm_70 (Volta, m8n8k4)"
+    assert cu_device_log(0, "Tesla V100", "sm_70", 7, 0, true) == "cuda device 0: Tesla V100, sm_70 (Volta fallback)"
+    assert cu_device_log(1, "GeForce GTX 1080", "sm_61", 6, 1, true) == "cuda device 1: GeForce GTX 1080, sm_61 (Pascal, CUDA-core FMA)"
+    assert cu_device_log(0, "RTX 2070", "sm_75", 7, 5, false) == "cuda device 0: RTX 2070, sm_75 (Turing, m16n8k8)"
+    assert cu_device_log(0, "RTX 2070", "sm_75", 7, 5, true) == "cuda device 0: RTX 2070, sm_75 (Turing, CUDA-core FMA)"
+    assert cu_device_log(2, "A100", "sm_80", 8, 0, false) == "cuda device 2: A100, sm_80"
+    // The chain opt-in is the exact "1" (the oracle's
+    // prefill_chain_requires_explicit_opt_in).
+    assert !cu_chain_requested(.None)
+    assert !cu_chain_requested(.Some("0"))
+    assert !cu_chain_requested(.Some("true"))
+    assert cu_chain_requested(.Some("1"))
+}
+
+test "cu qsa gather policy" {
+    // The oracle's qsa_gather_policy_parsing + resolution,
+    // from the transcribed semantics.
+    let p0 = cu_parse_qsa_gather_policy(.None, .None)
+    assert p0.0 == .Disabled && p0.1 == .None
+    let p1 = cu_parse_qsa_gather_policy(.Some(""), .None)
+    assert p1.0 == .Disabled
+    assert (p1.1 ?? "").contains("is empty; CUDA QSA gather stays disabled")
+    let p2 = cu_parse_qsa_gather_policy(.Some("0"), .None)
+    assert p2.0 == .Disabled && p2.1 == .None
+    let p3 = cu_parse_qsa_gather_policy(.Some("auto"), .None)
+    assert p3.0 == .Auto { factor: 50 } && p3.1 == .None
+    let p4 = cu_parse_qsa_gather_policy(.Some("auto"), .Some("25"))
+    assert p4.0 == .Auto { factor: 25 }
+    let p5 = cu_parse_qsa_gather_policy(.Some("auto"), .Some("0"))
+    assert p5.0 == .Disabled
+    assert (p5.1 ?? "").contains("factor must be a positive integer")
+    let p6 = cu_parse_qsa_gather_policy(.Some("auto"), .Some("x"))
+    assert p6.0 == .Disabled
+    assert (p6.1 ?? "").contains("not a positive integer; CUDA QSA gather stays disabled")
+    let p7 = cu_parse_qsa_gather_policy(.Some("123"), .Some("9"))
+    assert p7.0 == .Threshold(123)
+    let p8 = cu_parse_qsa_gather_policy(.Some(" 42 "), .None)
+    assert p8.0 == .Threshold(42)
+    let p9 = cu_parse_qsa_gather_policy(.Some("-3"), .None)
+    assert p9.0 == .Disabled
+    assert (p9.1 ?? "").contains("not a positive integer or `auto`")
+    // Resolution: exact threshold, auto multiplies, unsupported
+    // shapes and a zero top-k keep gather off.
+    assert cu_resolve_qsa_gather(.Threshold(7), 0, true) == .Some(7)
+    assert cu_resolve_qsa_gather(.Auto { factor: 50 }, 3, true) == .Some(150)
+    assert cu_resolve_qsa_gather(.Auto { factor: 50 }, 0, true) == .None
+    assert cu_resolve_qsa_gather(.Auto { factor: 50 }, 3, false) == .None
+    assert cu_resolve_qsa_gather(.Disabled, 3, true) == .None
+    assert cu_resolve_qsa_gather(.Auto { factor: 2 }, std.u64.MAX, true) == .None
+}
+
+test "cu smem geometry and dyn need" {
+    // The oracle's attn_prefill_smem_matches_launch values.
+    assert cu_attn_prefill_smem(64) == 23552
+    assert cu_attn_prefill_smem(128) == 39936
+    assert cu_attn_prefill_smem(256) == 72704
+    assert cu_attn_prefill_gather_smem(16, 256) == 22720
+    // Geometry: Pascal hd 256 shrinks both tiles; Turing hd 256
+    // halves the K/V tile; the default is FA_BQ x FA_BK.
+    let g1 = cu_attn_prefill_geom(256, true, false, false)
+    assert g1.bq == 32 && g1.bk == 16 && g1.threads == 64
+    assert g1.smem == cu_attn_prefill_smem_bq_bk(256, 32, 16)
+    let g2 = cu_attn_prefill_geom(256, false, true, false)
+    assert g2.bq == 64 && g2.bk == 16 && g2.threads == 128
+    let g3 = cu_attn_prefill_geom(128, false, false, false)
+    assert g3.bq == 64 && g3.bk == 32 && g3.smem == 39936
+    // The oracle's dyn_shmem_need_per_family cases.
+    assert cu_dyn_shmem_need("attn_prefill_64") == .Some(("attn_prefill_*", 23552))
+    assert cu_dyn_shmem_need("attn_prefill_256") == .Some(("attn_prefill_*", 72704))
+    assert cu_dyn_shmem_need("attn_prefill_gather") == .Some(("attn_prefill_gather", 22720))
+    assert cu_dyn_shmem_need("ink_attn_prefill_128_wm") == .Some(("ink_attn_prefill_128_wm", cu_ink_wm_smem()))
+    assert cu_dyn_shmem_need("attn_decode_gqa_64") == .Some(("attn_decode_gqa*", 2048))
+    assert cu_dyn_shmem_need("attn_decode_gqa_128") == .Some(("attn_decode_gqa*", 36864))
+    assert cu_dyn_shmem_need("attn_decode_gqa_256") == .Some(("attn_decode_gqa*", 73728))
+    assert cu_dyn_shmem_need("attn_decode_gqa_512") == .Some(("attn_decode_gqa*", 16384))
+    assert cu_dyn_shmem_need("attn_decode_gqa4_128") == .Some(("attn_decode_gqa*", 36864))
+    assert cu_dyn_shmem_need("gemvn_q2_k") == .Some(("gemvn_*", std.u64.MAX))
+    assert cu_dyn_shmem_need("gemvn_f32") == .Some(("gemvn_*", std.u64.MAX))
+    for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq"] {
+        assert cu_dyn_shmem_need(n) == .None
+    }
+    // The oracle's dyn_shmem_optin_clamps cases.
+    assert cu_dyn_shmem_optin(16384, 0, 98304) == .None
+    assert cu_dyn_shmem_optin(49152, 0, 98304) == .None
+    assert cu_dyn_shmem_optin(49153, 0, 98304) == .Some(49153)
+    assert cu_dyn_shmem_optin(67584, 0, 98304) == .Some(67584)
+    assert cu_dyn_shmem_optin(73728, 2112, 98304) == .Some(73728)
+    assert cu_dyn_shmem_optin(std.u64.MAX, 2112, 98304) == .Some(96192)
+    assert cu_dyn_shmem_optin(100000, 4096, 98304) == .Some(94208)
+    // The gather gates (the oracle's two gather_gate tests).
+    for g in [1u64, 2, 4, 8, 12, 16] { assert cu_attn_prefill_gather_fits(4 * g, 4, 256) }
+    for g in [3u64, 6, 32] { assert !cu_attn_prefill_gather_fits(4 * g, 4, 256) }
+    assert !cu_attn_prefill_gather_fits(16, 2, 128)
+    assert !cu_attn_prefill_gather_fits(10, 4, 256)
+    assert !cu_attn_prefill_gather_fits(16, 0, 256)
+    for k in 0..8 { for v in 0..8 { assert cu_attn_prefill_gather_reads_kv(k.to_u32(), v.to_u32()) } }
+    assert !cu_attn_prefill_gather_reads_kv(8, 0)
+    assert !cu_attn_prefill_gather_reads_kv(0, 8)
+    assert cu_nr_block(128) == 128 && cu_nr_block(129) == 256
+}
+
+test "cu carveout policy" {
+    // The oracle's carveout_mode_parsing.
+    assert cu_carveout_mode_from(.Some("off")) == .Off
+    assert cu_carveout_mode_from(.None) == .Off
+    assert cu_carveout_mode_from(.Some("min")) == .Min
+    assert cu_carveout_mode_from(.Some("policy")) == .Policy
+    assert cu_carveout_mode_from(.Some("0")) == .Off
+    // The oracle's carveout_policy (OPTIN = 96 KiB).
+    assert cu_carveout(0, 0, 2, 98304) == .None
+    assert cu_carveout(0, 27648, 1, 98304) == .None
+    assert cu_carveout(cu_attn_prefill_smem(64), 0, 2, 98304) == .None
+    assert cu_carveout(cu_attn_prefill_smem(128), 0, 2, 98304) == .Some(82)
+    assert cu_carveout(cu_attn_prefill_smem(256), 0, 2, 98304) == .None
+    assert cu_carveout(cu_attn_prefill_smem(256), 0, 1, 98304) == .Some(74)
+    assert cu_carveout(100000, 0, 1, 98304) == .None
+    // The oracle's carveout_for_modes.
+    assert cu_carveout_for("gemm_q2_k", .None, 27648, 98304, .Off) == .None
+    assert cu_carveout_for("gemm_q2_k", .None, 27648, 98304, .Policy) == .None
+    assert cu_carveout_for("gemm_q2_k", .None, 27648, 98304, .Min) == .Some(29)
+    assert cu_carveout_for("attn_prefill_128", .Some(cu_attn_prefill_smem(128)), 0, 98304, .Policy) == .Some(82)
+    assert cu_carveout_for("attn_prefill_256", .Some(cu_attn_prefill_smem(256)), 0, 98304, .Policy) == .None
+    // The oracle's smem_log_reports_device_numbers, verbatim.
+    assert cu_smem_log("attn_prefill_*", 98304, 0, .Some(72704), .Some(82)) == "cuda shared memory: opt-in 98304 B per block, attn_prefill_*: 0 B static, dynamic max 72704 B, carveout 82%"
+    assert cu_smem_log("attn_decode_*", 98304, 2112, .None, .None) == "cuda shared memory: opt-in 98304 B per block, attn_decode_*: 2112 B static, dynamic max default (48 KiB), carveout default"
+}
+
+test "cu kernel names" {
+    // The oracle's kernel_names counts (620/545 plus the cvec
+    // entry) and membership cases.
+    let sm80 = cu_kernel_names_with(true, false, true)
+    let sm70 = cu_kernel_names_with(false, false, true)
+    assert sm80.len() == 621
+    assert sm70.len() == 546
+    assert cu_kernel_names_with(true, false, false).len() == 620
+    assert cu_kernel_names_with(false, false, false).len() == 545
+    assert sm70.contains("moe_gemv_mxfp4")
+    assert sm80.contains("gemmd_mxfp4")
+    assert sm70.contains("ink_attn_128_q5")
+    assert sm80.contains("gemmi_q4_k")
+    assert sm80.contains("gemmis_q2_k")
+    assert sm80.contains("topk_part")
+    assert sm80.contains("topk_rows")
+    assert sm70.contains("dflash_capture")
+    for n in sm70 { assert !n.starts_with("gemmi") && !n.starts_with("gemmd") }
+    // The oracle's kernel_names_tu11x_dp4a (595 plus cvec).
+    let tu = cu_kernel_names_with(false, true, true)
+    assert tu.len() == 596
+    assert tu.contains("gemmi_q4_k")
+    assert tu.contains("gemmis_q8_0")
+    for n in tu { assert !n.starts_with("gemmd") }
+    // kname forms.
+    assert cu_kname("gemmi", .Q4K) == "gemmi_q4_k"
+    assert cu_kname("moe_gemv", .MXFP4) == "moe_gemv_mxfp4"
+    assert cu_kname("dequant", .F8E4M3) == "dequant_f8_e4m3"
+}
