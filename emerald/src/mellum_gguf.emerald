@@ -1,0 +1,645 @@
+// EmeraldStrata — emerald/src/mellum_gguf.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/mellum/gguf.rs (539 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// The oracle file is the Mellum family's #[cfg(test)]
+// module: the deterministic Mellum-Tiny GGUF fixture
+// builder (make_mellum_tiny, over the gguf writer helpers
+// push_gguf_str / push_gguf_kv / write_gguf_file of
+// src/gguf.rs) and the family's test suite. Its subject
+// is ModelConfig::from_gguf (ported in config.emerald,
+// Mellum layout + YaRN validation included) and the gguf
+// parser (ported in gguf.emerald).
+//
+// Port status (Phase 21): FIXTURE BUILDER + the
+// header/config-level tests ported.
+//   - mellumgguf_tiny_bytes: make_mellum_tiny byte for
+//     byte — the same metadata entries in the same order
+//     with the same GGUF type tags, the same 51 tensors,
+//     the same deterministic LCG (seed 5, 1664525 /
+//     1013904223) with the same value rule (norms are 1.0,
+//     everything else (seed >> 8) / 2^27 - 0.0625), F32
+//     storage for norms and the router, BF16 (round-to-
+//     nearest-even, the half crate's from_f32) for the
+//     rest, and write_gguf_file's exact layout (offsets
+//     aligned to 32 before each tensor, the header block
+//     padded to 32, tensor data padded to 32). An `omit`
+//     list drops metadata keys (the oracle's
+//     meta.remove cases). mellumgguf_tiny parses those
+//     bytes with the gguf port, as the oracle opens the
+//     written file.
+//   - mellumgguf_tiny_headers: the same fixture as a
+//     header-level Gguf value (identical meta and tensor
+//     infos, no tensor data), for the mutation suites —
+//     the oracle's malformed tests exercise from_gguf,
+//     which reads meta and tensor infos only.
+//   - Tests ported: tiny_layout (the config and tensor
+//     assertions; the closing Model::load stays
+//     Rust-side), malformed_metadata and malformed_shapes
+//     (every case), production_headers (the fixture data
+//     transcribed from the committed
+//     tests/fixtures/mellum-layout.json — Mellum2.1-12B
+//     production headers, 339 tensors built from its
+//     blk.0 template exactly as the oracle test builds
+//     them), yarn_log_multiplier_policy (every case,
+//     including the error-text check), yarn_scalar_
+//     fixtures (all 8 cases, over the ops port's YaRN
+//     profile), and the config-predicate half of
+//     cpu_only_admission_and_discovery.
+//
+// NOT PORTED (declared, exact reasons): reproducible
+// (it asserts byte determinism of the file write itself;
+// write_gguf_file is a declared stub in the gguf port —
+// this builder is deterministic by construction, but the
+// file round-trip stays Rust-side), tiny_tokenizer_
+// roundtrip and tokenizer_reference (the tokenizer's BPE
+// engine is NOT PORTED, declared since Phase 3; the
+// reference cases also live in tests/fixtures JSON),
+// top_two_softmax, layer_rope_and_windows, cpu_logits
+// and swa_boundary_and_kv_precision_self_parity (all
+// Model::load / Model execution; the routing math of
+// top_two_softmax is ported in mellum_cpu), instruct_chat
+// (the chat Template / Jinja engine of src/chat.rs is an
+// unported surface), and the serve-discovery half of
+// cpu_only_admission_and_discovery (serve::list_models_
+// for is server machinery).
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// GGUF byte building (the oracle's push_gguf_str /
+// push_gguf_kv / write_gguf_file layout, src/gguf.rs).
+// ---------------------------------------------------------------------------
+
+priv fn mlg_cat(mut a: Vec<u8>, b: [u8]) {
+    for x in b { a.push(x) }
+}
+
+priv fn mlg_one(v: u8) -> Vec<u8> {
+    let o: Vec<u8> = Vec.new()
+    o.push(v)
+    o
+}
+
+priv fn mlg_tensor(g: Gguf, name: str) -> TensorInfo fails { GgufError } {
+    g.tensors.lookup(name) ?? fail .Truncated
+}
+
+priv fn mlg_bytes_u32(v: u32) -> Vec<u8> {
+    let w = v.to_u64()
+    let out: Vec<u8> = Vec.new()
+    for i in 0..4 { out.push(((w >> (8 * i)) & 255).to_u8()) }
+    out
+}
+
+priv fn mlg_bytes_i32(v: i32) -> Vec<u8> { mlg_bytes_u32(v.to_u32()) }
+
+priv fn mlg_bytes_u64(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..8 { out.push(((v >> (8 * i)) & 255).to_u8()) }
+    out
+}
+
+priv fn mlg_bytes_f32(v: f32) -> Vec<u8> { mlg_bytes_u32(std.f32.to_bits(v)) }
+
+priv fn mlg_bytes_str(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s.clone())
+    let out = mlg_bytes_u64(b.len())
+    mlg_cat(mut out, b.view_of())
+    out
+}
+
+// One metadata entry: key string, type tag, payload.
+priv fn mlg_kv_entry(key: str, ty: u32, payload: [u8]) -> Vec<u8> {
+    let out = mlg_bytes_str(key)
+    mlg_cat(mut out, mlg_bytes_u32(ty).view_of())
+    mlg_cat(mut out, payload)
+    out
+}
+
+// An array payload: element type, count, elements.
+priv fn mlg_bytes_arr(elem_ty: u32, elems: [Vec<u8>]) -> Vec<u8> {
+    let out = mlg_bytes_u32(elem_ty)
+    mlg_cat(mut out, mlg_bytes_u64(elems.len()).view_of())
+    for e in elems { mlg_cat(mut out, e.view_of()) }
+    out
+}
+
+// f32 -> bf16 bits, round-to-nearest-even (the half
+// crate's from_f32, as the fixture's data rule uses).
+priv fn mlg_bf16(v: f32) -> (u8, u8) {
+    let bits = std.f32.to_bits(v).to_u64()
+    let bf = (bits + 32767 + ((bits >> 16) & 1)) >> 16
+    ((bf & 255).to_u8(), ((bf >> 8) & 255).to_u8())
+}
+
+// The UTF-8 bytes of one tokenizer token character of
+// the tiny fixture: printable bytes stand for themselves,
+// the rest map to codepoints 256, 257, ... in order
+// (npc is the running non-printable count).
+priv fn mlg_token_utf8(b: u64, npc: u64) -> Vec<u8> {
+    let printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+    let cp = if printable { b } else { 256 + npc }
+    if cp < 128 {
+        [cp.to_u8()]
+    } else {
+        [(192 | (cp >> 6)).to_u8(), (128 | (cp & 63)).to_u8()]
+    }
+}
+
+priv fn mlg_omitted(omit: [str], key: str) -> bool {
+    for o in omit { if o == key { return true } }
+    false
+}
+
+// The tiny fixture's metadata entries in oracle order:
+// (key, GGUF type tag, payload).
+priv fn mlg_tiny_entries() -> Vec<(str, u32, Vec<u8>)> {
+    let e: Vec<(str, u32, Vec<u8>)> = Vec.new()
+    e.push(("general.architecture", 8, mlg_bytes_str("mellum")))
+    e.push(("mellum.rope.scaling.type", 8, mlg_bytes_str("yarn")))
+    let u32s: Vec<(str, u32)> = [
+        ("block_count", 4), ("context_length", 4096), ("embedding_length", 128),
+        ("attention.head_count", 4), ("attention.head_count_kv", 2),
+        ("attention.key_length", 64), ("attention.value_length", 64),
+        ("attention.sliding_window", 32), ("rope.scaling.original_context_length", 256),
+        ("expert_count", 8), ("expert_used_count", 2), ("expert_feed_forward_length", 64),
+        ("feed_forward_length", 128),
+    ]
+    for p in u32s { e.push(("mellum.${p.0}", 4, mlg_bytes_u32(p.1))) }
+    let f32s: Vec<(str, f32)> = [
+        ("attention.layer_norm_rms_epsilon", 0.000001), ("rope.freq_base", 500000.0),
+        ("rope.freq_base_swa", 500000.0), ("rope.scaling.factor", 16.0),
+        ("rope.scaling.yarn_beta_fast", 32.0), ("rope.scaling.yarn_beta_slow", 1.0),
+        ("rope.scaling.yarn_attn_factor", 1.2772589),
+    ]
+    for p in f32s { e.push(("mellum.${p.0}", 6, mlg_bytes_f32(p.1))) }
+    let pat: Vec<Vec<u8>> = [mlg_one(1), mlg_one(1), mlg_one(1), mlg_one(0)]
+    e.push(("mellum.attention.sliding_window_pattern", 9, mlg_bytes_arr(7, pat.view_of())))
+    e.push(("mellum.expert_weights_norm", 7, mlg_one(1)))
+    e.push(("tokenizer.ggml.model", 8, mlg_bytes_str("gpt2")))
+    e.push(("tokenizer.ggml.pre", 8, mlg_bytes_str("mellum2")))
+    let toks: Vec<Vec<u8>> = Vec.new()
+    let npc = 0u64
+    for b in 0..256 {
+        let printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+        let tb = mlg_token_utf8(b, npc)
+        if !printable { npc = npc + 1 }
+        let payload = mlg_bytes_u64(tb.len())
+        mlg_cat(mut payload, tb.view_of())
+        toks.push(payload)
+    }
+    e.push(("tokenizer.ggml.tokens", 9, mlg_bytes_arr(8, toks.view_of())))
+    let types: Vec<Vec<u8>> = Vec.new()
+    for _ in 0..256 { types.push(mlg_bytes_i32(1)) }
+    e.push(("tokenizer.ggml.token_type", 9, mlg_bytes_arr(5, types.view_of())))
+    let no_merges: Vec<Vec<u8>> = Vec.new()
+    e.push(("tokenizer.ggml.merges", 9, mlg_bytes_arr(8, no_merges.view_of())))
+    e.push(("tokenizer.ggml.bos_token_id", 4, mlg_bytes_u32(0)))
+    e.push(("tokenizer.ggml.eos_token_id", 4, mlg_bytes_u32(0)))
+    e.push(("tokenizer.ggml.add_bos_token", 7, mlg_one(0)))
+    e
+}
+
+// The tiny fixture's tensor table: (name, dims, GGUF
+// type) — 0 = F32, 30 = BF16, as the oracle's add()
+// assigns them.
+priv fn mlg_tiny_specs() -> Vec<(str, Vec<u64>, u32)> {
+    let t: Vec<(str, Vec<u64>, u32)> = Vec.new()
+    t.push(("token_embd.weight", [128, 256], 30))
+    t.push(("output.weight", [128, 256], 30))
+    t.push(("output_norm.weight", [128], 0))
+    for i in 0..4 {
+        let p = "blk.${i}."
+        t.push(("${p}attn_norm.weight", [128], 0))
+        t.push(("${p}ffn_norm.weight", [128], 0))
+        t.push(("${p}attn_q_norm.weight", [64], 0))
+        t.push(("${p}attn_k_norm.weight", [64], 0))
+        t.push(("${p}attn_q.weight", [128, 256], 30))
+        t.push(("${p}attn_k.weight", [128, 128], 30))
+        t.push(("${p}attn_v.weight", [128, 128], 30))
+        t.push(("${p}attn_output.weight", [256, 128], 30))
+        t.push(("${p}ffn_gate_inp.weight", [128, 8], 0))
+        t.push(("${p}ffn_gate_exps.weight", [128, 64, 8], 30))
+        t.push(("${p}ffn_up_exps.weight", [128, 64, 8], 30))
+        t.push(("${p}ffn_down_exps.weight", [64, 128, 8], 30))
+    }
+    t
+}
+
+priv fn mlg_is_norm(name: str) -> bool { name.ends_with("_norm.weight") }
+
+priv fn mlg_is_f32(name: str) -> bool { mlg_is_norm(name.clone()) || name.ends_with("ffn_gate_inp.weight") }
+
+// One tensor's data under the fixture's LCG rule; the
+// seed threads through every tensor in table order.
+priv fn mlg_tensor_data(seed0: u64, count: u64, norm: bool, f32w: bool) -> (Vec<u8>, u64) {
+    let seed = seed0
+    let data: Vec<u8> = Vec.new()
+    for _ in 0..count {
+        seed = (seed * 1664525 + 1013904223) & 4294967295
+        let v = if norm { 1.0 } else { (seed >> 8).to_f32() / 134217728.0 - 0.0625 }
+        if f32w {
+            mlg_cat(mut data, mlg_bytes_f32(v).view_of())
+        } else {
+            let (lo, hi) = mlg_bf16(v)
+            data.push(lo)
+            data.push(hi)
+        }
+    }
+    (data, seed)
+}
+
+priv fn mlg_align32(n: u64) -> u64 { (n + 31) / 32 * 32 }
+
+// write_gguf_file's layout over the given metadata
+// entries and prepared tensors.
+priv fn mlg_build_file(entries: [(str, u32, Vec<u8>)], omit: [str], tensors: [(str, Vec<u64>, u32, Vec<u8>)]) -> Vec<u8> {
+    let kv: Vec<u8> = Vec.new()
+    let nkv = 0u64
+    for en in entries {
+        if mlg_omitted(omit, en.0.clone()) { continue }
+        mlg_cat(mut kv, mlg_kv_entry(en.0.clone(), en.1, en.2.view_of()).view_of())
+        nkv = nkv + 1
+    }
+    let infos: Vec<u8> = Vec.new()
+    let cur = 0u64
+    for t in tensors {
+        cur = mlg_align32(cur)
+        mlg_cat(mut infos, mlg_bytes_str(t.0.clone()).view_of())
+        mlg_cat(mut infos, mlg_bytes_u32(t.1.len().to_u32()).view_of())
+        for d in t.1 { mlg_cat(mut infos, mlg_bytes_u64(d).view_of()) }
+        mlg_cat(mut infos, mlg_bytes_u32(t.2).view_of())
+        mlg_cat(mut infos, mlg_bytes_u64(cur).view_of())
+        cur = cur + t.3.len()
+    }
+    let meta: Vec<u8> = Vec.new()
+    mlg_cat(mut meta, std.bytes.of_str("GGUF"))
+    mlg_cat(mut meta, mlg_bytes_u32(3).view_of())
+    mlg_cat(mut meta, mlg_bytes_u64(tensors.len()).view_of())
+    mlg_cat(mut meta, mlg_bytes_u64(nkv).view_of())
+    mlg_cat(mut meta, kv.view_of())
+    mlg_cat(mut meta, infos.view_of())
+    let pad = (32 - (meta.len() % 32)) % 32
+    for _ in 0..pad { meta.push(0) }
+    let written = 0u64
+    for t in tensors {
+        let tpad = (32 - (written % 32)) % 32
+        for _ in 0..tpad { meta.push(0) }
+        written = written + tpad
+        mlg_cat(mut meta, t.3.view_of())
+        written = written + t.3.len()
+    }
+    meta
+}
+
+// The Mellum-Tiny GGUF bytes (make_mellum_tiny), with
+// any metadata keys in `omit` dropped.
+pub fn mellumgguf_tiny_bytes(omit: [str]) -> Vec<u8> {
+    let tensors: Vec<(str, Vec<u64>, u32, Vec<u8>)> = Vec.new()
+    let seed = 5u64
+    for spec in mlg_tiny_specs() {
+        let count = 1u64
+        for d in spec.1 { count = count * d }
+        let (data, seed2) = mlg_tensor_data(seed, count, mlg_is_norm(spec.0.clone()), mlg_is_f32(spec.0.clone()))
+        seed = seed2
+        tensors.push((spec.0.clone(), spec.1.clone(), spec.2, data))
+    }
+    mlg_build_file(mlg_tiny_entries(), omit, tensors)
+}
+
+// The tiny fixture parsed, as the oracle opens the
+// written file.
+pub fn mellumgguf_tiny(omit: [str]) -> Gguf fails { GgufError } {
+    gguf_parse(mellumgguf_tiny_bytes(omit))?
+}
+
+// The same fixture as a header-level Gguf value
+// (identical meta and tensor infos, no tensor data).
+pub fn mellumgguf_tiny_headers(omit: [str]) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("mellum"))
+    meta.insert("mellum.rope.scaling.type", .Str("yarn"))
+    let u32s: Vec<(str, u32)> = [
+        ("block_count", 4), ("context_length", 4096), ("embedding_length", 128),
+        ("attention.head_count", 4), ("attention.head_count_kv", 2),
+        ("attention.key_length", 64), ("attention.value_length", 64),
+        ("attention.sliding_window", 32), ("rope.scaling.original_context_length", 256),
+        ("expert_count", 8), ("expert_used_count", 2), ("expert_feed_forward_length", 64),
+        ("feed_forward_length", 128),
+    ]
+    for p in u32s { if !mlg_omitted(omit, "mellum.${p.0}") { meta.insert("mellum.${p.0}", .U32(p.1)) } }
+    let f32s: Vec<(str, f32)> = [
+        ("attention.layer_norm_rms_epsilon", 0.000001), ("rope.freq_base", 500000.0),
+        ("rope.freq_base_swa", 500000.0), ("rope.scaling.factor", 16.0),
+        ("rope.scaling.yarn_beta_fast", 32.0), ("rope.scaling.yarn_beta_slow", 1.0),
+        ("rope.scaling.yarn_attn_factor", 1.2772589),
+    ]
+    for p in f32s { if !mlg_omitted(omit, "mellum.${p.0}") { meta.insert("mellum.${p.0}", .F32(p.1)) } }
+    if !mlg_omitted(omit, "mellum.attention.sliding_window_pattern") {
+        meta.insert("mellum.attention.sliding_window_pattern", .Arr([.Bool(true), .Bool(true), .Bool(true), .Bool(false)]))
+    }
+    if !mlg_omitted(omit, "mellum.expert_weights_norm") { meta.insert("mellum.expert_weights_norm", .Bool(true)) }
+    meta.insert("tokenizer.ggml.model", .Str("gpt2"))
+    meta.insert("tokenizer.ggml.pre", .Str("mellum2"))
+    let toks: Vec<Value> = Vec.new()
+    let npc = 0u64
+    for b in 0..256 {
+        let printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+        let tb = mlg_token_utf8(b, npc)
+        if !printable { npc = npc + 1 }
+        toks.push(.Str(std.text.from_utf8_lossy(tb.view_of())))
+    }
+    meta.insert("tokenizer.ggml.tokens", .Arr(toks))
+    let types: Vec<Value> = Vec.new()
+    for _ in 0..256 { types.push(.I32(1)) }
+    meta.insert("tokenizer.ggml.token_type", .Arr(types))
+    let no_merges: Vec<Value> = Vec.new()
+    meta.insert("tokenizer.ggml.merges", .Arr(no_merges))
+    meta.insert("tokenizer.ggml.bos_token_id", .U32(0))
+    meta.insert("tokenizer.ggml.eos_token_id", .U32(0))
+    meta.insert("tokenizer.ggml.add_bos_token", .Bool(false))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    for spec in mlg_tiny_specs() {
+        tensors.insert(spec.0.clone(), TensorInfo { name: spec.0.clone(), dims: spec.1.clone(), ty: spec.2, offset: 0, file: 0 })
+    }
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+priv fn mlg_config_of(g: Gguf) -> Option<ModelConfig> {
+    try {
+        .Some(model_config_from_gguf(g)?)
+    } catch {
+        ConfigError.Unsupported { .. } => .None,
+        ConfigError.Missing { .. } => .None,
+    }
+}
+
+priv fn mlg_config_ok(g: Gguf) -> bool {
+    try {
+        model_config_from_gguf(g)?
+        true
+    } catch {
+        ConfigError.Unsupported { .. } => false,
+        ConfigError.Missing { .. } => false,
+    }
+}
+
+priv fn mlg_config_err(g: Gguf) -> str {
+    try {
+        model_config_from_gguf(g)?
+        "no error"
+    } catch {
+        ConfigError.Unsupported { msg } => msg,
+        ConfigError.Missing { msg } => msg,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The production-headers fixture (tests/fixtures/
+// mellum-layout.json, transcribed): Mellum2.1-12B
+// headers, metadata only, tensors built from the blk.0
+// template over 28 layers as the oracle test builds
+// them.
+// ---------------------------------------------------------------------------
+
+priv fn mlg_production(with_norm: bool) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("mellum"))
+    let u32s: Vec<(str, u32)> = [
+        ("block_count", 28), ("context_length", 131072), ("embedding_length", 2304),
+        ("feed_forward_length", 7168), ("attention.head_count", 32),
+        ("attention.head_count_kv", 4), ("rope.scaling.original_context_length", 8192),
+        ("expert_count", 64), ("expert_used_count", 8), ("attention.key_length", 128),
+        ("attention.value_length", 128), ("expert_feed_forward_length", 896),
+        ("attention.sliding_window", 1024),
+    ]
+    for p in u32s { meta.insert("mellum.${p.0}", .U32(p.1)) }
+    meta.insert("mellum.rope.scaling.type", .Str("yarn"))
+    let f32s: Vec<(str, f32)> = [
+        ("rope.scaling.factor", 16.0), ("rope.scaling.yarn_attn_factor", 1.2772589),
+        ("rope.scaling.yarn_beta_fast", 32.0), ("rope.scaling.yarn_beta_slow", 1.0),
+        ("rope.freq_base", 500000.0), ("rope.freq_base_swa", 500000.0),
+        ("attention.layer_norm_rms_epsilon", 0.000001),
+    ]
+    for p in f32s { meta.insert("mellum.${p.0}", .F32(p.1)) }
+    let pat: Vec<Value> = Vec.new()
+    for _ in 0..7 {
+        pat.push(.Bool(true))
+        pat.push(.Bool(true))
+        pat.push(.Bool(true))
+        pat.push(.Bool(false))
+    }
+    meta.insert("mellum.attention.sliding_window_pattern", .Arr(pat))
+    if with_norm { meta.insert("mellum.expert_weights_norm", .Bool(true)) }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    let globals: Vec<(str, Vec<u64>)> = [
+        ("token_embd.weight", [2304, 98304]),
+        ("output.weight", [2304, 98304]),
+        ("output_norm.weight", [2304]),
+    ]
+    for t in globals {
+        let ty = if mlg_is_f32(t.0.clone()) { 0 } else { 30 }
+        tensors.insert(t.0.clone(), TensorInfo { name: t.0.clone(), dims: t.1.clone(), ty: ty, offset: 0, file: 0 })
+    }
+    let blocks: Vec<(str, Vec<u64>)> = [
+        ("attn_norm.weight", [2304]),
+        ("ffn_down_exps.weight", [896, 2304, 64]),
+        ("ffn_gate_exps.weight", [2304, 896, 64]),
+        ("ffn_up_exps.weight", [2304, 896, 64]),
+        ("ffn_gate_inp.weight", [2304, 64]),
+        ("ffn_norm.weight", [2304]),
+        ("attn_k_norm.weight", [128]),
+        ("attn_k.weight", [2304, 512]),
+        ("attn_output.weight", [4096, 2304]),
+        ("attn_q_norm.weight", [128]),
+        ("attn_q.weight", [2304, 4096]),
+        ("attn_v.weight", [2304, 512]),
+    ]
+    for i in 0..28 {
+        for t in blocks {
+            let name = "blk.${i}.${t.0}"
+            let ty = if mlg_is_f32(name.clone()) { 0 } else { 30 }
+            tensors.insert(name.clone(), TensorInfo { name: name, dims: t.1.clone(), ty: ty, offset: 0, file: 0 })
+        }
+    }
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's header/config-level cases (see the
+// header for the ones that stay Rust-side).
+// ---------------------------------------------------------------------------
+
+test "mellum tiny layout" {
+    let g = mellumgguf_tiny([])?
+    let c = mlg_config_of(mellumgguf_tiny([])?) ?? fail GgufError.Truncated
+    assert c.arch == "mellum"
+    assert c.layers == [.Attn, .Attn, .Attn, .Attn]
+    assert c.swa == [true, true, true, false]
+    assert c.rope_layer == [true, true, true, true]
+    assert c.n_swa == 32 && c.head_dim == 64 && c.n_rot == 64 && c.n_head == 4 && c.n_head_kv == 2
+    assert c.n_expert == 8 && c.n_expert_used == 2 && c.n_ff_exp == 64 && c.n_ff_shexp == 0
+    assert !c.q_gate && !c.router_sigmoid && !c.attn_sinks
+    for i in 0..4 { assert config_is_moe_layer(c.clone(), i) }
+    if c.mellum_rope is .Some(r) {
+        assert r.local_base == 500000.0 && c.rope_base == 500000.0 && r.factor == 16.0 && r.context == 4096 && r.original_context == 256
+        assert r.beta_fast == 32.0 && r.beta_slow == 1.0 && r.attention_factor == 1.2772589
+    } else { assert false }
+    let names = g.tensors.keys_view()
+    assert names.len() == 51
+    let n30 = 0u64
+    for n in names { if mlg_tensor(g.clone(), n)?.ty == 30 { n30 = n30 + 1 } }
+    assert n30 == 30
+    let up = mlg_tensor(g.clone(), "blk.0.ffn_up_exps.weight")?
+    let w = gguf_bytes(g.clone(), up)?
+    let cl = w.len() / 8
+    let first = w[0..cl]
+    let any_nz = false
+    for x in first { if x != 0 { any_nz = true } }
+    assert any_nz
+    for e in 1..8 {
+        assert w[e * cl..(e + 1) * cl] != first
+    }
+    for n in names {
+        let t = mlg_tensor(g.clone(), n)?
+        let fp32 = mlg_is_f32(n.clone())
+        assert t.ty == if fp32 { 0 } else { 30 }
+        assert t.offset % 32 == 0
+        let prod = 1u64
+        for d in t.dims { prod = prod * d }
+        assert gguf_bytes(g.clone(), t)?.len() == prod * if fp32 { 4 } else { 2 }
+    }
+    // The oracle's closing Model::load stays Rust-side
+    // (Model execution, declared in the header).
+}
+
+test "mellum malformed metadata" {
+    let cases: Vec<(str, Value)> = [
+        ("attention.head_count", .U32(0)), ("attention.head_count_kv", .U32(3)),
+        ("expert_used_count", .Bool(true)), ("expert_count", .U32(0)),
+        ("expert_used_count", .U32(0)), ("attention.sliding_window", .U32(0)),
+        ("expert_gating_func", .U32(2)), ("attention.value_length", .U32(32)),
+        ("expert_used_count", .U32(9)), ("expert_weights_norm", .Bool(false)),
+        ("rope.scaling.factor", .F32(std.f32.NAN)),
+        ("attention.sliding_window_pattern", .Arr([.Bool(true), .Bool(true), .Bool(true), .Bool(true)])),
+        ("rope.scaling.type", .Str("linear")), ("nextn_predict_layers", .U32(5)),
+    ]
+    for cs in cases {
+        let g = mellumgguf_tiny_headers([])
+        g.meta.insert("mellum.${cs.0}", cs.1.clone())
+        assert !mlg_config_ok(g)
+    }
+    assert !mlg_config_ok(mellumgguf_tiny_headers(["mellum.rope.freq_base_swa"]))
+}
+
+test "mellum malformed shapes" {
+    let names = mellumgguf_tiny_headers([]).tensors.keys_view()
+    for n in names {
+        let g1 = mellumgguf_tiny_headers([])
+        let kept: Map<str, TensorInfo> = Map.new()
+        for k in g1.tensors.keys_view() {
+            if k != n {
+                if g1.tensors.lookup(k) is .Some(t0) { kept.insert(k.clone(), t0) }
+            }
+        }
+        assert !mlg_config_ok(Gguf { moe: g1.moe, meta: g1.meta.clone(), tensors: kept, data: [], data_offset: 0 })
+        let g2 = mellumgguf_tiny_headers([])
+        let t = mlg_tensor(g2.clone(), n.clone())?
+        let dims2 = t.dims.clone()
+        dims2[0] = dims2[0] + 1
+        g2.tensors.insert(n.clone(), TensorInfo { name: t.name, dims: dims2, ty: t.ty, offset: t.offset, file: t.file })
+        assert !mlg_config_ok(g2)
+    }
+}
+
+test "mellum production headers" {
+    assert mlg_production(true).tensors.keys_view().len() == 339
+    for has_norm in [true, false] {
+        let c = mlg_config_of(mlg_production(has_norm)) ?? fail GgufError.Truncated
+        assert c.n_layer == 28 && c.n_embd == 2304 && c.n_vocab == 98304 && c.n_swa == 1024
+        assert c.head_dim == 128 && c.n_head == 32 && c.n_head_kv == 4
+        assert c.n_expert == 64 && c.n_expert_used == 8 && c.n_ff_exp == 896 && c.n_ff == 7168
+        let swa_n = 0u64
+        for b in c.swa { if b { swa_n = swa_n + 1 } }
+        assert swa_n == 21
+        if c.mellum_rope is .Some(r) {
+            assert r.context == 131072 && r.original_context == 8192 && r.factor == 16.0
+        } else { assert false }
+    }
+}
+
+test "mellum yarn log multiplier policy" {
+    let base_c = mlg_config_of(mellumgguf_tiny_headers([])) ?? fail GgufError.Truncated
+    let base_af = if base_c.mellum_rope is .Some(r0) { r0.attention_factor } else { 0.0 }
+    let neutrals: Vec<Value> = [.F32(0.0), .F32(-0.0), .F64(0.0), .U32(0), .I32(0)]
+    for v in neutrals {
+        let g = mellumgguf_tiny_headers([])
+        g.meta.insert("mellum.rope.scaling.yarn_log_multiplier", v.clone())
+        let c = mlg_config_of(g) ?? fail GgufError.Truncated
+        if c.mellum_rope is .Some(r) { assert r.attention_factor == base_af } else { assert false }
+    }
+    let bads: Vec<Value> = [
+        .F32(0.1), .F32(1.0), .F32(-0.1), .F64(0.05), .U32(1),
+        .F32(std.f32.NAN), .F32(std.f32.INFINITY), .F32(std.f32.NEG_INFINITY),
+        .Bool(false), .Bool(true), .Str("0"),
+    ]
+    for v in bads {
+        let g = mellumgguf_tiny_headers([])
+        g.meta.insert("mellum.rope.scaling.yarn_log_multiplier", v.clone())
+        assert mlg_config_err(g).contains("yarn_log_multiplier")
+    }
+}
+
+test "mellum yarn scalar fixtures" {
+    // Independent complex arithmetic: (0.75 - 0.5i) *
+    // exp(i * position * frequency) times
+    // 1 + ln(16)/10, from the oracle test text.
+    let cases: Vec<(u64, u64, u64, u64, f32, f32)> = [
+        (64, 256, 0, 0, 0.957944154, -0.638629436),
+        (64, 256, 33, 0, 0.625854765, 0.966338643),
+        (64, 256, 257, 5, -0.336838477, -1.100928880),
+        (64, 256, 257, 10, 1.092133338, -0.364347818),
+        (128, 8192, 33, 18, 1.119520067, 0.268662204),
+        (128, 8192, 257, 26, 1.144718311, 0.122981900),
+        (128, 8192, 8193, 35, 1.129142492, -0.224815016),
+        (128, 8192, 131071, 63, 0.970593892, -0.619235057),
+    ]
+    for cs in cases {
+        let (dim, ctx, pos, i, re, im) = cs
+        let x: Vec<f32> = Vec.new()
+        for _ in 0..dim { x.push(0.0) }
+        x[i] = 0.75
+        x[i + dim / 2] = -0.5
+        let rf = rope_freq_yarn(dim, 500000.0, ctx, 16.0, 32.0, 1.0, 1.2772589)
+        rope_freq_apply(rf, mut x, pos)
+        assert std.f32.abs(x[i] - re) < 0.000002 && std.f32.abs(x[i + dim / 2] - im) < 0.000002
+    }
+}
+
+test "mellum cpu only admission" {
+    // The config-predicate half of the oracle's
+    // cpu_only_admission_and_discovery (the serve
+    // discovery half stays Rust-side, declared).
+    assert is_supported_arch("mellum")
+    assert !supports_gpu_arch("mellum")
+    assert is_supported_arch_for("mellum", false)
+    assert !is_supported_arch_for("mellum", true)
+    for a in ["qwen3", "qwen3moe", "flint"] {
+        assert is_supported_arch_for(a, false)
+        assert is_supported_arch_for(a, true)
+    }
+    let cfg = mlg_config_of(mellumgguf_tiny_headers([])) ?? fail GgufError.Truncated
+    assert !config_supports_gpu(cfg.clone())
+    let err = try {
+        config_ensure_gpu_supported(cfg)?
+        "no error"
+    } catch {
+        ConfigError.Unsupported { msg } => msg,
+        ConfigError.Missing { msg } => msg,
+    }
+    assert err.contains("CPU execution")
+}
