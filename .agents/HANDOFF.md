@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 10 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 11 rewrite lane.
 
 ## Status
 
@@ -82,6 +82,15 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 10 rewrite lane.
 - Next, in spec Phase 5 order (model families, DeepSeek first — largest test surface): `src/deepseek/ops.rs` (284 LOC, pure ops with the family's host-runnable tests), then `src/deepseek/mod.rs` (272, family wiring/config surface), then `src/deepseek/mat.rs` (3,676) with `src/deepseek/mat/dev/tests.rs` (1,317) as its test body. The Model forward (~1,700 lines in model.rs) stays NOT PORTED until the threaded experts path and mellum cpu land.
 - In progress: nothing running.
 - Founder [THOX Report] email + SharePoint archive for this repo are handled by Sadie outside this lane (still owed as of this pass).
+- Phase 11 (2026-12-29, this pass):
+  - MODEL FAMILY INVENTORY landed in the spec (all 12 families + cascade, per-file LOC and purity classes); Phase 5 order set: DeepSeek first (75 oracle tests under `deepseek::`), then the DeepSeek remainder host-side first, then families by test surface.
+  - `deepseek_ops.emerald` NEW: `src/deepseek/ops.rs` COMPLETE (325 Emerald LOC vs 284 oracle LOC, 5 tests + chain_ok's test in the mat port = all 6 oracle tests). rms_norm pair, YaRN Rope (new/cs/angles/apply), hc_coeffs Sinkhorn, hc_collapse/hc_post, route, swiglu_clamp. NOT PORTED (declared): route's STRATA_DS_MARGIN env debug print.
+  - `deepseek_mod.emerald` NEW: `src/deepseek/mod.rs` config surface COMPLETE (487 vs 272, 4 tests, the port's own — the oracle module has no Rust tests). ds_config_from_gguf in full with the oracle's exact error strings, ds_expected_tensors (full table), ds_validate. Declared narrowing: negative I32 token_map ids rejected (gguf Value.as_u64 artifact).
+  - `deepseek_mat.emerald` NEW: `src/deepseek/mat.rs` PURE CORE (911 vs 3,676, 17 tests). DsMat host construction/slicing/row_into/matvec (F32, dequant, integer-dot forms), q8_roundtrip complete, matvec_many/matvec_rows host forms, chain_ok complete, reserve arithmetic, pure dev:: helpers (scratch geometry, budgets, gpu_fraction, expert_cards, batch_card, coldest, take/give_ts, room_from_usage, NoRoom message). 13 of the dev test body's 50 tests ported + chain_ok's from ops.rs; the rest stay with the Dev manager. NOT PORTED (declared): the whole Dev device manager, every GPU entry point, Mat upload/staged/madvise prefetch, matvec_rows_sets/many.
+  - CONSTANT CATCHES (Phase 10 lesson applied): reserve_for's arch keys are the families' ARCH constants (`kolibri1`, `raon1`, `hy_v4_flash`, `gigachat4`, `inkling2_loop`, `nemochonk`) read from oracle source — the port's first draft used directory names and would have returned 0 for Kolibri/Raon; ds_gpu_fraction's parser is mantissa-and-divide after digit accumulation failed the oracle's exact 0.6 case in the last bit. Three further failures during gating were this port's own test expectations (tensor-table count 51 not 45, q8_roundtrip's f16-rounded values), fixed against the oracle arithmetic; no oracle-behaviour bug was found in a ported function.
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 267 picked, 267 passed, 0 failed (241 prior + 5 ops + 4 mod + 17 mat), fresh verdicts at phase close (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (unwired_export for the new ds_* entry points, expected mid-port).
+  - Parity: Rust oracle on the Mac clone — `cargo test --release deepseek::` 73 passed / 0 failed / 2 ignored: ops 6/6 (all ported), mat::dev 48+2 ignored (13 ported cases among them; the Dev/Backend-bound rest stay Rust-side), forward 6, host_pins 6, host_prefill 4, chat 2, projector 1 (unported, Rust-side only), mod 0 (no oracle tests exist). No GPU on the host; no device execution claimed.
+  - Coverage: 29/138 fully ported, 19 core-ported, 89 untouched, main CLI surface only. Next: DeepSeek remainder host-side first — `host_pins.rs`, `host_prefill.rs`, `chat.rs` — then forward/moves/prefill_chain/mat-dev (device-bound, declared-boundary work), then Inkling 2.
 
 ## Key files
 
@@ -123,6 +132,9 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 10 rewrite lane.
 | `emerald/src/vulkan_preflight.emerald` | Core port of `src/vulkan/preflight.rs` (mmq/wspec policies, shared_memory_pairs); the pipeline-warming half is NOT PORTED |
 | `emerald/src/cuda_caps.emerald` | Capability-surface port of `src/cuda/mod.rs` (KV modes, arch predicates, QSA policy, smem/carveout arithmetic, kernel-name + QTYPES tables); driver FFI and the device runtime are NOT PORTED |
 | `emerald/src/vulkan_caps.emerald` | Capability-surface port of `src/vulkan/mod.rs` (subgroup/attn/memory predicates, SPV name tables as data, DRM parsing); the Vk device runtime is NOT PORTED |
+| `emerald/src/deepseek_ops.emerald` | Complete port of `src/deepseek/ops.rs`; the STRATA_DS_MARGIN debug print is NOT PORTED |
+| `emerald/src/deepseek_mod.emerald` | Config-surface port of `src/deepseek/mod.rs` (DsConfig derivation, expected tensors, validate); submodule wiring is declared, family modules live flat |
+| `emerald/src/deepseek_mat.emerald` | Pure-core port of `src/deepseek/mat.rs` (host DsMat, q8_roundtrip, chain_ok, reserve arithmetic, pure dev helpers); the Dev device manager and GPU entry points are NOT PORTED |
 | `emerald/src/config.emerald` | Complete port of `src/config.rs` + `src/mellum/config.rs` |
 | `emerald/src/sampling.emerald` | Complete port of `src/sampling.rs` |
 | `emerald/src/main.emerald` | CLI command surface port of `src/main.rs`; bodies are NOT PORTED stubs |
