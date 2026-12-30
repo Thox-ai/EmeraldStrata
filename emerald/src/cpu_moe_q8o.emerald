@@ -1,0 +1,498 @@
+// EmeraldStrata — emerald/src/cpu_moe_q8o.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_moe/q8o.rs (967 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// The Q8_0 formats and dot order derive from ggml (MIT License, ggml
+// authors), as noted in the oracle.
+//
+// Port status (Phase 6): the SCALAR core is complete — Q8O block
+// quantization (the oracle's quantize_q8o_block_scalar, whose contract
+// the AVX2 kernel is bound to: direct inverse 127/amax, round-ties-even,
+// clamp [-127, 127], f16 scale), the Q8OScratch buffer semantics, the
+// scalar dot_q8o over the four supported types (Q4_0, Q5_0, Q8_0,
+// IQ4NL) with the oracle's own unpack forms, the sequential row-group
+// and matvec/matmul forms (the oracle's fallback loop bodies), the
+// Q8_1-contract matmul_q8a for Q4_1/Q5_1 with its exact 8-lane FMA
+// accumulation order, ggml_uses_q8o, and the content fingerprint
+// (FNV-1a over lengths and value bits).
+//
+// NOT PORTED (declared): the AVX2 kernels (avx2::dot_q8o, dotn_q8o
+// tiles, dot4_rows_q8o) — SIMD kernels are never faked; on this
+// scalar path q8o_simd_enabled is false, exactly the oracle's
+// non-AVX2 build. Rayon chunking in matvec/matmul (scheduling only;
+// the sequential forms compute the same rows in the same order).
+// MvCache/MmCache OnceCell identity: the caches' value is allocation
+// reuse inside a forward scope, which the scratch port covers; the
+// debug fingerprint is ported as a pure function. The oracle
+// fingerprint also mixes the input slice's pointer; Blood has no
+// pointer identity, so the port fingerprints content only (declared).
+// q8o_opt_in / q8o_simd_enabled read env vars (STRATA_Q8O,
+// STRATA_SCALAR) behind OnceLocks — Blood has no env getter, so the
+// port exposes the pure predicates and reports the scalar defaults.
+//
+// Representational adaptations: Q8O { qs: [i8; 32], d: f16 } becomes
+// Vec<i8> of 32 + f16; Tensor slices become the weights port's owned
+// Tensor; the oracle's unreachable!() on unsupported dot types
+// becomes .None; closure-taking row_group becomes a Vec of activation
+// blocks. Q8OScratch::quantize rebuilds the buffer value instead of
+// mutating in place (Blood ownership); allocation reuse is an
+// implementation detail of the oracle, and the ported tests assert
+// the buffer's observable semantics, not its address.
+
+namespace emeraldstrata
+
+// Q8_0 activation block: one F16 scale for 32 signed values.
+pub struct Q8O {
+    pub qs: Vec<i8>,
+    pub d: f16,
+}
+
+// Reusable scratch buffer for Q8_0 activation quantization across
+// batched matmul calls (the oracle's Q8OScratch semantics).
+pub struct Q8OScratch {
+    pub buf: Vec<Q8O>,
+    pub blocks_per_input: u64,
+    pub count: u64,
+}
+
+pub fn q8o_scratch_new() -> Q8OScratch {
+    Q8OScratch { buf: Vec.new(), blocks_per_input: 0, count: 0 }
+}
+
+// Quantize every input into the scratch (the oracle's
+// Q8OScratch::quantize; inputs are equal-length, length % 32 == 0).
+pub fn q8o_scratch_quantize(inputs: Vec<Vec<f32>>) -> Q8OScratch {
+    if inputs.len() == 0 {
+        return Q8OScratch { buf: Vec.new(), blocks_per_input: 0, count: 0 }
+    }
+    let cols = inputs[0].len()
+    let bpi = cols / 32
+    let buf: Vec<Q8O> = Vec.filled(bpi * inputs.len(), Q8O { qs: Vec.filled(32, 0), d: std.f16.from_bits(0) })
+    for i in 0..inputs.len() {
+        for c in 0..bpi {
+            buf[i * bpi + c] = q8o_quantize_block_scalar(inputs[i][c * 32..c * 32 + 32])
+        }
+    }
+    Q8OScratch { buf: buf, blocks_per_input: bpi, count: inputs.len() }
+}
+
+pub fn q8o_scratch_blocks(s: Q8OScratch, i: u64) -> Vec<Q8O> {
+    let start = i * s.blocks_per_input
+    s.buf[start..start + s.blocks_per_input].to_vec()
+}
+
+// SIMD dispatch state on the scalar path: false, as in the oracle's
+// non-AVX2 build (STRATA_SCALAR / AVX2 machinery NOT PORTED).
+pub fn q8o_simd_enabled() -> bool {
+    false
+}
+
+// Quantize 32 f32 values into one Q8O block, scalar form (the
+// oracle's quantize_q8o_block_scalar; see the header for the exact
+// contract and its intentional difference from ggml's scalar ref).
+pub fn q8o_quantize_block_scalar(x: [f32]) -> Q8O {
+    let amax: f32 = 0.0
+    for v in x { amax = std.f32.max(amax, std.f32.abs(v)) }
+    let d = amax / 127.0
+    let inv = if amax == 0.0 { 0.0 } else { 127.0 / amax }
+    let qs: Vec<i8> = Vec.filled(32, 0)
+    for i in 0..32 {
+        let r = std.f32.round_ties_even(x[i] * inv)
+        let c = std.f32.clamp(r, -127.0, 127.0)
+        qs[i] = c.to_i8()
+    }
+    Q8O { qs: qs, d: std.f32.to_f16(d) }
+}
+
+// The dispatch form: scalar unless a SIMD path exists (none here).
+pub fn q8o_quantize_block(x: [f32]) -> Q8O {
+    q8o_quantize_block_scalar(x)
+}
+
+pub fn q8o_quantize(x: [f32]) -> Vec<Q8O> {
+    let out: Vec<Q8O> = Vec.new()
+    let nb = x.len() / 32
+    for i in 0..nb { out.push(q8o_quantize_block_scalar(x[i * 32..i * 32 + 32])) }
+    out
+}
+
+// The oracle's unpack_q4 family, returning (codes, scale): Q4_0 is
+// (HIGH=false, OFFSET=false), Q5_0 is (true, false), Q4_1 is
+// (false, true), Q5_1 is (true, true). The offset is returned
+// separately by q8o_unpack_q4_offset.
+priv fn q8o_unpack_q4(b: [u8], high: bool, offset: bool) -> (Vec<i16>, f32) {
+    let start: u64 = if offset { 4 } else { 2 }
+    let qh = if high { b[start].to_u32() | (b[start + 1].to_u32() << 8) | (b[start + 2].to_u32() << 16) | (b[start + 3].to_u32() << 24) } else { 0 }
+    let qo = if high { start + 4 } else { start }
+    let zero: i32 = if offset { 0 } else if high { 16 } else { 8 }
+    let codes: Vec<i16> = Vec.filled(32, 0)
+    for j in 0..16 {
+        let q = b[qo + j]
+        let lo = (q & 15).to_i32() | (((qh >> j.to_u32()) & 1).to_i32() * 16)
+        let hi = (q >> 4).to_i32() | (((qh >> (j + 16).to_u32()) & 1).to_i32() * 16)
+        codes[j] = (lo - zero).to_i16()
+        codes[j + 16] = (hi - zero).to_i16()
+    }
+    (codes, quant_h(b, 0))
+}
+
+priv fn q8o_unpack_q4_offset(b: [u8], offset: bool) -> f32 {
+    if offset { quant_h(b, 2) } else { 0.0 }
+}
+
+priv fn q8o_unpack_q8_0(b: [u8]) -> (Vec<i16>, f32) {
+    let codes: Vec<i16> = Vec.filled(32, 0)
+    for j in 0..32 { codes[j] = b[2 + j].to_i32().to_i8().to_i16() }
+    (codes, quant_h(b, 0))
+}
+
+priv fn q8o_unpack_iq4nl(b: [u8]) -> (Vec<i16>, f32) {
+    let codes: Vec<i16> = Vec.filled(32, 0)
+    for j in 0..16 {
+        codes[j] = KVALUES_IQ4NL[(b[2 + j] & 0xf).to_u64()].to_i16()
+        codes[j + 16] = KVALUES_IQ4NL[(b[2 + j] >> 4).to_u64()].to_i16()
+    }
+    (codes, quant_h(b, 0))
+}
+
+// The codes and scale of one block of a q8o-supported type.
+priv fn q8o_unpack(ty: GgmlType, b: [u8]) -> (Vec<i16>, f32) {
+    match ty {
+        .Q4_0 => q8o_unpack_q4(b, false, false),
+        .Q5_0 => q8o_unpack_q4(b, true, false),
+        .Q8_0 => q8o_unpack_q8_0(b),
+        _ => q8o_unpack_iq4nl(b),
+    }
+}
+
+// The scalar dot_q8o: sum over blocks of (scale * activation scale) *
+// signed_codes_dot(codes, activation codes), in block order. .None
+// for types outside {Q4_0, Q5_0, Q8_0, IQ4NL} (oracle: unreachable).
+pub fn q8o_dot_scalar(ty: GgmlType, row: [u8], x: Vec<Q8O>) -> Option<f32> {
+    match ty {
+        .Q4_0 => {},
+        .Q5_0 => {},
+        .Q8_0 => {},
+        .IQ4NL => {},
+        _ => return .None,
+    }
+    let bb = ggml_block_bytes(ty)
+    let sum: f32 = 0.0
+    let nb = row.len() / bb
+    for bi in 0..nb {
+        let b = row[bi * bb..bi * bb + bb]
+        let (codes, scale) = q8o_unpack(ty, b)
+        let dot = cmoe_signed_codes_dot(codes.view_of(), x[bi].qs.view_of())
+        sum = sum + (scale * x[bi].d.to_f32()) * dot.to_f32()
+    }
+    .Some(sum)
+}
+
+// The dispatch form (scalar here; AVX2 NOT PORTED).
+pub fn q8o_dot(ty: GgmlType, row: [u8], x: Vec<Q8O>) -> Option<f32> {
+    q8o_dot_scalar(ty, row, x)
+}
+
+// The sequential form of row_group_q8o_with_mode: out[i] =
+// dot_q8o(ty, row, xs[i]) * scale. The oracle's AVX2 packed tiles
+// compute the same values; its scalar fallback is this loop.
+pub fn q8o_row_group(ty: GgmlType, row: [u8], scale: f32, xs: Vec<Vec<Q8O>>) -> Option<Vec<f32>> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..xs.len() {
+        match q8o_dot(ty, row, xs[i].clone()) {
+            .Some(v) => out.push(v * scale),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+// True when a tensor can use Q8_0 activation kernels based purely on
+// format and width (the oracle's ggml_uses_q8o, over type and cols).
+pub fn q8o_ggml_uses(ty: GgmlType, cols: u64) -> bool {
+    let ok = match ty {
+        .Q4_0 => true,
+        .Q5_0 => true,
+        .Q8_0 => true,
+        .IQ4NL => true,
+        _ => false,
+    }
+    ok && cols % 32 == 0
+}
+
+// y = t . x for a single vector using Q8_0 activation quantization
+// (the oracle's matvec_q8o_cached sequential form).
+pub fn q8o_matvec(t: Tensor, x: [f32]) -> Option<Vec<f32>> {
+    let xq = q8o_quantize(x)
+    let rb = tensor_row_bytes(t)
+    let y: Vec<f32> = Vec.filled(t.rows, 0.0)
+    for r in 0..t.rows {
+        let row = t.data[r * rb..r * rb + rb]
+        match q8o_dot(t.ty, row, xq.clone()) {
+            .Some(v) => y[r] = v * t.scale,
+            .None => return .None,
+        }
+    }
+    .Some(y)
+}
+
+// One output vector per input, each input quantized once into the
+// scratch (the oracle's matmul_q8o_with_scratch / with_mode
+// sequential form; pack_all only selects SIMD tiling in the oracle
+// and is accepted-and-unused here, declared).
+pub fn q8o_matmul(t: Tensor, inputs: Vec<Vec<f32>>, pack_all: bool) -> Option<Vec<Vec<f32>>> {
+    let _ = pack_all
+    if inputs.len() == 0 { return .Some(Vec.new()) }
+    let s = q8o_scratch_quantize(inputs.clone())
+    let rb = tensor_row_bytes(t)
+    let n = s.count
+    let out: Vec<Vec<f32>> = Vec.new()
+    for j in 0..n { out.push(Vec.filled(t.rows, 0.0)) }
+    for r in 0..t.rows {
+        let row = t.data[r * rb..r * rb + rb]
+        let xs: Vec<Vec<Q8O>> = Vec.new()
+        for j in 0..n { xs.push(q8o_scratch_blocks(s.clone(), j)) }
+        match q8o_row_group(t.ty, row, t.scale, xs) {
+            .Some(vals) => {
+                for j in 0..n { out[j][r] = vals[j] }
+            },
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+// The Q8_1 contract matmul for Q4_1 / Q5_1 (the oracle's
+// matmul_q8a): each input block carries its Q8O quantization plus
+// the f16-rounded (amax / 127) * code-sum; per row, 8 dot lanes by
+// i / 4 accumulate with FMA in block order, the min correction
+// accumulates separately, and the row value is
+// ((a0 + a2) + (a1 + a3)) + offset, times t.scale — the oracle's
+// exact order. Rayon in the oracle is scheduling only.
+pub fn q8o_matmul_q8a(t: Tensor, inputs: Vec<Vec<f32>>) -> Option<Vec<Vec<f32>>> {
+    match t.ty {
+        .Q4_1 => {},
+        .Q5_1 => {},
+        _ => return .None,
+    }
+    let high = t.ty == .Q5_1
+    let bb = ggml_block_bytes(t.ty)
+    let rb = tensor_row_bytes(t)
+    let out: Vec<Vec<f32>> = Vec.new()
+    for inp in inputs {
+        let nb = inp.len() / 32
+        let packed_q: Vec<Q8O> = Vec.new()
+        let packed_sum: Vec<f32> = Vec.new()
+        for c in 0..nb {
+            let chunk = inp[c * 32..c * 32 + 32]
+            let q = q8o_quantize_block(chunk)
+            let max: f32 = 0.0
+            for v in chunk { max = std.f32.max(max, std.f32.abs(v)) }
+            let qsum: i32 = 0
+            for v in q.qs { qsum = qsum + v.to_i32() }
+            packed_q.push(q)
+            packed_sum.push(std.f32.to_f16((max / 127.0) * qsum.to_f32()).to_f32())
+        }
+        let y: Vec<f32> = Vec.filled(t.rows, 0.0)
+        for r in 0..t.rows {
+            let row = t.data[r * rb..r * rb + rb]
+            let acc: Vec<f32> = Vec.filled(8, 0.0)
+            let offset: f32 = 0.0
+            for blk in 0..nb {
+                let b = row[blk * bb..blk * bb + bb]
+                let (codes, d) = q8o_unpack_q4(b, high, true)
+                let m = q8o_unpack_q4_offset(b, true)
+                let q = packed_q[blk]
+                let dot: Vec<i32> = Vec.filled(8, 0)
+                for i in 0..32 { dot[i / 4] = dot[i / 4] + codes[i].to_i32() * q.qs[i].to_i32() }
+                let scale = d * q.d.to_f32()
+                for a in 0..8 { acc[a] = std.f32.fma(dot[a].to_f32(), scale, acc[a]) }
+                offset = offset + m * packed_sum[blk]
+            }
+            let a0 = acc[0] + acc[4]
+            let a1 = acc[1] + acc[5]
+            let a2 = acc[2] + acc[6]
+            let a3 = acc[3] + acc[7]
+            y[r] = (((a0 + a2) + (a1 + a3)) + offset) * t.scale
+        }
+        out.push(y)
+    }
+    .Some(out)
+}
+
+// Content fingerprint of a batch of inputs (the oracle's
+// input_fingerprint, FNV-1a over the batch length, each row's
+// length, and each value's bits; the oracle also mixes each row's
+// pointer, which has no Blood counterpart — declared in the header).
+pub fn q8o_input_fingerprint(inputs: Vec<Vec<f32>>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x100000001b3
+    let n = inputs.len()
+    for i in 0..8 { h = std.u64.wrapping_mul(h ^ ((n >> (8 * i)) & 0xff), prime) }
+    for row in inputs {
+        let m = row.len()
+        for i in 0..8 { h = std.u64.wrapping_mul(h ^ ((m >> (8 * i)) & 0xff), prime) }
+        for v in row {
+            let bits = std.f32.to_bits(v).to_u64()
+            for i in 0..8 { h = std.u64.wrapping_mul(h ^ ((bits >> (8 * i)) & 0xff), prime) }
+        }
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases (src/cpu_moe/q8o.rs mod tests).
+
+priv fn q8o_test_f16_bytes(v: f32) -> (u8, u8) {
+    let bits = std.f32.to_f16(v).to_bits()
+    ((bits & 0xff).to_u8(), (bits >> 8).to_u8())
+}
+
+test "q8o activations and partial rows" {
+    // The oracle's q8o_activations_and_partial_rows.
+    let first: Vec<f32> = Vec.filled(32, 0.0)
+    first[0] = 1.0
+    first[1] = -1.0
+    first[2] = 0.5
+    let q = q8o_quantize_block_scalar(first.view_of())
+    assert q.qs[0] == 127 && q.qs[1] == -127 && q.qs[2] == 64
+    assert q.d == std.f32.to_f16(1.0 / 127.0)
+    let input: Vec<f32> = Vec.new()
+    for i in 0..896 { input.push(((i * 13 % 101).to_f32() - 50.0) / 51.0) }
+    let xq = q8o_quantize(input.view_of())
+    assert xq.len() == 28
+    for ty in [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0] {
+        let rb = ggml_row_bytes(ty, 896)
+        let bb = ggml_block_bytes(ty)
+        let row: Vec<u8> = Vec.new()
+        for i in 0..rb { row.push(((i * 37 % 251) & 0xff).to_u8()) }
+        let (lo, hi) = q8o_test_f16_bytes(0.025)
+        for blk in 0..rb / bb { row[blk * bb] = lo; row[blk * bb + 1] = hi }
+        let w = dequant_row(ty, row.view_of(), 896)
+        let want: f64 = 0.0
+        for i in 0..896 {
+            want = want + w[i].to_f64() * xq[i / 32].d.to_f32().to_f64() * xq[i / 32].qs[i % 32].to_f64()
+        }
+        match q8o_dot_scalar(ty, row.view_of(), xq.clone()) {
+            .Some(got) => {
+                let diff = got.to_f64() - want
+                assert (if diff < 0.0 { -diff } else { diff }) < 1e-5 * std.f64.max(if want < 0.0 { -want } else { want }, 1.0)
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "q8o scalar rounds to even and uses direct inverse" {
+    // The oracle's q8o_scalar_rounds_to_even_and_uses_direct_inverse.
+    let ties: Vec<f32> = Vec.filled(32, 0.0)
+    let tv: [f32; 11] = [127.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5, 4.5, -4.5]
+    for i in 0..11 { ties[i] = tv[i] }
+    let q = q8o_quantize_block_scalar(ties.view_of())
+    let want: [i8; 11] = [127, 0, 0, 2, -2, 2, -2, 4, -4, 4, -4]
+    for i in 0..11 { assert q.qs[i] == want[i] }
+    for i in 11..32 { assert q.qs[i] == 0 }
+    assert q.d.to_bits() == std.f32.to_f16(1.0).to_bits()
+    let boundary: Vec<f32> = Vec.filled(32, 0.0)
+    boundary[0] = std.f32.from_bits(0x3d8c4623)
+    boundary[31] = std.f32.from_bits(0x3a541157)
+    assert q8o_quantize_block_scalar(boundary.view_of()).qs[31] == 2
+    let zq = q8o_quantize_block_scalar(Vec.filled(32, 0.0).view_of())
+    for i in 0..32 { assert zq.qs[i] == 0 }
+    assert zq.d.to_bits() == 0
+}
+
+test "q8o matvec matches dot bits" {
+    // The oracle's matvec_q8o_matches_dot_q8o_bits.
+    let (rows, cols) = (9u64, 896u64)
+    let x: Vec<f32> = Vec.new()
+    for i in 0..cols { x.push(((i * 19 + 3) % 97).to_f32() / 37.0 - 1.0) }
+    let xq = q8o_quantize(x.view_of())
+    for ty in [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0] {
+        let rb = ggml_row_bytes(ty, cols)
+        let bb = ggml_block_bytes(ty)
+        let data: Vec<u8> = Vec.new()
+        for i in 0..rows * rb { data.push(((i * 41 + 7) & 0xff).to_u8()) }
+        for blk in 0..rows * rb / bb {
+            let (lo, hi) = q8o_test_f16_bytes((blk.to_f32() - 9.0) / 800.0)
+            data[blk * bb] = lo
+            data[blk * bb + 1] = hi
+        }
+        let t = Tensor { ty: ty, cols: cols, rows: rows, data: data.clone(), scale: 1.25 }
+        match q8o_matvec(t, x.view_of()) {
+            .Some(y) => {
+                for r in 0..rows {
+                    let row = data[r * rb..r * rb + rb]
+                    match q8o_dot(ty, row, xq.clone()) {
+                        .Some(d) => assert std.f32.to_bits(y[r]) == std.f32.to_bits(d * 1.25),
+                        .None => assert false,
+                    }
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "q8o row group matches single dots" {
+    // The oracle's row_group_q8o_q4_q5_q8_packed_tiles_match_single_dot
+    // (its scalar fallback is this port's row group).
+    let cols: u64 = 896
+    let inputs: Vec<Vec<f32>> = Vec.new()
+    for j in 0..5 {
+        let inp: Vec<f32> = Vec.new()
+        for i in 0..cols { inp.push(((i * 19 + j * 31) % 97).to_f32() / 37.0 - 1.0) }
+        inputs.push(inp)
+    }
+    let xqs: Vec<Vec<Q8O>> = Vec.new()
+    for inp in inputs { xqs.push(q8o_quantize(inp.view_of())) }
+    for ty in [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0] {
+        let rb = ggml_row_bytes(ty, cols)
+        let bb = ggml_block_bytes(ty)
+        let row: Vec<u8> = Vec.new()
+        for i in 0..rb { row.push(((i * 41 + 7) & 0xff).to_u8()) }
+        for blk in 0..rb / bb {
+            let (lo, hi) = q8o_test_f16_bytes((blk.to_f32() - 9.0) / 800.0)
+            row[blk * bb] = lo
+            row[blk * bb + 1] = hi
+        }
+        for count in 1..6 {
+            match q8o_row_group(ty, row.view_of(), 1.125, xqs[0..count].to_vec()) {
+                .Some(got) => {
+                    for i in 0..count {
+                        match q8o_dot(ty, row.view_of(), xqs[i].clone()) {
+                            .Some(d) => assert std.f32.to_bits(got[i]) == std.f32.to_bits(d * 1.125),
+                            .None => assert false,
+                        }
+                    }
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "q8o scratch and fingerprint" {
+    // Scratch semantics (the oracle's q8o_scratch_reuses_buffer_across_calls,
+    // minus its allocation-pointer assertion, which has no Blood
+    // counterpart) and fingerprint determinism / sensitivity.
+    let a: Vec<f32> = Vec.new()
+    for i in 0..64 { a.push(i.to_f32() / 10.0 - 3.0) }
+    let b: Vec<f32> = Vec.new()
+    for i in 0..64 { b.push(3.0 - i.to_f32() / 10.0) }
+    let s = q8o_scratch_quantize([a.clone(), b.clone()])
+    assert s.count == 2 && s.blocks_per_input == 2 && s.buf.len() == 4
+    let first = q8o_scratch_blocks(s.clone(), 0)
+    assert first.len() == 2
+    let s2 = q8o_scratch_quantize([a.clone()])
+    assert s2.count == 1 && s2.buf.len() == 2
+    let fp1 = q8o_input_fingerprint([a.clone(), b.clone()])
+    let fp2 = q8o_input_fingerprint([a.clone(), b.clone()])
+    assert fp1 == fp2
+    let c = a.clone()
+    c[5] = 99.0
+    assert q8o_input_fingerprint([c, b.clone()]) != fp1
+    assert q8o_ggml_uses(.Q4_0, 896) && !q8o_ggml_uses(.Q4_0, 890) && !q8o_ggml_uses(.Q4K, 896)
+}

@@ -1,0 +1,150 @@
+// EmeraldStrata — emerald/src/cpu_moe_partial_q8k.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_moe/partial_q8k.rs (93 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 6): the eligibility predicate is ported
+// exactly, and the batched matmul is ported in its sequential
+// scalar form: partial_matmul_q8k_scalar computes, per input, the
+// cmoe_matvec_q8k_scalar rows — which is the oracle
+// matmul_q8k_partial contract (batch[j][r] bit-equal to the single
+// matvec) with the scalar dot in place of the oracle's affine dot.
+//
+// Declared differences (honest, not silent):
+//   - The oracle's partial_block_dot / partial_block_dot4 select the
+//     AFFINE kernels (affine_dot1 / affine_kernel, SIMD or scalar);
+//     the affine path is NOT PORTED in this rewrite (see
+//     cpu_moe.emerald's header: quant's emit-closure unpack API has
+//     no Blood counterpart). The Emerald form uses the dedicated
+//     scalar dots, whose integer parts are identical to the affine
+//     forms for these types but whose float rounding can differ in
+//     the last bit from the oracle's affine bits. The oracle's own
+//     tests assert dequant agreement at 1e-4 relative and
+//     batch-vs-matvec bit equality — both asserted below — not bit
+//     equality with the affine kernel.
+//   - The predicate uses cmoe_affine_block_elems with
+//     prefer_shared = true: in the oracle's scalar builds (no AVX2,
+//     STRATA_SCALAR unset) prefer_shared_int() is true, which is
+//     this port's configuration.
+
+namespace emeraldstrata
+
+// True when `ty` and `cols` need partial Q8K block handling
+// (divisible by the quant block size, not by 256).
+pub fn partial_q8k_eligible(ty: GgmlType, cols: u64) -> bool {
+    match cmoe_affine_block_elems(ty, true) {
+        .Some(elems) => cols % elems == 0 && cols % 256 != 0,
+        .None => false,
+    }
+}
+
+// The batched matmul over partial-Q8K rows, sequential scalar form:
+// out[j] is the matvec of input j, bit-equal to
+// cmoe_matvec_q8k_scalar by construction. .None when the type's
+// scalar dot is not ported.
+pub fn partial_matmul_q8k_scalar(t: Tensor, xq: Vec<Vec<Q8K>>) -> Option<Vec<Vec<f32>>> {
+    let out: Vec<Vec<f32>> = Vec.new()
+    for j in 0..xq.len() {
+        let tj = Tensor { ty: t.ty, cols: t.cols, rows: t.rows, data: t.data.clone(), scale: t.scale }
+        match cmoe_matvec_q8k_scalar(tj, xq[j].clone()) {
+            .Some(y) => out.push(y),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases (src/cpu_moe/partial_q8k.rs mod
+// tests), with the header's declared dot substitution.
+
+priv fn partial_test_f16_bytes(v: f32) -> (u8, u8) {
+    let bits = std.f32.to_f16(v).to_bits()
+    ((bits & 0xff).to_u8(), (bits >> 8).to_u8())
+}
+
+test "partial q8k rows match dequantized reference" {
+    // The oracle's partial_q8k_rows_match_dequantized_reference.
+    let (rows, cols, count) = (3u64, 896u64, 5u64)
+    assert partial_q8k_eligible(.Q4_0, 896)
+    assert !partial_q8k_eligible(.Q4_0, 1024)
+    assert !partial_q8k_eligible(.F32, 896)
+    for ty in [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0] {
+        let rb = ggml_row_bytes(ty, cols)
+        let bb = ggml_block_bytes(ty)
+        let data: Vec<u8> = Vec.new()
+        for i in 0..rows * rb { data.push(((i * 37 % 251) & 0xff).to_u8()) }
+        let (lo, hi) = partial_test_f16_bytes(0.025)
+        for blk in 0..rows * rb / bb { data[blk * bb] = lo; data[blk * bb + 1] = hi }
+        let t = Tensor { ty: ty, cols: cols, rows: rows, data: data.clone(), scale: 1.25 }
+        let inputs: Vec<Vec<Q8K>> = Vec.new()
+        for j in 0..count {
+            let inp: Vec<f32> = Vec.new()
+            for i in 0..cols { inp.push(((i * 13 + j * 17) % 97).to_f32() / 37.0 - 1.0) }
+            inputs.push(cmoe_quantize_q8k(inp.view_of()))
+        }
+        match partial_matmul_q8k_scalar(t, inputs.clone()) {
+            .Some(batch) => {
+                for j in 0..count {
+                    match cmoe_matvec_q8k_scalar(Tensor { ty: ty, cols: cols, rows: rows, data: data.clone(), scale: 1.25 }, inputs[j].clone()) {
+                        .Some(one) => {
+                            for r in 0..rows {
+                                assert std.f32.to_bits(batch[j][r]) == std.f32.to_bits(one[r])
+                                let w = dequant_row(ty, data[r * rb..r * rb + rb], cols)
+                                let want: f64 = 0.0
+                                for i in 0..cols {
+                                    let y = inputs[j][i / 256]
+                                    want = want + w[i].to_f64() * y.d.to_f64() * y.qs[i % 256].to_f64()
+                                }
+                                let want_scaled = want * 1.25
+                                let diff = one[r].to_f64() - want_scaled
+                                let adiff = if diff < 0.0 { -diff } else { diff }
+                                let awant = if want_scaled < 0.0 { -want_scaled } else { want_scaled }
+                                assert adiff < 1e-4 * std.f64.max(awant, 1.0)
+                            }
+                        },
+                        .None => assert false,
+                    }
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "partial q8k high amplitude matches dequantized reference" {
+    // The oracle's partial_q8k_high_amplitude_matches_dequantized_reference.
+    let (rows, cols) = (3u64, 896u64)
+    let act: Vec<f32> = Vec.new()
+    for i in 0..cols { act.push((((i * 29) % 97).to_f32() / 48.5 - 1.0) * 3.0e5) }
+    let xq = cmoe_quantize_q8k(act.view_of())
+    for ty in [GgmlType.Q4_0, GgmlType.Q5_0, GgmlType.Q8_0] {
+        let rb = ggml_row_bytes(ty, cols)
+        let bb = ggml_block_bytes(ty)
+        let data: Vec<u8> = Vec.new()
+        for i in 0..rows * rb { data.push(((i * 41 + 9) & 0xff).to_u8()) }
+        let (lo, hi) = partial_test_f16_bytes(0.025)
+        for blk in 0..rows * rb / bb { data[blk * bb] = lo; data[blk * bb + 1] = hi }
+        let t = Tensor { ty: ty, cols: cols, rows: rows, data: data.clone(), scale: 1.25 }
+        match partial_matmul_q8k_scalar(t, [xq.clone()]) {
+            .Some(batch) => {
+                for r in 0..rows {
+                    let w = dequant_row(ty, data[r * rb..r * rb + rb], cols)
+                    let want: f64 = 0.0
+                    for i in 0..cols {
+                        let y = xq[i / 256]
+                        want = want + w[i].to_f64() * y.d.to_f64() * y.qs[i % 256].to_f64()
+                    }
+                    let want_scaled = want * 1.25
+                    let diff = batch[0][r].to_f64() - want_scaled
+                    let adiff = if diff < 0.0 { -diff } else { diff }
+                    let awant = if want_scaled < 0.0 { -want_scaled } else { want_scaled }
+                    assert adiff <= 1e-4 * std.f64.max(awant, 1.0)
+                }
+            },
+            .None => assert false,
+        }
+    }
+}

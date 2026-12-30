@@ -1,0 +1,323 @@
+// EmeraldStrata — emerald/src/cpu_moe_kquant_fma.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_moe/kquant_fma.rs (1,010 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// The FMA accumulation order derives from llama.cpp commit 7b923e6
+// ggml_vec_dot_q4_K_q8_K / ggml_vec_dot_q6_K_q8_K (MIT License, ggml
+// authors), as documented in the oracle.
+//
+// Port status (Phase 6): the module's POLICY surface is complete and
+// its arithmetic contract is ported as the scalar equivalent, per
+// the rewrite's delta_avx2 pattern: the oracle's own test-module
+// scalar references (ref_q4k_7b923e6 / ref_q6k_7b923e6) implement the
+// exact lane-wise FMA order of the AVX2+FMA kernels — 8 f32 lanes
+// accumulated with FMA across superblocks, one horizontal reduction
+// at the end (plus the 4-lane min correction for Q4_K) — and they are
+// ported here as kquant_ref_q4k_fma / kquant_ref_q6k_fma using
+// std.f32.fma, so the Emerald form computes the FMA order's values
+// lane by lane, not the scalar-order kernel's. The oracle's
+// non-gated test (reference_agrees_closely_with_scalar_kernels) is
+// ported below and checks them against the cpu_moe scalar dots at
+// the oracle's 1e-4 tolerance.
+//
+// NOT PORTED (declared): the AVX2+FMA and AVX-512 VNNI kernel bodies
+// themselves (mod simd, mod vnni kernels) — SIMD kernels are never
+// faked. kquant_is_supported reports false: the kernels are
+// x86_64 AVX2+FMA only, and this port has no x86 SIMD. The vnni
+// span-dot selection over kernel pointers becomes a tag
+// (KquantKernelTag): the only tags that map to SimdFma are the VNNI
+// kernel tags, which no Emerald dispatch produces.
+//
+// Adaptations: default_policy reads STRATA_KQUANT_FMA through an
+// explicit parameter (Blood has no env getter); the oracle's
+// OnceLock caching is process state, not math, and is dropped.
+
+namespace emeraldstrata
+
+// Accumulation policy for K-quant (Q4_K, Q6_K) x Q8_K dot products
+// (the oracle's KQuantAccumPolicy).
+@derive(Copy, Eq, Show)
+pub enum KQuantAccumPolicy {
+    ScalarOrder,
+    SimdFma,
+}
+
+// A kernel identity for policy inference (the oracle's
+// policy_for_dot compares function pointers; Blood ports compare
+// tags). Only the VNNI FMA kernels carry the SimdFma policy.
+@derive(Copy, Eq, Show)
+pub enum KquantKernelTag {
+    VnniDotQ4k,
+    VnniDotQ6k,
+    VnniSpanQ4k,
+    VnniSpanQ6k,
+    Other,
+}
+
+// The default policy: ScalarOrder (the oracle's KQuantAccumPolicy
+// default).
+pub fn kquant_policy_default() -> KQuantAccumPolicy {
+    .ScalarOrder
+}
+
+// The process default for a STRATA_KQUANT_FMA value: SimdFma only
+// when the value is exactly "1" (the oracle's default_policy).
+pub fn kquant_default_policy(env_value: Option<str>) -> KQuantAccumPolicy {
+    match env_value {
+        .Some(v) => if v == "1" { .SimdFma } else { .ScalarOrder },
+        .None => .ScalarOrder,
+    }
+}
+
+// Whether the AVX2+FMA kernels can run: false here (x86-only SIMD,
+// NOT PORTED; the oracle's is_supported is likewise false on every
+// non-x86_64-AVX2 build).
+pub fn kquant_is_supported() -> bool {
+    false
+}
+
+// True when `ty` has a dedicated SIMD FMA accumulation kernel
+// (the oracle's supports_type).
+pub fn kquant_supports_type(ty: GgmlType) -> bool {
+    match ty {
+        .Q4K => true,
+        .Q6K => true,
+        _ => false,
+    }
+}
+
+// The policy corresponding to a resolved kernel (the oracle's
+// policy_for_dot): SimdFma only for the VNNI Q4_K/Q6_K kernels of
+// the matching type, ScalarOrder otherwise.
+pub fn kquant_policy_for_dot(ty: GgmlType, kernel: KquantKernelTag) -> KQuantAccumPolicy {
+    match (ty, kernel) {
+        (.Q4K, .VnniDotQ4k) => .SimdFma,
+        (.Q4K, .VnniSpanQ4k) => .SimdFma,
+        (.Q6K, .VnniDotQ6k) => .SimdFma,
+        (.Q6K, .VnniSpanQ6k) => .SimdFma,
+        _ => .ScalarOrder,
+    }
+}
+
+// Exact horizontal reduction of 8 f32 lanes (hsum_float_8 in
+// llama.cpp 7b923e6, as written in the oracle's test reference).
+priv fn kquant_hsum8(a: [f32; 8]) -> f32 {
+    let s0 = a[0] + a[4]
+    let s1 = a[1] + a[5]
+    let s2 = a[2] + a[6]
+    let s3 = a[3] + a[7]
+    (s0 + s2) + (s1 + s3)
+}
+
+// Exact horizontal reduction of 4 f32 lanes (the acc_m reduction).
+priv fn kquant_hsum4(a: [f32; 4]) -> f32 {
+    (a[0] + a[2]) + (a[1] + a[3])
+}
+
+// Scalar implementation of the exact lane-wise arithmetic order of
+// llama.cpp 7b923e6 ggml_vec_dot_q4_K_q8_K (AVX2+FMA), ported from
+// the oracle's test reference ref_q4k_7b923e6.
+pub fn kquant_ref_q4k_fma(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let acc: Vec<f32> = Vec.filled(8, 0.0)
+    let acc_m: Vec<f32> = Vec.filled(4, 0.0)
+    let nb = row.len() / 144
+    for bi in 0..nb {
+        let b = row[bi * 144..bi * 144 + 144]
+        let y = xq[bi]
+        let sumi: Vec<i32> = Vec.filled(8, 0)
+        for j in 0..4 {
+            let (s0v, _) = scale_min_k4(2 * j, b[4..16])
+            let (s1v, _) = scale_min_k4(2 * j + 1, b[4..16])
+            let s0 = s0v.to_i32()
+            let s1 = s1v.to_i32()
+            for l in 0..8 {
+                let pl: i32 = 0
+                let ph: i32 = 0
+                for t in 0..4 {
+                    let byte = b[16 + 32 * j + 4 * l + t]
+                    pl = pl + (byte & 0xf).to_i32() * y.qs[64 * j + 4 * l + t].to_i32()
+                    ph = ph + (byte >> 4).to_i32() * y.qs[64 * j + 32 + 4 * l + t].to_i32()
+                }
+                sumi[l] = sumi[l] + s0 * pl + s1 * ph
+            }
+        }
+        let d = y.d * quant_h(b, 0)
+        let dmin = -y.d * quant_h(b, 2)
+        for l in 0..4 {
+            let (_, m0) = scale_min_k4(2 * l, b[4..16])
+            let (_, m1) = scale_min_k4(2 * l + 1, b[4..16])
+            let q8s0 = y.bs[4 * l].to_i32() + y.bs[4 * l + 1].to_i32()
+            let q8s1 = y.bs[4 * l + 2].to_i32() + y.bs[4 * l + 3].to_i32()
+            let prod = m0.to_i32() * q8s0 + m1.to_i32() * q8s1
+            acc_m[l] = std.f32.fma(dmin, prod.to_f32(), acc_m[l])
+        }
+        for l in 0..8 {
+            acc[l] = std.f32.fma(d, sumi[l].to_f32(), acc[l])
+        }
+    }
+    let a8: [f32; 8] = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]]
+    let a4: [f32; 4] = [acc_m[0], acc_m[1], acc_m[2], acc_m[3]]
+    kquant_hsum8(a8) + kquant_hsum4(a4)
+}
+
+// Scalar implementation of the exact lane-wise arithmetic order of
+// llama.cpp 7b923e6 ggml_vec_dot_q6_K_q8_K (AVX2+FMA), ported from
+// the oracle's test reference ref_q6k_7b923e6.
+pub fn kquant_ref_q6k_fma(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let acc: Vec<f32> = Vec.filled(8, 0.0)
+    let nb = row.len() / 210
+    for bi in 0..nb {
+        let b = row[bi * 210..bi * 210 + 210]
+        let y = xq[bi]
+        let sumi: Vec<i32> = Vec.filled(8, 0)
+        for n in 0..2 {
+            let w: Vec<Vec<u8>> = Vec.new()
+            for _ in 0..4 { w.push(Vec.filled(32, 0)) }
+            for idx in 0..32 {
+                let ql0 = b[64 * n + idx]
+                let ql1 = b[64 * n + 32 + idx]
+                let qh = b[128 + 32 * n + idx]
+                w[0][idx] = (ql0 & 0xf) | ((qh & 3) << 4)
+                w[1][idx] = (ql1 & 0xf) | (((qh >> 2) & 3) << 4)
+                w[2][idx] = (ql0 >> 4) | (((qh >> 4) & 3) << 4)
+                w[3][idx] = (ql1 >> 4) | ((qh >> 6) << 4)
+            }
+            for kk in 0..4 {
+                let g = 8 * n + 2 * kk
+                let s_lo = b[192 + g].to_i32().to_i8().to_i32()
+                let s_hi = b[192 + g + 1].to_i32().to_i8().to_i32()
+                for l in 0..8 {
+                    let scale = if l < 4 { s_lo } else { s_hi }
+                    let p: i32 = 0
+                    for t in 0..4 {
+                        let idx = 4 * l + t
+                        p = p + w[kk][idx].to_i32() * y.qs[128 * n + 32 * kk + idx].to_i32()
+                    }
+                    sumi[l] = sumi[l] + scale * p
+                }
+            }
+        }
+        let d = y.d * quant_h(b, 208)
+        for l in 0..8 {
+            let s0 = b[192 + 2 * l].to_i32().to_i8().to_i32()
+            let s1 = b[192 + 2 * l + 1].to_i32().to_i8().to_i32()
+            let q8sclsub = (y.bs[2 * l].to_i32() * s0 + y.bs[2 * l + 1].to_i32() * s1) << 5
+            let adj = sumi[l] - q8sclsub
+            acc[l] = std.f32.fma(d, adj.to_f32(), acc[l])
+        }
+    }
+    let a8: [f32; 8] = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]]
+    kquant_hsum8(a8)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases (src/cpu_moe/kquant_fma.rs mod tests).
+
+priv fn kquant_test_lcg(state: u64) -> u64 {
+    std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+}
+
+priv fn kquant_test_f16_bytes(v: f32) -> (u8, u8) {
+    let bits = std.f32.to_f16(v).to_bits()
+    ((bits & 0xff).to_u8(), (bits >> 8).to_u8())
+}
+
+priv fn kquant_test_q4k_row(blocks: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let row: Vec<u8> = Vec.filled(blocks * 144, 0)
+    for blk in 0..blocks {
+        let b = blk * 144
+        state = kquant_test_lcg(state)
+        let sign_d = if state & 1 == 0 { 1.0 } else { -1.0 }
+        state = kquant_test_lcg(state)
+        let sign_dm = if state & 1 == 0 { 1.0 } else { -1.0 }
+        state = kquant_test_lcg(state)
+        let d = sign_d * (0.015 + (state & 0xff).to_f32() * 0.002)
+        state = kquant_test_lcg(state)
+        let dm = sign_dm * (0.01 + (state & 0xff).to_f32() * 0.0015)
+        let (lo, hi) = kquant_test_f16_bytes(d)
+        row[b] = lo
+        row[b + 1] = hi
+        let (lo2, hi2) = kquant_test_f16_bytes(dm)
+        row[b + 2] = lo2
+        row[b + 3] = hi2
+        for i in 4..144 {
+            state = kquant_test_lcg(state)
+            row[b + i] = ((state >> 32) & 0xff).to_u8()
+        }
+    }
+    row
+}
+
+priv fn kquant_test_q6k_row(blocks: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let row: Vec<u8> = Vec.filled(blocks * 210, 0)
+    for blk in 0..blocks {
+        let b = blk * 210
+        for i in 0..208 {
+            state = kquant_test_lcg(state)
+            row[b + i] = ((state >> 32) & 0xff).to_u8()
+        }
+        if blk == 0 {
+            row[b + 192] = 128
+            row[b + 193] = 255
+            row[b + 194] = 0
+            row[b + 195] = 1
+            row[b + 196] = 127
+        }
+        state = kquant_test_lcg(state)
+        let sign_d = if state & 1 == 0 { 1.0 } else { -1.0 }
+        state = kquant_test_lcg(state)
+        let d = sign_d * (0.01 + (state & 0xff).to_f32() * 0.002)
+        let (lo, hi) = kquant_test_f16_bytes(d)
+        row[b + 208] = lo
+        row[b + 209] = hi
+    }
+    row
+}
+
+priv fn kquant_test_q8k(blocks: u64, seed: u64) -> Vec<Q8K> {
+    let state = seed
+    let x: Vec<f32> = Vec.filled(blocks * 256, 0.0)
+    for i in 0..blocks * 256 {
+        state = kquant_test_lcg(state)
+        let r = ((state >> 32) & 0xffffffff).to_i32().to_f32() / 2147483647.0
+        x[i] = r * 3.5
+    }
+    cmoe_quantize_q8k(x.view_of())
+}
+
+test "kquant fma references agree closely with scalar kernels" {
+    // The oracle's reference_agrees_closely_with_scalar_kernels
+    // (non-gated on every platform).
+    for blocks in [1u64, 3, 9] {
+        let q4 = kquant_test_q4k_row(blocks, 0x1111 + blocks)
+        let q6 = kquant_test_q6k_row(blocks, 0x2222 + blocks)
+        let xq = kquant_test_q8k(blocks, 0x3333 + blocks)
+        let r4 = kquant_ref_q4k_fma(q4.view_of(), xq.clone())
+        let s4 = cmoe_dot_q4k(q4.view_of(), xq.clone())
+        let tol4 = 1e-4 * std.f32.max(std.f32.abs(s4), 1.0)
+        assert std.f32.abs(r4 - s4) <= tol4
+        let r6 = kquant_ref_q6k_fma(q6.view_of(), xq.clone())
+        let s6 = cmoe_dot_q6k(q6.view_of(), xq.clone())
+        let tol6 = 1e-4 * std.f32.max(std.f32.abs(s6), 1.0)
+        assert std.f32.abs(r6 - s6) <= tol6
+    }
+}
+
+test "kquant policy surface" {
+    // The pure parts of the oracle's dispatch_policy_default_and_opt_in.
+    assert kquant_policy_default() == .ScalarOrder
+    assert kquant_default_policy(.Some("1")) == .SimdFma
+    assert kquant_default_policy(.Some("0")) == .ScalarOrder
+    assert kquant_default_policy(.None) == .ScalarOrder
+    assert kquant_supports_type(.Q4K) && kquant_supports_type(.Q6K)
+    assert !kquant_supports_type(.Q5K) && !kquant_supports_type(.Q8_0)
+    assert !kquant_is_supported()
+    assert kquant_policy_for_dot(.Q4K, .VnniDotQ4k) == .SimdFma
+    assert kquant_policy_for_dot(.Q6K, .VnniSpanQ6k) == .SimdFma
+    assert kquant_policy_for_dot(.Q4K, .VnniDotQ6k) == .ScalarOrder
+    assert kquant_policy_for_dot(.Q4K, .Other) == .ScalarOrder
+}

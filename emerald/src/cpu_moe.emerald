@@ -1,0 +1,1098 @@
+// EmeraldStrata — emerald/src/cpu_moe.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/cpu_moe.rs
+// (7,503 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// The integer kernels below derive from llama.cpp ggml_vec_dot_*_q8_K_generic
+// (MIT License, ggml authors), as noted in the oracle.
+//
+// Port status (Phase 6): the SCALAR CORE is ported — Q8K activation
+// quantization (the oracle's non-AVX2 scalar path, which the AVX2 path is
+// contract-bound to match), the dedicated scalar integer dots for every
+// type that has one (IQ2/IQ3/IQ1 families, Q2/Q3/Q4/Q5/Q6 K-quants, Q4_0
+// family, Q8_0, Q2_0, TQ1_0, NVFP4), signed_codes_dot / affine_codes_dot
+// (scalar forms), the float dots (F8 E4M3, MXFP8, trellis TQ2T/TQK6/TQK7),
+// shared_int_by_default, the scalar int_dot selection table (dedicated
+// types), flip, the x8 block-size constants, the sequential matvec_q8k
+// (the oracle's per-row loop body; its Rayon chunking is scheduling only),
+// and claim_down's claim arithmetic over plain counters.
+//
+// NOT PORTED (declared, with reasons):
+//   - The entire `mod avx2` (lines ~610-3740 of the oracle), the SSSE3 and
+//     AVX-512 modules, and every SIMD kernel: SIMD kernels are never faked
+//     in this rewrite; the scalar references above are their contract.
+//   - affine_dot1 / affine_kernel / grouped_affine_dot / affine_dot (the
+//     shared integer path for PTQ1_0, PTQ1R, TQ2_0, Q1_0, PQ2_0, Q8_1,
+//     Q8K, MXFP4): they are built on quant's unpack_* emit-closure API;
+//     Blood 0.0.26 stored closures cannot capture (Phase 3 finding), and
+//     the quant port exposes f32 dequantizers, not code unpackers. So
+//     cmoe_int_dot_scalar returns .None for exactly those types, and
+//     cmoe_affine_block_elems takes the oracle's prefer_shared_int gate
+//     as an explicit parameter (env reading is a known Blood gap).
+//   - int_dot / int_dot4 / int_dot8 / int_dot16 runtime dispatch (CPUID,
+//     env OnceLocks, function-pointer identity): the scalar selection is
+//     ported; the dispatch is platform state, not math.
+//   - rows_x8 and the x8 tiles (SIMD), matmul_q8k_with_dot4's batched
+//     tiles (dot4 kernels + Rayon), batch_rows / group_rows (Rayon),
+//     projection / fused path selection (Model-bound), and experts /
+//     experts_fused / experts_multi / expert_rows* (Model-bound forward
+//     bodies over the thread pool — they land with the Model forward).
+//   - claim_down's spin/yield wait: the sequential form returns .None
+//     when only pending (usize::MAX) experts remain; the oracle spins
+//     until another thread clears one.
+//
+// Representational adaptations (declared):
+//   - Q8K { qs: [i8; 256], bs: [i16; 16], d } becomes Vec<i8> / Vec<i16>
+//     fields of the same lengths.
+//   - The oracle's function-pointer parameters (matvec_q8k's `dot`)
+//     become dispatch on GgmlType through cmoe_int_dot_scalar.
+//   - SIGNS is computed from KSIGNS_IQ2XS on use instead of a static
+//     table built in a const block; values identical.
+//   - grouped() takes a precomputed Vec<i32> of the 16 group scales in
+//     place of the oracle's scale closure (closures cannot capture).
+//   - Float accumulation order mirrors the oracle everywhere: per-block
+//     f32 adds in block order, grouped integer sums exact in i32.
+
+namespace emeraldstrata
+
+// One Q8_K activation block: 256 int8 codes, the 16 group sums of 16
+// codes (for the min terms of Q2_K and Q4_K), and the block scale.
+@derive(Eq, Show)
+pub struct Q8K {
+    pub qs: Vec<i8>,
+    pub bs: Vec<i16>,
+    pub d: f32,
+}
+
+// Row byte sizes of the x8 tiled layouts (oracle constants).
+pub const CMOE_X8_BLOCK: u64 = 1216
+pub const CMOE_Q6_X8_BLOCK: u64 = 2208
+pub const CMOE_Q2_X8_BLOCK: u64 = 2368
+pub const CMOE_Q8_X8_BLOCK: u64 = 288
+
+// The f16 at byte offset `o` of `b` (the oracle's d16, via quant_h).
+priv fn cmoe_d16(b: [u8], o: u64) -> f32 {
+    quant_h(b, o)
+}
+
+// Sign byte j (0..8) of the IQ2/IQ3 sign field `idx`: -1 when the
+// KSIGNS_IQ2XS bit is set, else 1 (the oracle's SIGNS table).
+priv fn cmoe_sign(idx: u64, j: u64) -> i32 {
+    if (KSIGNS_IQ2XS[idx] >> j.to_u8()) & 1 != 0 { -1 } else { 1 }
+}
+
+// Quantizes `x` in blocks of 256; a short last block is zero-padded
+// (the oracle's quantize_q8k).
+pub fn cmoe_quantize_q8k(x: [f32]) -> Vec<Q8K> {
+    let out: Vec<Q8K> = Vec.new()
+    let nb = (x.len() + 255) / 256
+    for bi in 0..nb {
+        let start = bi * 256
+        let n = if x.len() - start < 256 { x.len() - start } else { 256 }
+        let b: Vec<f32> = Vec.filled(256, 0.0)
+        for i in 0..n { b[i] = x[start + i] }
+        out.push(cmoe_quantize_q8k_block(b.view_of()))
+    }
+    out
+}
+
+// One block (the oracle's quantize_q8k_block, scalar path): the first
+// value of largest magnitude sets the scale; codes are
+// round-ties-even(-127 / max * v), capped at 127, so a block never
+// holds -128.
+priv fn cmoe_quantize_q8k_block(b: [f32]) -> Q8K {
+    let amax: f32 = 0.0
+    for v in b { amax = std.f32.max(amax, std.f32.abs(v)) }
+    let max: f32 = 0.0
+    if amax != 0.0 {
+        for v in b {
+            if std.f32.abs(v) == amax { max = v; break }
+        }
+    }
+    if max == 0.0 {
+        return Q8K { qs: Vec.filled(256, 0), bs: Vec.filled(16, 0), d: 0.0 }
+    }
+    let is = -127.0 / max
+    let qs: Vec<i8> = Vec.filled(256, 0)
+    for i in 0..256 {
+        let q = std.f32.round_ties_even(is * b[i]).to_i32()
+        qs[i] = (if q < 127 { q } else { 127 }).to_i8()
+    }
+    let bs: Vec<i16> = Vec.filled(16, 0)
+    for g in 0..16 {
+        let s: i32 = 0
+        for i in 0..16 { s = s + qs[g * 16 + i].to_i32() }
+        bs[g] = s.to_i16()
+    }
+    Q8K { qs: qs, bs: bs, d: 1.0 / is }
+}
+
+// Dot of 8 grid values (bytes of `g`) times the SIGNS signs times `q`.
+priv fn cmoe_dot8(g: u64, sign_idx: u64, q: [i8], qo: u64) -> i32 {
+    let s: i32 = 0
+    for j in 0..8 {
+        let gv = ((g >> (8 * j)) & 0xff).to_i32().to_i8().to_i32()
+        s = s + gv * cmoe_sign(sign_idx, j) * q[qo + j].to_i32()
+    }
+    s
+}
+
+// Dot of 8 grid values times explicit signs (Vec<i8> of 8) times `q`.
+priv fn cmoe_dot8sg(g: u64, sg: [i8], q: [i8], qo: u64) -> i32 {
+    let s: i32 = 0
+    for j in 0..8 {
+        let gv = ((g >> (8 * j)) & 0xff).to_i32().to_i8().to_i32()
+        s = s + gv * sg[j].to_i32() * q[qo + j].to_i32()
+    }
+    s
+}
+
+// Dot of 8 IQ1 grid values (-1, 0, 1, as u64 lanes) with `q`.
+priv fn cmoe_dot1(g: u64, q: [i8], qo: u64) -> i32 {
+    let s: i32 = 0
+    for j in 0..8 {
+        let gv = ((g >> (8 * j)) & 0xff).to_i32().to_i8().to_i32()
+        s = s + gv * q[qo + j].to_i32()
+    }
+    s
+}
+
+// Sum over the 16 groups of 16 of scales[j] * (a . q) over group j
+// (the oracle's grouped, with its scale closure precomputed).
+priv fn cmoe_grouped(a: [i8], q: [i8], scales: [i32]) -> i32 {
+    let total: i32 = 0
+    for j in 0..16 {
+        let s: i32 = 0
+        for i in 0..16 { s = s + a[j * 16 + i].to_i32() * q[j * 16 + i].to_i32() }
+        total = total + scales[j] * s
+    }
+    total
+}
+
+pub fn cmoe_dot_iq2xs(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 74
+    for bi in 0..nb {
+        let b = row[bi * 74..bi * 74 + 74]
+        let y = xq[bi]
+        let bsum: i32 = 0
+        for ib in 0..8 {
+            let s0: i32 = 0
+            let s1: i32 = 0
+            for l in 0..4 {
+                let o = 2 + 2 * (4 * ib + l)
+                let q = b[o].to_u32() | (b[o + 1].to_u32() << 8)
+                let part = cmoe_dot8(IQ2XS_GRID[(q & 511).to_u64()], (q >> 9).to_u64(), y.qs.view_of(), 32 * ib + 8 * l)
+                if l < 2 { s0 = s0 + part } else { s1 = s1 + part }
+            }
+            let sc = b[66 + ib].to_i32()
+            bsum = bsum + s0 * (2 * (sc & 0xf) + 1) + s1 * (2 * (sc >> 4) + 1)
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * bsum.to_f32()
+    }
+    0.125 * sumf
+}
+
+pub fn cmoe_dot_iq2xxs(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 66
+    for bi in 0..nb {
+        let b = row[bi * 66..bi * 66 + 66]
+        let y = xq[bi]
+        let bsum: i32 = 0
+        for ib in 0..8 {
+            let aux = b[6 + 8 * ib].to_u64() | (b[7 + 8 * ib].to_u64() << 8) | (b[8 + 8 * ib].to_u64() << 16) | (b[9 + 8 * ib].to_u64() << 24)
+            let s: i32 = 0
+            for l in 0..4 {
+                s = s + cmoe_dot8(IQ2XXS_GRID[b[2 + 8 * ib + l].to_u64()], ((aux >> (7 * l)) & 127), y.qs.view_of(), 32 * ib + 8 * l)
+            }
+            bsum = bsum + s * (2 * (aux >> 28).to_i32() + 1)
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * bsum.to_f32()
+    }
+    0.125 * sumf
+}
+
+pub fn cmoe_dot_iq2s(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 82
+    for bi in 0..nb {
+        let b = row[bi * 82..bi * 82 + 82]
+        let y = xq[bi]
+        let bsum: i32 = 0
+        for ib in 0..8 {
+            let s0: i32 = 0
+            let s1: i32 = 0
+            for h in 0..2 {
+                let sh: i32 = 0
+                for ll in 0..2 {
+                    let l = 2 * h + ll
+                    let gidx = b[2 + 4 * ib + l].to_u64() | ((b[66 + ib].to_u64() << (8 - 2 * l)) & 0x300)
+                    let sg: Vec<i8> = Vec.filled(8, 0)
+                    for j in 0..8 { sg[j] = (1 - 2 * ((b[34 + 4 * ib + l] >> j.to_u8()) & 1).to_i32()).to_i8() }
+                    sh = sh + cmoe_dot8sg(IQ2S_GRID[gidx], sg.view_of(), y.qs.view_of(), 32 * ib + 8 * l)
+                }
+                if h == 0 { s0 = sh } else { s1 = sh }
+            }
+            let sc = b[74 + ib].to_i32()
+            bsum = bsum + s0 * (2 * (sc & 0xf) + 1) + s1 * (2 * (sc >> 4) + 1)
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * bsum.to_f32()
+    }
+    0.125 * sumf
+}
+
+pub fn cmoe_dot_iq1s(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 50
+    for bi in 0..nb {
+        let b = row[bi * 50..bi * 50 + 50]
+        let y = xq[bi]
+        let s: i32 = 0
+        let s1: i32 = 0
+        for ib in 0..8 {
+            let qh = (b[34 + 2 * ib].to_u32() | (b[35 + 2 * ib].to_u32() << 8)).to_u64()
+            let ls = 2 * ((qh >> 12) & 7).to_i32() + 1
+            let part: i32 = 0
+            for l in 0..4 {
+                part = part + cmoe_dot1(IQ1S_GRID[b[2 + 4 * ib + l].to_u64() | (((qh >> (3 * l)) & 7) << 8)], y.qs.view_of(), 32 * ib + 8 * l)
+            }
+            s = s + ls * part
+            let sgn = if qh & 0x8000 != 0 { -1 } else { 1 }
+            s1 = s1 + ls * sgn * (y.bs[2 * ib].to_i32() + y.bs[2 * ib + 1].to_i32())
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * (s.to_f32() + 0.125 * s1.to_f32())
+    }
+    sumf
+}
+
+// IQ1_M block scale: the top 4 bits of the four scale words.
+priv fn cmoe_iq1m_d(b: [u8]) -> f32 {
+    let sc0 = b[48].to_u32() | (b[49].to_u32() << 8)
+    let sc1 = b[50].to_u32() | (b[51].to_u32() << 8)
+    let sc2 = b[52].to_u32() | (b[53].to_u32() << 8)
+    let sc3 = b[54].to_u32() | (b[55].to_u32() << 8)
+    let bits = ((sc0 >> 12) | ((sc1 >> 8) & 0xf0) | ((sc2 >> 4) & 0xf00) | (sc3 & 0xf000)).to_u16()
+    std.f16.from_bits(bits).to_f32()
+}
+
+// Scale of values 16 * (2 * ib + h)..+16 of an IQ1_M block.
+priv fn cmoe_iq1m_ls(b: [u8], ib: u64, h: u64) -> i32 {
+    let w = b[48 + ib / 2 * 2].to_u64() | (b[49 + ib / 2 * 2].to_u64() << 8)
+    2 * ((w >> (6 * (ib % 2) + 3 * h)) & 7).to_i32() + 1
+}
+
+pub fn cmoe_dot_iq1m(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 56
+    for bi in 0..nb {
+        let b = row[bi * 56..bi * 56 + 56]
+        let y = xq[bi]
+        let s1: i32 = 0
+        let s2: i32 = 0
+        for ib in 0..8 {
+            for l in 0..4 {
+                let qh = (b[32 + 2 * ib + l / 2] >> (4 * (l % 2)).to_u8()).to_u64()
+                let qo = 32 * ib + 8 * l
+                let ls = cmoe_iq1m_ls(b, ib, l / 2)
+                s1 = s1 + ls * cmoe_dot1(IQ1S_GRID[b[4 * ib + l].to_u64() | ((qh & 7) << 8)], y.qs.view_of(), qo)
+                let qsum: i32 = 0
+                for i in 0..8 { qsum = qsum + y.qs[qo + i].to_i32() }
+                let sgn = if qh & 8 != 0 { -1 } else { 1 }
+                s2 = s2 + ls * sgn * qsum
+            }
+        }
+        sumf = sumf + cmoe_iq1m_d(b) * y.d * (s1.to_f32() + 0.125 * s2.to_f32())
+    }
+    sumf
+}
+
+pub fn cmoe_dot_iq3xxs(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 98
+    for bi in 0..nb {
+        let b = row[bi * 98..bi * 98 + 98]
+        let y = xq[bi]
+        let bsum: i32 = 0
+        for ib in 0..8 {
+            let aux = b[66 + 4 * ib].to_u64() | (b[67 + 4 * ib].to_u64() << 8) | (b[68 + 4 * ib].to_u64() << 16) | (b[69 + 4 * ib].to_u64() << 24)
+            let s: i32 = 0
+            for l in 0..4 {
+                let g1 = IQ3XXS_GRID[b[2 + 8 * ib + 2 * l].to_u64()].to_u64()
+                let g2 = IQ3XXS_GRID[b[2 + 8 * ib + 2 * l + 1].to_u64()].to_u64()
+                let g = g1 | (g2 << 32)
+                s = s + cmoe_dot8(g, ((aux >> (7 * l)) & 127), y.qs.view_of(), 32 * ib + 8 * l)
+            }
+            bsum = bsum + s * (2 * (aux >> 28).to_i32() + 1)
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * bsum.to_f32()
+    }
+    0.25 * sumf
+}
+
+pub fn cmoe_dot_iq3s(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 110
+    for bi in 0..nb {
+        let b = row[bi * 110..bi * 110 + 110]
+        let y = xq[bi]
+        let bsum: i32 = 0
+        for ib in 0..8 {
+            let s: i32 = 0
+            for l in 0..4 {
+                let g1 = IQ3S_GRID[b[2 + 8 * ib + 2 * l].to_u64() | ((b[66 + ib].to_u64() << (8 - 2 * l)) & 256)].to_u64()
+                let g2 = IQ3S_GRID[b[2 + 8 * ib + 2 * l + 1].to_u64() | ((b[66 + ib].to_u64() << (7 - 2 * l)) & 256)].to_u64()
+                let g = g1 | (g2 << 32)
+                let sg: Vec<i8> = Vec.filled(8, 0)
+                for j in 0..8 { sg[j] = if (b[74 + 4 * ib + l] >> j.to_u8()) & 1 != 0 { -1 } else { 1 } }
+                s = s + cmoe_dot8sg(g, sg.view_of(), y.qs.view_of(), 32 * ib + 8 * l)
+            }
+            let scb = (b[106 + ib / 2] >> (4 * (ib % 2)).to_u8()) & 0xf
+            bsum = bsum + s * (2 * scb.to_i32() + 1)
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * bsum.to_f32()
+    }
+    sumf
+}
+
+pub fn cmoe_dot_iq4xs(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 136
+    for bi in 0..nb {
+        let b = row[bi * 136..bi * 136 + 136]
+        let y = xq[bi]
+        let dd = cmoe_d16(b, 0) * y.d
+        let sh = b[2].to_u32() | (b[3].to_u32() << 8)
+        for ib in 0..8 {
+            let ls = ((b[4 + ib / 2] >> (4 * (ib % 2)).to_u8()) & 0xf).to_i32() | (((sh >> (2 * ib).to_u32()) & 3).to_i32() << 4)
+            let s: i32 = 0
+            for j in 0..16 {
+                let q = b[8 + 16 * ib + j]
+                s = s + y.qs[32 * ib + j].to_i32() * KVALUES_IQ4NL[(q & 0xf).to_u64()].to_i32() + y.qs[32 * ib + j + 16].to_i32() * KVALUES_IQ4NL[(q >> 4).to_u64()].to_i32()
+            }
+            sumf = sumf + dd * (ls - 32).to_f32() * s.to_f32()
+        }
+    }
+    sumf
+}
+
+pub fn cmoe_dot_iq4nl(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 18
+    for bi in 0..nb {
+        let b = row[bi * 18..bi * 18 + 18]
+        let y = xq[bi / 8]
+        let o = (bi % 8) * 32
+        let s: i32 = 0
+        for j in 0..16 {
+            let q = b[2 + j]
+            s = s + KVALUES_IQ4NL[(q & 0xf).to_u64()].to_i32() * y.qs[o + j].to_i32() + KVALUES_IQ4NL[(q >> 4).to_u64()].to_i32() * y.qs[o + j + 16].to_i32()
+        }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * s.to_f32()
+    }
+    sumf
+}
+
+pub fn cmoe_dot_nvfp4(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 36
+    for bi in 0..nb {
+        let b = row[bi * 36..bi * 36 + 36]
+        let y = xq[bi / 4]
+        let o = (bi % 4) * 64
+        let block: f32 = 0.0
+        for s in 0..4 {
+            let v: i32 = 0
+            for j in 0..8 {
+                let q = b[4 + 8 * s + j]
+                v = v + KVALUES_FP4[(q & 0xf).to_u64()].to_i32() * y.qs[o + 16 * s + j].to_i32() + KVALUES_FP4[(q >> 4).to_u64()].to_i32() * y.qs[o + 16 * s + j + 8].to_i32()
+            }
+            block = block + ue4m3(b[s]) * y.d * v.to_f32()
+        }
+        sumf = sumf + block
+    }
+    sumf
+}
+
+pub fn cmoe_dot_q2k(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 84
+    for bi in 0..nb {
+        let b = row[bi * 84..bi * 84 + 84]
+        let y = xq[bi]
+        let a: Vec<i8> = Vec.filled(256, 0)
+        for i in 0..256 { a[i] = ((b[16 + 32 * (i / 128) + i % 32] >> (2 * ((i / 32) % 4)).to_u8()) & 3).to_i8() }
+        let scales: Vec<i32> = Vec.filled(16, 0)
+        for j in 0..16 { scales[j] = (b[j] & 0xf).to_i32() }
+        let s = cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of())
+        let m: i32 = 0
+        for j in 0..16 { m = m + (b[j] >> 4).to_i32() * y.bs[j].to_i32() }
+        sumf = sumf + y.d * cmoe_d16(b, 80) * s.to_f32() - y.d * cmoe_d16(b, 82) * m.to_f32()
+    }
+    sumf
+}
+
+pub fn cmoe_dot_q3k(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 110
+    for bi in 0..nb {
+        let b = row[bi * 110..bi * 110 + 110]
+        let y = xq[bi]
+        let sc = q3k_scales(b)
+        let a: Vec<i8> = Vec.filled(256, 0)
+        for i in 0..256 {
+            let k = (i / 32) % 4 + 4 * (i / 128)
+            let code = ((b[32 + 32 * (i / 128) + i % 32] >> (2 * (k % 4)).to_u8()) & 3).to_i32()
+            a[i] = (code - (if (b[i % 32] >> k.to_u8()) & 1 != 0 { 0 } else { 4 })).to_i8()
+        }
+        let scales: Vec<i32> = Vec.filled(16, 0)
+        for j in 0..16 { scales[j] = sc[j].to_i32() - 32 }
+        sumf = sumf + cmoe_d16(b, 108) * y.d * cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of()).to_f32()
+    }
+    sumf
+}
+
+// Q2_0: 64 values (q - 1) * d with q in 0..4, four to a byte; four
+// blocks per Q8_K block. The oracle sums (q . qs) and subtracts the
+// group-sum total m, which is the (q - 1) form in integer arithmetic.
+pub fn cmoe_dot_q2_0(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 18
+    for bi in 0..nb {
+        let b = row[bi * 18..bi * 18 + 18]
+        let y = xq[bi / 4]
+        let o = (bi % 4) * 64
+        let s: i32 = 0
+        for j in 0..64 { s = s + ((b[2 + j / 4] >> (2 * (j % 4)).to_u8()) & 3).to_i32() * y.qs[o + j].to_i32() }
+        let m: i32 = 0
+        for j in 0..4 { m = m + y.bs[o / 16 + j].to_i32() }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * (s - m).to_f32()
+    }
+    sumf
+}
+
+// TQ1_0: five base-3 trits per byte in qs, four in qh; values -1, 0, 1
+// times d.
+pub fn cmoe_dot_tq1_0(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let pow3: [u8; 5] = [1, 3, 9, 27, 81]
+    let sumf: f32 = 0.0
+    let nb = row.len() / 54
+    for bi in 0..nb {
+        let b = row[bi * 54..bi * 54 + 54]
+        let y = xq[bi]
+        let s: i32 = 0
+        for n in 0..5 {
+            for m in 0..32 { s = s + cmoe_trit(b[m], n, pow3) * y.qs[32 * n + m].to_i32() }
+        }
+        for n in 0..5 {
+            for m in 0..16 { s = s + cmoe_trit(b[32 + m], n, pow3) * y.qs[160 + 16 * n + m].to_i32() }
+        }
+        for n in 0..4 {
+            for j in 0..4 { s = s + cmoe_trit(b[48 + j], n, pow3) * y.qs[240 + 4 * n + j].to_i32() }
+        }
+        sumf = sumf + cmoe_d16(b, 52) * y.d * s.to_f32()
+    }
+    sumf
+}
+
+priv fn cmoe_trit(v: u8, n: u64, pow3: [u8; 5]) -> i32 {
+    (((v.to_u32() * pow3[n].to_u32()) & 0xff) * 3 >> 8).to_i32() - 1
+}
+
+// Q4_0 (t=2, 18 bytes), Q4_1 (3, 20), Q5_0 (6, 22), Q5_1 (7, 24):
+// block bytes, offset of the 32 high bits (0 = none) and of the 16
+// bytes of nibbles (the oracle's q4_layout).
+priv fn cmoe_q4_layout(t: u64) -> (u64, u64, u64) {
+    match t {
+        2 => (18, 0, 2),
+        3 => (20, 0, 4),
+        6 => (22, 2, 6),
+        _ => (24, 4, 8),
+    }
+}
+
+// The block's m in value = d * q + m: its own for Q4_1 / Q5_1, -8 d or
+// -16 d for Q4_0 / Q5_0 (the oracle's q4_min).
+priv fn cmoe_q4_min(t: u64, b: [u8]) -> f32 {
+    match t {
+        3 => cmoe_d16(b, 2),
+        7 => cmoe_d16(b, 2),
+        2 => -8.0 * cmoe_d16(b, 0),
+        _ => -16.0 * cmoe_d16(b, 0),
+    }
+}
+
+pub fn cmoe_dot_q4(t: u64, row: [u8], xq: Vec<Q8K>) -> f32 {
+    let (bb, oh, oq) = cmoe_q4_layout(t)
+    let sumf: f32 = 0.0
+    let nb = row.len() / bb
+    for bi in 0..nb {
+        let b = row[bi * bb..bi * bb + bb]
+        let y = xq[bi / 8]
+        let o = (bi % 8) * 32
+        let qh = if oh > 0 { b[oh].to_u32() | (b[oh + 1].to_u32() << 8) | (b[oh + 2].to_u32() << 16) | (b[oh + 3].to_u32() << 24) } else { 0 }
+        let s: i32 = 0
+        for j in 0..16 {
+            let lo = (b[oq + j] & 0xf).to_i32() | (((qh >> j.to_u32()) & 1).to_i32() * 16)
+            let hi = (b[oq + j] >> 4).to_i32() | (((qh >> (j + 16).to_u32()) & 1).to_i32() * 16)
+            s = s + lo * y.qs[o + j].to_i32() + hi * y.qs[o + j + 16].to_i32()
+        }
+        let bsum = y.bs[o / 16].to_i32() + y.bs[o / 16 + 1].to_i32()
+        sumf = sumf + y.d * (cmoe_d16(b, 0) * s.to_f32() + cmoe_q4_min(t, b) * bsum.to_f32())
+    }
+    sumf
+}
+
+pub fn cmoe_dot_q8_0(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 34
+    for bi in 0..nb {
+        let b = row[bi * 34..bi * 34 + 34]
+        let y = xq[bi / 8]
+        let o = (bi % 8) * 32
+        let s: i32 = 0
+        for j in 0..32 { s = s + b[2 + j].to_i32().to_i8().to_i32() * y.qs[o + j].to_i32() }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * s.to_f32()
+    }
+    sumf
+}
+
+pub fn cmoe_dot_q4k(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 144
+    for bi in 0..nb {
+        let b = row[bi * 144..bi * 144 + 144]
+        let y = xq[bi]
+        let a: Vec<i8> = Vec.filled(256, 0)
+        for i in 0..256 { a[i] = ((b[16 + 32 * (i / 64) + i % 32] >> (4 * ((i / 32) % 2)).to_u8()) & 0xf).to_i8() }
+        let scales: Vec<i32> = Vec.filled(16, 0)
+        let mins: Vec<i32> = Vec.filled(8, 0)
+        for j in 0..8 {
+            let (_, mj) = scale_min_k4(j, b[4..16])
+            mins[j] = mj.to_i32()
+        }
+        // grouped scales are sm[j / 2].0 for group j (16 groups).
+        for j in 0..16 {
+            let (sj, _) = scale_min_k4(j / 2, b[4..16])
+            scales[j] = sj.to_i32()
+        }
+        let s = cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of())
+        let m: i32 = 0
+        for j in 0..8 { m = m + mins[j] * (y.bs[2 * j].to_i32() + y.bs[2 * j + 1].to_i32()) }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * s.to_f32() - cmoe_d16(b, 2) * y.d * m.to_f32()
+    }
+    sumf
+}
+
+pub fn cmoe_dot_q5k(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 176
+    for bi in 0..nb {
+        let b = row[bi * 176..bi * 176 + 176]
+        let y = xq[bi]
+        let a: Vec<i8> = Vec.filled(256, 0)
+        for j in 0..4 {
+            for l in 0..32 {
+                let q = b[48 + 32 * j + l]
+                let h = b[16 + l] >> (2 * j).to_u8()
+                a[64 * j + l] = ((q & 0xf) | ((h & 1) << 4)).to_i8()
+                a[64 * j + 32 + l] = ((q >> 4) | ((h & 2) << 3)).to_i8()
+            }
+        }
+        let scales: Vec<i32> = Vec.filled(16, 0)
+        let mins: Vec<i32> = Vec.filled(8, 0)
+        for j in 0..8 {
+            let (_, mj) = scale_min_k4(j, b[4..16])
+            mins[j] = mj.to_i32()
+        }
+        for j in 0..16 {
+            let (sj, _) = scale_min_k4(j / 2, b[4..16])
+            scales[j] = sj.to_i32()
+        }
+        let s = cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of())
+        let m: i32 = 0
+        for j in 0..8 { m = m + mins[j] * (y.bs[2 * j].to_i32() + y.bs[2 * j + 1].to_i32()) }
+        sumf = sumf + cmoe_d16(b, 0) * y.d * s.to_f32() - cmoe_d16(b, 2) * y.d * m.to_f32()
+    }
+    sumf
+}
+
+pub fn cmoe_dot_q6k(row: [u8], xq: Vec<Q8K>) -> f32 {
+    let sumf: f32 = 0.0
+    let nb = row.len() / 210
+    for bi in 0..nb {
+        let b = row[bi * 210..bi * 210 + 210]
+        let y = xq[bi]
+        let a: Vec<i8> = Vec.filled(256, 0)
+        for n in 0..2 {
+            for l in 0..32 {
+                let ql0 = b[64 * n + l]
+                let ql1 = b[64 * n + 32 + l]
+                let qh = b[128 + 32 * n + l]
+                a[128 * n + l] = (((ql0 & 0xf) | ((qh & 3) << 4)).to_i32() - 32).to_i8()
+                a[128 * n + 32 + l] = (((ql1 & 0xf) | (((qh >> 2) & 3) << 4)).to_i32() - 32).to_i8()
+                a[128 * n + 64 + l] = (((ql0 >> 4) | (((qh >> 4) & 3) << 4)).to_i32() - 32).to_i8()
+                a[128 * n + 96 + l] = (((ql1 >> 4) | ((qh >> 6) << 4)).to_i32() - 32).to_i8()
+            }
+        }
+        let s: i32 = 0
+        for j in 0..16 {
+            let scj = b[192 + j].to_i32().to_i8().to_i32()
+            let part: i32 = 0
+            for i in 0..16 { part = part + a[j * 16 + i].to_i32() * y.qs[j * 16 + i].to_i32() }
+            s = s + scj * part
+        }
+        sumf = sumf + cmoe_d16(b, 208) * y.d * s.to_f32()
+    }
+    sumf
+}
+
+// The scalar signed-codes dot (the oracle's signed_codes_dot).
+pub fn cmoe_signed_codes_dot(w: [i16], q: [i8]) -> i32 {
+    let s: i32 = 0
+    for i in 0..w.len() { s = s + w[i].to_i32() * q[i].to_i32() }
+    s
+}
+
+// The scalar affine codes dot: 16 partial sums by position mod 16,
+// summed in order (the oracle's affine_codes_dot scalar form).
+pub fn cmoe_affine_codes_dot(codes: [u8], q: [i8]) -> i32 {
+    let sums: Vec<i32> = Vec.filled(16, 0)
+    let n = codes.len()
+    let ngroups = n / 16
+    for g in 0..ngroups {
+        for i in 0..16 { sums[i] = sums[i] + codes[g * 16 + i].to_i32() * q[g * 16 + i].to_i32() }
+    }
+    let total: i32 = 0
+    for i in 0..16 { total = total + sums[i] }
+    total
+}
+
+// True for the types whose default integer path is the shared
+// (affine) one (the oracle's shared_int_by_default).
+pub fn cmoe_shared_int_by_default(ty: GgmlType) -> bool {
+    match ty {
+        .PTQ1_0 => true,
+        .PTQ1R => true,
+        .TQ2_0 => true,
+        .Q1_0 => true,
+        .PQ2_0 => true,
+        .Q8_1 => true,
+        .Q8K => true,
+        .MXFP4 => true,
+        _ => false,
+    }
+}
+
+// The affine layout types (the oracle's affine_layouts table).
+priv fn cmoe_affine_layout(ty: GgmlType) -> bool {
+    match ty {
+        .PTQ1_0 => true, .PTQ1R => true, .TQ2_0 => true, .Q1_0 => true, .PQ2_0 => true,
+        .Q8_1 => true, .Q8K => true, .MXFP4 => true, .TQ1_0 => true, .Q2_0 => true,
+        .Q2K => true, .Q3K => true, .Q4_0 => true, .Q4_1 => true, .Q4K => true,
+        .Q5_0 => true, .Q5_1 => true, .Q5K => true, .Q6K => true, .Q8_0 => true,
+        .IQ1S => true, .IQ1M => true, .IQ2XXS => true, .IQ2XS => true, .IQ2S => true,
+        .IQ3XXS => true, .IQ3S => true, .IQ4NL => true, .IQ4XS => true, .NVFP4 => true,
+        _ => false,
+    }
+}
+
+// Element count per block for the affine layouts, gated exactly as
+// the oracle's affine_block_elems: .None unless the type is shared by
+// default or `prefer_shared` (the oracle's env/cfg prefer_shared_int,
+// passed in because Blood has no env getter).
+pub fn cmoe_affine_block_elems(ty: GgmlType, prefer_shared: bool) -> Option<u64> {
+    if !cmoe_shared_int_by_default(ty) && !prefer_shared {
+        return .None
+    }
+    if cmoe_affine_layout(ty) { .Some(ggml_block_elems(ty)) } else { .None }
+}
+
+// A trellis row (blocks of B bytes for 128 values) times x, in f32:
+// eight partial sums per block, in the oracle's order (dot_tq).
+pub fn cmoe_dot_tq(b_bytes: u64, row: [u8], x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    let nb = row.len() / b_bytes
+    let nx = x.len() / 128
+    let n = if nb < nx { nb } else { nx }
+    for bi in 0..n {
+        let b = row[bi * b_bytes..bi * b_bytes + b_bytes]
+        let qs = b[2..b_bytes]
+        let acc: Vec<f32> = Vec.filled(8, 0.0)
+        for t in 0..16 {
+            let u = tq_state_values(tq_state(qs, 2 * t))
+            let v = tq_state_values(tq_state(qs, 2 * t + 1))
+            let w: [f32; 8] = [u[0], u[1], u[2], u[3], v[0], v[1], v[2], v[3]]
+            for i in 0..8 { acc[i] = acc[i] + w[i] * x[bi * 128 + 8 * t + i] }
+        }
+        let bsum: f32 = 0.0
+        for i in 0..8 { bsum = bsum + acc[i] }
+        sum = sum + cmoe_d16(b, 0) * bsum
+    }
+    sum
+}
+
+// F8 E4M3 row times x via the E4M3 conversion (the oracle's
+// dot_f8_e4m3 over its LUT; f8_e4m3_to_f32 is that LUT as a function):
+// eight partial sums, then the remainder in order.
+pub fn cmoe_dot_f8_e4m3(row: [u8], x: [f32]) -> f32 {
+    let acc: Vec<f32> = Vec.filled(8, 0.0)
+    let n = if row.len() < x.len() { row.len() } else { x.len() }
+    let full = n / 8
+    for g in 0..full {
+        for i in 0..8 { acc[i] = acc[i] + f8_e4m3_to_f32(row[g * 8 + i]) * x[g * 8 + i] }
+    }
+    let sum: f32 = 0.0
+    for i in 0..8 { sum = sum + acc[i] }
+    for i in 0..n - full * 8 { sum = sum + f8_e4m3_to_f32(row[full * 8 + i]) * x[full * 8 + i] }
+    sum
+}
+
+// MXFP8 row times x: eight partial sums a block through the E4M3
+// conversion, then the block's power-of-two scale (dot_mxfp8).
+pub fn cmoe_dot_mxfp8(row: [u8], x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    let nb = row.len() / 33
+    let nx = x.len() / 32
+    let n = if nb < nx { nb } else { nx }
+    for bi in 0..n {
+        let b = row[bi * 33..bi * 33 + 33]
+        let acc: Vec<f32> = Vec.filled(8, 0.0)
+        for g in 0..4 {
+            for i in 0..8 { acc[i] = acc[i] + f8_e4m3_to_f32(b[1 + g * 8 + i]) * x[bi * 32 + g * 8 + i] }
+        }
+        let bsum: f32 = 0.0
+        for i in 0..8 { bsum = bsum + acc[i] }
+        sum = sum + e8m0_to_f32(b[0]) * bsum
+    }
+    sum
+}
+
+// The f32 kernel of a type that has no integer one (the oracle's
+// float_dot selection, applied): .None for every other type.
+pub fn cmoe_float_dot(ty: GgmlType, row: [u8], x: [f32]) -> Option<f32> {
+    match ty {
+        .F8E4M3 => .Some(cmoe_dot_f8_e4m3(row, x)),
+        .MXFP8 => .Some(cmoe_dot_mxfp8(row, x)),
+        .TQ2T => .Some(cmoe_dot_tq(34, row, x)),
+        .TQK6 => .Some(cmoe_dot_tq(26, row, x)),
+        .TQK7 => .Some(cmoe_dot_tq(30, row, x)),
+        _ => .None,
+    }
+}
+
+// The oracle int_dot dispatch's final scalar table, applied: the
+// dedicated scalar dot for `ty`, or .None for the affine-layout types
+// whose shared path is NOT PORTED (see header) and for types with no
+// integer dot. This is the selection a build without AVX2 and without
+// the shared path computes; SIMD selections differ only in which
+// kernel computes the same contract.
+pub fn cmoe_int_dot_scalar(ty: GgmlType, row: [u8], xq: Vec<Q8K>) -> Option<f32> {
+    match ty {
+        .IQ2XS => .Some(cmoe_dot_iq2xs(row, xq)),
+        .IQ3XXS => .Some(cmoe_dot_iq3xxs(row, xq)),
+        .IQ4XS => .Some(cmoe_dot_iq4xs(row, xq)),
+        .IQ4NL => .Some(cmoe_dot_iq4nl(row, xq)),
+        .IQ3S => .Some(cmoe_dot_iq3s(row, xq)),
+        .Q6K => .Some(cmoe_dot_q6k(row, xq)),
+        .Q5K => .Some(cmoe_dot_q5k(row, xq)),
+        .Q8_0 => .Some(cmoe_dot_q8_0(row, xq)),
+        .IQ2XXS => .Some(cmoe_dot_iq2xxs(row, xq)),
+        .IQ2S => .Some(cmoe_dot_iq2s(row, xq)),
+        .IQ1S => .Some(cmoe_dot_iq1s(row, xq)),
+        .IQ1M => .Some(cmoe_dot_iq1m(row, xq)),
+        .Q2K => .Some(cmoe_dot_q2k(row, xq)),
+        .Q3K => .Some(cmoe_dot_q3k(row, xq)),
+        .Q4K => .Some(cmoe_dot_q4k(row, xq)),
+        .Q2_0 => .Some(cmoe_dot_q2_0(row, xq)),
+        .TQ1_0 => .Some(cmoe_dot_tq1_0(row, xq)),
+        .NVFP4 => .Some(cmoe_dot_nvfp4(row, xq)),
+        .Q4_0 => .Some(cmoe_dot_q4(2, row, xq)),
+        .Q4_1 => .Some(cmoe_dot_q4(3, row, xq)),
+        .Q5_0 => .Some(cmoe_dot_q4(6, row, xq)),
+        .Q5_1 => .Some(cmoe_dot_q4(7, row, xq)),
+        _ => .None,
+    }
+}
+
+// Negate a Q8_K block's codes in the sign bit (the oracle's flip,
+// used by kernels that fold a sign into the activation).
+pub fn cmoe_flip(x: Q8K) -> Q8K {
+    let qs: Vec<i8> = Vec.filled(256, 0)
+    for i in 0..256 { qs[i] = (x.qs[i].to_i32() ^ -128).to_i8() }
+    Q8K { qs: qs, bs: x.bs.clone(), d: x.d }
+}
+
+// The sequential form of the oracle's matvec_q8k: y[r] = dot(row r,
+// xq) * t.scale, rows in order. The oracle's Rayon chunking and its
+// AVX2 Q8_0 / PTQ1R tile fast paths are scheduling and kernel
+// selection only; every row's value is the selected dot times scale.
+// Returns .None when the type's scalar dot is not ported.
+pub fn cmoe_matvec_q8k_scalar(t: Tensor, xq: Vec<Q8K>) -> Option<Vec<f32>> {
+    let rb = tensor_row_bytes(t)
+    let y: Vec<f32> = Vec.filled(t.rows, 0.0)
+    for r in 0..t.rows {
+        let row = t.data[r * rb..r * rb + rb]
+        match cmoe_int_dot_scalar(t.ty, row, xq.clone()) {
+            .Some(v) => y[r] = v * t.scale,
+            .None => return .None,
+        }
+    }
+    .Some(y)
+}
+
+// The claim arithmetic of the oracle's claim_down over plain
+// counters (0 = exhausted, u64 MAX = pending gate): scan from
+// `cursor`, claim the first expert with work left, and report
+// (expert, per_expert - left_before). The oracle's atomic CAS and
+// its spin/yield wait for pending experts are NOT PORTED: when only
+// pending experts remain this returns .None where the oracle spins.
+// Returns (counters after the claim, new cursor, claim).
+pub fn cmoe_claim_down(chunks_in: Vec<u64>, cursor: u64, per_expert: u64) -> (Vec<u64>, u64, Option<(u64, u64)>) {
+    let chunks = chunks_in.clone()
+    let n = chunks.len()
+    for k in 0..n {
+        let expert = (cursor + k) % n
+        let left = chunks[expert]
+        if left != 0 && left != 18446744073709551615 {
+            chunks[expert] = left - 1
+            return (chunks, expert, .Some((expert, per_expert - left)))
+        }
+    }
+    (chunks, cursor, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases (src/cpu_moe.rs mod tests), ported.
+// The xorshift RNG, the data patterns, the f16 scale fix-ups and the
+// tolerances are the oracle's.
+
+priv fn cmoe_test_next(r: u64) -> (u64, u8) {
+    let r2 = r ^ (r << 13)
+    let r3 = r2 ^ (r2 >> 7)
+    let r4 = r3 ^ (r3 << 17)
+    (r4, (r4 & 0xff).to_u8())
+}
+
+priv fn cmoe_test_f16_bytes(v: f32) -> (u8, u8) {
+    let bits = std.f32.to_f16(v).to_bits()
+    ((bits & 0xff).to_u8(), (bits >> 8).to_u8())
+}
+
+test "cpu_moe int dots match dequantized reference" {
+    // The oracle's int_dots_match_dequant, for the types whose scalar
+    // dot is ported (the affine PTQ1_0 / PTQ1R / TQ2_0 cases route to
+    // the NOT PORTED shared path in the oracle's scalar table too and
+    // are excluded, declared in the header).
+    let types: Vec<GgmlType> = [.Q2_0, .TQ1_0, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .IQ2XS, .IQ3XXS, .IQ3S, .IQ4XS, .Q6K, .Q2K, .Q3K, .Q4K, .Q5K, .Q8_0, .IQ2XXS, .IQ2S, .IQ1S, .IQ1M, .IQ4NL, .NVFP4]
+    let x: Vec<f32> = Vec.new()
+    for i in 0..1024 {
+        let f = std.f32.fract(i.to_f32() * 0.7548777)
+        x.push((f - 0.5) * 2.0)
+    }
+    for ty in types {
+        let n: u64 = match ty {
+            .Q2_0 => 640,
+            .IQ4NL => 672,
+            .NVFP4 => 704,
+            _ => 1024,
+        }
+        let xq = cmoe_quantize_q8k(x[0..n].to_vec())
+        let bb = ggml_block_bytes(ty)
+        let nbytes = n / ggml_block_elems(ty) * bb
+        let state: u64 = 0x9e3779b97f4a7c15
+        let row: Vec<u8> = Vec.new()
+        for _ in 0..nbytes {
+            let (ns, byte) = cmoe_test_next(state)
+            state = ns
+            row.push(byte)
+        }
+        // The oracle's f16 scale offsets per type.
+        let fs: Vec<u64> = match ty {
+            .TQ1_0 => [52],
+            .Q6K => [208],
+            .Q2K => [80, 82],
+            .Q3K => [108],
+            .Q4K => [0, 2],
+            .Q5K => [0, 2],
+            .Q4_1 => [0, 2],
+            .Q5_1 => [0, 2],
+            .IQ1M => [],
+            .NVFP4 => [],
+            _ => [0],
+        }
+        let (lo, hi) = cmoe_test_f16_bytes(0.01)
+        let nblocks = nbytes / bb
+        for blk in 0..nblocks {
+            for o in fs { row[blk * bb + o] = lo; row[blk * bb + o + 1] = hi }
+        }
+        if ty == .NVFP4 {
+            for blk in 0..nbytes / 36 {
+                for s in 0..4 { row[blk * 36 + s] = 0x20 + (row[blk * 36 + s] & 0x1f) }
+            }
+        }
+        if ty == .IQ1M {
+            let d = std.f32.to_f16(0.01).to_bits()
+            for blk in 0..nbytes / 56 {
+                for i in 0..4 {
+                    row[blk * 56 + 49 + 2 * i] = row[blk * 56 + 49 + 2 * i] & 0xf | (((d >> (4 * i).to_u16()) & 0xf) << 4).to_u8()
+                }
+            }
+        }
+        let w = dequant_row(ty, row.view_of(), n)
+        let want: f64 = 0.0
+        for i in 0..n {
+            let y = xq[i / 256]
+            want = want + w[i].to_f64() * (y.d * y.qs[i % 256].to_f32()).to_f64()
+        }
+        let got = cmoe_int_dot_scalar(ty, row.view_of(), xq.clone())
+        assert got != .None
+        match got {
+            .Some(g) => {
+                let rel = (g.to_f64() - want) / std.f64.max(if want < 0.0 { -want } else { want }, 1e-3)
+                assert (if rel < 0.0 { -rel } else { rel }) < 1e-5
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "cpu_moe q8k never holds minus 128" {
+    // The oracle's q8k_never_holds_minus_128, same RNG and amplitudes.
+    for amax in [1e-30f32, 1e-3, 1.0, 3.7, 1e30] {
+        let state: u64 = 0x9e3779b97f4a7c15
+        let x: Vec<f32> = Vec.new()
+        for _ in 0..1024 {
+            let (ns, _) = cmoe_test_next(state)
+            state = ns
+            let f = ((state >> 40) & 0xffffff).to_f32() / 16777216.0 - 0.5
+            x.push(f * 2.0 * amax)
+        }
+        x[7] = 0.0 - amax
+        x[300] = amax
+        x[600] = 0.0 - amax
+        for b in cmoe_quantize_q8k(x.view_of()) {
+            for q in b.qs { assert q >= -127 }
+        }
+    }
+}
+
+test "cpu_moe trellis float dots match dequant" {
+    // The oracle's tq_dots_match_dequant.
+    let x: Vec<f32> = Vec.new()
+    for i in 0..640 {
+        let f = std.f32.fract(i.to_f32() * 0.7548777)
+        x.push((f - 0.5) * 2.0)
+    }
+    for ty in [GgmlType.TQ2T, GgmlType.TQK6, GgmlType.TQK7] {
+        let bb = ggml_block_bytes(ty)
+        let state: u64 = 0x9e3779b97f4a7c15
+        let row: Vec<u8> = Vec.new()
+        for _ in 0..5 * bb {
+            let (ns, byte) = cmoe_test_next(state)
+            state = ns
+            row.push(byte)
+        }
+        let (lo, hi) = cmoe_test_f16_bytes(0.01)
+        for blk in 0..5 { row[blk * bb] = lo; row[blk * bb + 1] = hi }
+        let w = dequant_row(ty, row.view_of(), 640)
+        let want: f64 = 0.0
+        for i in 0..640 { want = want + w[i].to_f64() * x[i].to_f64() }
+        match cmoe_float_dot(ty, row.view_of(), x.view_of()) {
+            .Some(got) => {
+                let rel = (got.to_f64() - want) / std.f64.max(if want < 0.0 { -want } else { want }, 1e-3)
+                assert (if rel < 0.0 { -rel } else { rel }) < 1e-5
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "cpu_moe mxfp8 and f8 dots match dequant" {
+    // The oracle's mxfp8_dot_and_scale_match_dequant and
+    // f8_e4m3_dot_and_scale_match_dequant, computed per row directly
+    // (the oracle routes through Tensor::matvec, whose MXFP8/F8 rows
+    // are exactly float_dot * scale; the weights-side matvec is
+    // already ported in weights.emerald).
+    let state: u64 = 0x517cc1b727220a95
+    let x: Vec<f32> = Vec.new()
+    for i in 0..320 {
+        let f = std.f32.fract(i.to_f32() * 0.7548777)
+        x.push((f - 0.5) * 2.0)
+    }
+    let data: Vec<u8> = Vec.new()
+    for _ in 0..37 * 320 / 32 * 33 {
+        let (ns, byte) = cmoe_test_next(state)
+        state = ns
+        data.push(byte)
+    }
+    for blk in 0..data.len() / 33 { data[blk * 33] = 117 + data[blk * 33] % 16 }
+    for r in 0..37 {
+        let row = data[r * 330..r * 330 + 330]
+        let w = dequant_row(.MXFP8, row, 320)
+        let want: f64 = 0.0
+        let l1: f64 = 0.0
+        for i in 0..320 {
+            want = want + w[i].to_f64() * x[i].to_f64()
+            l1 = l1 + std.f64.abs(w[i].to_f64() * x[i].to_f64())
+        }
+        match cmoe_float_dot(.MXFP8, row, x.view_of()) {
+            .Some(g) => {
+                // The oracle's want comes from Tensor::row, which
+                // applies t.scale (0.5) to the dequantized row; its
+                // got is float_dot * t.scale. Both sides scaled here.
+                let got = (g * 0.5).to_f64()
+                let want_s = want * 0.5
+                assert (if got - want_s < 0.0 { want_s - got } else { got - want_s }) <= 1e-6 * l1 * 0.5
+            },
+            .None => assert false,
+        }
+    }
+    // F8: 5 rows of 131, scale 1.75, against dequant_row directly.
+    let x8: Vec<f32> = Vec.new()
+    for i in 0..131 {
+        let f = std.f32.fract(i.to_f32() * 0.7548777)
+        x8.push((f - 0.5) * 2.0)
+    }
+    let data8: Vec<u8> = Vec.new()
+    for _ in 0..5 * 131 {
+        let (ns, byte) = cmoe_test_next(state)
+        state = ns
+        data8.push(byte)
+    }
+    for r in 0..5 {
+        let row = data8[r * 131..r * 131 + 131]
+        let w = dequant_row(.F8E4M3, row, 131)
+        let want: f64 = 0.0
+        for i in 0..131 { want = want + w[i].to_f64() * x8[i].to_f64() }
+        match cmoe_float_dot(.F8E4M3, row, x8.view_of()) {
+            .Some(g) => {
+                let got = (g * 1.75).to_f64()
+                let want = want * 1.75
+                let rel = (got - want) / std.f64.max(if want < 0.0 { -want } else { want }, 1e-3)
+                assert (if rel < 0.0 { -rel } else { rel }) < 1e-5
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "cpu_moe claim down matches oracle sequence" {
+    // The oracle's ready_down_chunks_skip_pending_experts, first
+    // claims: chunks [pending, 2], per_expert 2.
+    let max: u64 = 18446744073709551615
+    let (chunks, cursor, claim) = cmoe_claim_down([max, 2], 0, 2)
+    assert claim == .Some((1, 0))
+    assert cursor == 1
+    let (chunks2, _, claim2) = cmoe_claim_down(chunks, cursor, 2)
+    assert claim2 == .Some((1, 1))
+    let (_, _, claim3) = cmoe_claim_down(chunks2, 1, 2)
+    assert claim3 == .None
+    // flip/affine gates.
+    let y = Q8K { qs: Vec.filled(256, 5), bs: Vec.filled(16, 80), d: 0.5 }
+    let f = cmoe_flip(y)
+    assert f.qs[0] == -123
+    assert cmoe_affine_block_elems(.Q4K, false) == .None
+    assert cmoe_affine_block_elems(.Q4K, true) == .Some(256)
+    assert cmoe_affine_block_elems(.MXFP4, false) == .Some(32)
+}

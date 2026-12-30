@@ -1,0 +1,144 @@
+// EmeraldStrata — emerald/src/cpu_moe_kprefill.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_moe/kprefill.rs (343 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 6): the module's pure surface is ported — the
+// opt-in gate (as an explicit env parameter; Blood has no env
+// getter and the OnceLock cache is process state), the K-prefill
+// type table (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K), the x8 crossover
+// table from try_rows_x8, and the non-AVX2 form of rows_slice /
+// matmul (per-row, per-input scalar dots times scale, which is the
+// shape matmul_q8k falls back to when KPrefill::new returns None —
+// as it always does without AVX2).
+//
+// NOT PORTED (declared): KPrefill's kernel bundle itself (dot2..
+// dot8 are AVX2 AffineDot kernels and dot is matched by pointer
+// identity against AVX2 entries — neither has a Blood counterpart),
+// the 8-row repacked x8 tiles, and the Rayon chunking in
+// matmul_q8k_with. kprefill_new_available reports false, the true
+// answer for every non-AVX2 build.
+
+namespace emeraldstrata
+
+// The opt-in gate for a STRATA_KPREFILL value: enabled only for
+// exactly "1", disabled by default (the oracle's kprefill_enabled).
+pub fn kprefill_enabled(env_value: Option<str>) -> bool {
+    match env_value {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+// True for the tensor formats K-prefill dispatches on (the type
+// table of the oracle's KPrefill::new).
+pub fn kprefill_supported(ty: GgmlType) -> bool {
+    match ty {
+        .Q2K => true,
+        .Q3K => true,
+        .Q4K => true,
+        .Q5K => true,
+        .Q6K => true,
+        _ => false,
+    }
+}
+
+// Whether a KPrefill kernel bundle can be constructed: false here
+// (the bundle is AVX2 kernels matched by pointer identity, NOT
+// PORTED — the oracle's KPrefill::new likewise returns None on
+// every non-AVX2 build).
+pub fn kprefill_new_available(ty: GgmlType) -> bool {
+    let _ = ty
+    false
+}
+
+// The x8 crossover from try_rows_x8: Q4_K uses the 8-row tiles from
+// 2 tokens, Q2_K / Q3_K / Q6_K from 8 tokens, everything else never.
+pub fn kprefill_use_x8(ty: GgmlType, n: u64) -> bool {
+    match ty {
+        .Q4K => n >= 2,
+        .Q2K => n >= 8,
+        .Q3K => n >= 8,
+        .Q6K => n >= 8,
+        _ => false,
+    }
+}
+
+// The non-AVX2 form of rows_slice over a whole tensor: out[j][r] =
+// dot(row r, xq[j]) * t.scale with the scalar dot (the oracle's
+// fallback loop body, in row-major-then-transposed order matching
+// matmul_q8k's return shape). .None when the type's scalar dot is
+// not ported.
+pub fn kprefill_matmul_scalar(t: Tensor, xq: Vec<Vec<Q8K>>) -> Option<Vec<Vec<f32>>> {
+    let rb = tensor_row_bytes(t)
+    let n = xq.len()
+    let out: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..n { out.push(Vec.filled(t.rows, 0.0)) }
+    for r in 0..t.rows {
+        let row = t.data[r * rb..r * rb + rb]
+        for j in 0..n {
+            match cmoe_int_dot_scalar(t.ty, row, xq[j].clone()) {
+                .Some(v) => out[j][r] = v * t.scale,
+                .None => return .None,
+            }
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the gate and tables, plus the fallback matmul against
+// per-row dots (the oracle's kprefill tests exercise the AVX2
+// bundle against matvec bits; here the scalar fallback is checked
+// against the scalar dots it dispatches to, bit for bit).
+
+test "kprefill gates and tables" {
+    assert kprefill_enabled(.Some("1"))
+    assert !kprefill_enabled(.Some("0"))
+    assert !kprefill_enabled(.None)
+    assert kprefill_supported(.Q2K) && kprefill_supported(.Q3K) && kprefill_supported(.Q4K)
+    assert kprefill_supported(.Q5K) && kprefill_supported(.Q6K)
+    assert !kprefill_supported(.Q8_0) && !kprefill_supported(.Q4_0)
+    assert !kprefill_new_available(.Q4K)
+    assert !kprefill_use_x8(.Q4K, 1) && kprefill_use_x8(.Q4K, 2)
+    assert !kprefill_use_x8(.Q6K, 7) && kprefill_use_x8(.Q6K, 8)
+    assert !kprefill_use_x8(.Q5K, 16)
+}
+
+test "kprefill scalar matmul matches per row dots" {
+    let (rows, cols) = (5u64, 512u64)
+    let rb = ggml_row_bytes(.Q4K, cols)
+    let bb = ggml_block_bytes(.Q4K)
+    let data: Vec<u8> = Vec.new()
+    for i in 0..rows * rb { data.push(((i * 41 + 7) & 0xff).to_u8()) }
+    let bits = std.f32.to_f16(0.01).to_bits()
+    for blk in 0..rows * rb / bb {
+        data[blk * bb] = (bits & 0xff).to_u8()
+        data[blk * bb + 1] = (bits >> 8).to_u8()
+        data[blk * bb + 2] = (bits & 0xff).to_u8()
+        data[blk * bb + 3] = (bits >> 8).to_u8()
+    }
+    let t = Tensor { ty: .Q4K, cols: cols, rows: rows, data: data.clone(), scale: 1.5 }
+    let xqs: Vec<Vec<Q8K>> = Vec.new()
+    for j in 0..3 {
+        let inp: Vec<f32> = Vec.new()
+        for i in 0..cols { inp.push(((i * 13 + j * 29) % 97).to_f32() * 0.37 - 17.0) }
+        xqs.push(cmoe_quantize_q8k(inp.view_of()))
+    }
+    match kprefill_matmul_scalar(t, xqs.clone()) {
+        .Some(out) => {
+            for j in 0..3 {
+                for r in 0..rows {
+                    let row = data[r * rb..r * rb + rb]
+                    match cmoe_int_dot_scalar(.Q4K, row, xqs[j].clone()) {
+                        .Some(d) => assert std.f32.to_bits(out[j][r]) == std.f32.to_bits(d * 1.5),
+                        .None => assert false,
+                    }
+                }
+            }
+        },
+        .None => assert false,
+    }
+}

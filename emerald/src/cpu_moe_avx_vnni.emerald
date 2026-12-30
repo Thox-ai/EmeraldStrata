@@ -1,0 +1,273 @@
+// EmeraldStrata — emerald/src/cpu_moe_avx_vnni.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_moe/avx_vnni.rs (2,648 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 6): the module's DISPATCH surface is ported
+// completely and its arithmetic contract is ported as the scalar
+// equivalent, per the rewrite's delta_avx2 pattern. The module is
+// the AVX-VNNI K-quant kernel set for Q4_K / Q5_K / Q6_K on Intel
+// CPUs without AVX-512VL: two scale paths (Pack, the default;
+// Dpwssd, bit-exact with AVX2 including Q5_K), selected once from
+// STRATA_AVXVNNI_VARIANT, and three selection functions
+// (select_dot, select_dot4, select_span_dot) returning
+// variant-specialized entry points. Those selections are ported
+// here as tag-returning functions (Blood has no function-pointer
+// values in this port's idiom): vnni_select_dot / vnni_select_dot4 /
+// vnni_select_span_dot over the VnniVariant read from an explicit
+// env parameter. The scalar equivalent of the kernels is
+// vnni_dot_scalar: the module documents Q4_K and Q6_K Pack as
+// bit-exact with the AVX2 kernels and Dpwssd as bit-exact with AVX2
+// for all three types, and the AVX2 kernels' contract is the cpu_moe
+// scalar dots — so the Emerald form computes exactly the
+// Dpwssd/scalar bits for all three types. Declared difference: the
+// Q5_K Pack path may differ from AVX2 in f32 rounding order (the
+// module's own note); that rounding variant is NOT reproduced —
+// vnni_dot_scalar always computes the Dpwssd/scalar-order value.
+//
+// NOT PORTED (declared): every VNNI kernel body (vpdpbusd /
+// vpdpwssd instruction sequences, the Pack span walker, the
+// tail-call entry frames) — SIMD kernels are never faked. CPUID
+// feature detection: vnni_cpu_has_avxvnni / vnni_has_avx_vnni report
+// false, which is the true answer on the arm64 build host and on
+// every non-x86 target; the OnceLock env caching is process state,
+// dropped. is_vnni_dot's pointer-identity test becomes membership
+// of the tag type itself (every VnniDot value is a VNNI entry by
+// construction).
+
+namespace emeraldstrata
+
+// Scale path used by the AVX-VNNI K-quant kernels (the oracle's
+// VnniVariant).
+@derive(Copy, Eq, Show)
+pub enum VnniVariant {
+    Pack,
+    Dpwssd,
+}
+
+// A selected single-row VNNI kernel (the oracle's select_dot result,
+// as a tag).
+@derive(Copy, Eq, Show)
+pub enum VnniDot {
+    Q4kPack,
+    Q4kDpwssd,
+    Q5kPack,
+    Q5kDpwssd,
+    Q6kPack,
+    Q6kDpwssd,
+}
+
+// A selected 4-activation VNNI kernel (select_dot4, as a tag).
+@derive(Copy, Eq, Show)
+pub enum VnniDot4 {
+    Q4kPack,
+    Q4kDpwssd,
+    Q5kPack,
+    Q5kDpwssd,
+    Q6kPack,
+    Q6kDpwssd,
+}
+
+// A selected chunk-level VNNI span kernel (select_span_dot, as a
+// tag).
+@derive(Copy, Eq, Show)
+pub enum VnniSpan {
+    Q4kPack,
+    Q4kDpwssd,
+    Q5kPack,
+    Q5kDpwssd,
+    Q6kPack,
+    Q6kDpwssd,
+}
+
+// The variant for a STRATA_AVXVNNI_VARIANT value: Dpwssd only for
+// exactly "dpwssd", Pack otherwise (the oracle's vnni_variant).
+pub fn vnni_variant_from_env(env_value: Option<str>) -> VnniVariant {
+    match env_value {
+        .Some(v) => if v == "dpwssd" { .Dpwssd } else { .Pack },
+        .None => .Pack,
+    }
+}
+
+// Whether the CPU exposes AVX-VNNI: CPUID machinery NOT PORTED;
+// false on this port's targets (the oracle's answer on any CPU
+// without the feature).
+pub fn vnni_cpu_has_avxvnni() -> bool {
+    false
+}
+
+// Whether this process should run the VNNI kernels: false here
+// (no VNNI CPU; the oracle's env gates are subsumed).
+pub fn vnni_has_avx_vnni() -> bool {
+    false
+}
+
+// The weight type a selected dot kernel serves.
+pub fn vnni_dot_type(k: VnniDot) -> GgmlType {
+    match k {
+        .Q4kPack => .Q4K,
+        .Q4kDpwssd => .Q4K,
+        .Q5kPack => .Q5K,
+        .Q5kDpwssd => .Q5K,
+        .Q6kPack => .Q6K,
+        .Q6kDpwssd => .Q6K,
+    }
+}
+
+// select_dot: the variant-specialized single-row kernel for Q4_K,
+// Q5_K and Q6_K; .None for every other type.
+pub fn vnni_select_dot(ty: GgmlType, v: VnniVariant) -> Option<VnniDot> {
+    match (ty, v) {
+        (.Q4K, .Pack) => .Some(.Q4kPack),
+        (.Q4K, .Dpwssd) => .Some(.Q4kDpwssd),
+        (.Q5K, .Pack) => .Some(.Q5kPack),
+        (.Q5K, .Dpwssd) => .Some(.Q5kDpwssd),
+        (.Q6K, .Pack) => .Some(.Q6kPack),
+        (.Q6K, .Dpwssd) => .Some(.Q6kDpwssd),
+        _ => .None,
+    }
+}
+
+// select_dot4: the variant-specialized 4-activation kernel for
+// Q4_K, Q5_K and Q6_K; .None otherwise.
+pub fn vnni_select_dot4(ty: GgmlType, v: VnniVariant) -> Option<VnniDot4> {
+    match (ty, v) {
+        (.Q4K, .Pack) => .Some(.Q4kPack),
+        (.Q4K, .Dpwssd) => .Some(.Q4kDpwssd),
+        (.Q5K, .Pack) => .Some(.Q5kPack),
+        (.Q5K, .Dpwssd) => .Some(.Q5kDpwssd),
+        (.Q6K, .Pack) => .Some(.Q6kPack),
+        (.Q6K, .Dpwssd) => .Some(.Q6kDpwssd),
+        _ => .None,
+    }
+}
+
+// select_span_dot: the variant-specialized span kernel, offered
+// only when the caller's dot is one of this module's entries for
+// the same type (the oracle checks pointer identity and falls back
+// to kquant_fma::vnni::select_span_dot otherwise; that fallback's
+// tags live in cpu_moe_kquant_fma.emerald and no Emerald dispatch
+// produces them, declared in the header).
+pub fn vnni_select_span_dot(ty: GgmlType, v: VnniVariant, dot: Option<VnniDot>) -> Option<VnniSpan> {
+    match dot {
+        .None => return .None,
+        .Some(k) => if vnni_dot_type(k) != ty { return .None },
+    }
+    match (ty, v) {
+        (.Q4K, .Pack) => .Some(.Q4kPack),
+        (.Q4K, .Dpwssd) => .Some(.Q4kDpwssd),
+        (.Q5K, .Pack) => .Some(.Q5kPack),
+        (.Q5K, .Dpwssd) => .Some(.Q5kDpwssd),
+        (.Q6K, .Pack) => .Some(.Q6kPack),
+        (.Q6K, .Dpwssd) => .Some(.Q6kDpwssd),
+        _ => .None,
+    }
+}
+
+// The scalar equivalent of the selected VNNI dots: the cpu_moe
+// scalar dot for Q4_K / Q5_K / Q6_K (see the header for the exact
+// bit contract, including the Q5_K Pack caveat), .None otherwise.
+pub fn vnni_dot_scalar(ty: GgmlType, row: [u8], xq: Vec<Q8K>) -> Option<f32> {
+    match ty {
+        .Q4K => .Some(cmoe_dot_q4k(row, xq)),
+        .Q5K => .Some(cmoe_dot_q5k(row, xq)),
+        .Q6K => .Some(cmoe_dot_q6k(row, xq)),
+        _ => .None,
+    }
+}
+
+// The scalar equivalent of the 4-activation dots: the row is scored
+// against four Q8_K streams with the scalar dot (the oracle's dot4
+// kernels decode the row once for all four; the values are the
+// per-stream dots, in stream order).
+pub fn vnni_dot4_scalar(ty: GgmlType, row: [u8], xq: Vec<Vec<Q8K>>) -> Option<Vec<f32>> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..4 {
+        match vnni_dot_scalar(ty, row, xq[i].clone()) {
+            .Some(v) => out.push(v),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: selection tables (the oracle's dispatch contract) and
+// scalar-agreement cases in the shape of the oracle's
+// avx_vnni_dispatch_and_kquant_agreement (whose x86 kernel sides
+// cannot run on this host; the scalar side is checked against the
+// dequantized reference at the oracle's tolerance).
+
+test "vnni selection tables" {
+    assert vnni_variant_from_env(.Some("dpwssd")) == .Dpwssd
+    assert vnni_variant_from_env(.Some("pack")) == .Pack
+    assert vnni_variant_from_env(.Some("other")) == .Pack
+    assert vnni_variant_from_env(.None) == .Pack
+    assert vnni_select_dot(.Q4K, .Pack) == .Some(.Q4kPack)
+    assert vnni_select_dot(.Q4K, .Dpwssd) == .Some(.Q4kDpwssd)
+    assert vnni_select_dot(.Q5K, .Pack) == .Some(.Q5kPack)
+    assert vnni_select_dot(.Q5K, .Dpwssd) == .Some(.Q5kDpwssd)
+    assert vnni_select_dot(.Q6K, .Pack) == .Some(.Q6kPack)
+    assert vnni_select_dot(.Q6K, .Dpwssd) == .Some(.Q6kDpwssd)
+    assert vnni_select_dot(.Q8_0, .Pack) == .None
+    assert vnni_select_dot(.Q3K, .Dpwssd) == .None
+    assert vnni_select_dot4(.Q5K, .Pack) == .Some(.Q5kPack)
+    assert vnni_select_dot4(.Q2K, .Pack) == .None
+    assert vnni_select_span_dot(.Q4K, .Pack, .Some(.Q4kPack)) == .Some(.Q4kPack)
+    assert vnni_select_span_dot(.Q4K, .Pack, .Some(.Q5kPack)) == .None
+    assert vnni_select_span_dot(.Q4K, .Pack, .None) == .None
+    assert vnni_select_span_dot(.Q6K, .Dpwssd, .Some(.Q6kPack)) == .Some(.Q6kDpwssd)
+    assert !vnni_cpu_has_avxvnni() && !vnni_has_avx_vnni()
+}
+
+test "vnni scalar dots match dequantized reference" {
+    // Q4_K and Q6_K rows built like the oracle's kquant test rows;
+    // the scalar-equivalent dots agree with the f64 dequantized dot
+    // at the cpu_moe oracle tolerance, and with the cpu_moe scalar
+    // dots bit for bit (the Dpwssd contract).
+    let x: Vec<f32> = Vec.new()
+    for i in 0..512 {
+        let f = std.f32.fract(i.to_f32() * 0.7548777)
+        x.push((f - 0.5) * 2.0)
+    }
+    let xq = cmoe_quantize_q8k(x.view_of())
+    for ty in [GgmlType.Q4K, GgmlType.Q6K] {
+        let bb = ggml_block_bytes(ty)
+        let row: Vec<u8> = Vec.new()
+        let state: u64 = 0x517cc1b727220a95
+        for _ in 0..2 * bb {
+            let r2 = state ^ (state << 13)
+            let r3 = r2 ^ (r2 >> 7)
+            state = r3 ^ (r3 << 17)
+            row.push((state & 0xff).to_u8())
+        }
+        let dpos: u64 = if ty == .Q4K { 0 } else { 208 }
+        let bits = std.f32.to_f16(0.01).to_bits()
+        for blk in 0..2 {
+            row[blk * bb + dpos] = (bits & 0xff).to_u8()
+            row[blk * bb + dpos + 1] = (bits >> 8).to_u8()
+            if ty == .Q4K {
+                row[blk * bb + 2] = (bits & 0xff).to_u8()
+                row[blk * bb + 3] = (bits >> 8).to_u8()
+            }
+        }
+        let w = dequant_row(ty, row.view_of(), 512)
+        let want: f64 = 0.0
+        for i in 0..512 {
+            let y = xq[i / 256]
+            want = want + w[i].to_f64() * (y.d * y.qs[i % 256].to_f32()).to_f64()
+        }
+        match vnni_dot_scalar(ty, row.view_of(), xq.clone()) {
+            .Some(got) => {
+                let rel = (got.to_f64() - want) / std.f64.max(if want < 0.0 { -want } else { want }, 1e-3)
+                assert (if rel < 0.0 { -rel } else { rel }) < 1e-5
+                let direct = if ty == .Q4K { cmoe_dot_q4k(row.view_of(), xq.clone()) } else { cmoe_dot_q6k(row.view_of(), xq.clone()) }
+                assert std.f32.to_bits(got) == std.f32.to_bits(direct)
+            },
+            .None => assert false,
+        }
+    }
+    assert vnni_dot_scalar(.Q8_0, Vec.filled(2, 0u8).view_of(), Vec.new()) == .None
+}

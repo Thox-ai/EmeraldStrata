@@ -1,0 +1,107 @@
+// EmeraldStrata — emerald/src/cpu_moe_mxfp4.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_moe/mxfp4.rs (251 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 6): the module's PURE core is ported — pack()
+// (the activation transpose: each Q8_K block's 256 codes are
+// permuted so a VNNI dot produces two adjacent i32 lanes per
+// 32-weight block with no cross-block reduction) and the rows()
+// eligibility predicate (as explicit parameters: the oracle reads
+// CPUID for AVX512-VNNI/VBMI and the STRATA_SCALAR env var, neither
+// of which Blood can read; both arrive as arguments).
+//
+// NOT PORTED (declared): the AVX-512 VNNI/VBMI dot kernel and its
+// decode_tile / prefill_tile frames, and the Rayon row parallelism —
+// SIMD kernels are never faked and threading has no Blood
+// counterpart. mxfp4_rows therefore returns .None, which is also
+// the oracle's answer on every machine without AVX512-VNNI/VBMI
+// (including this rewrite's build host): the general path serves
+// those rows. The oracle's kernel test
+// (packed_experts_match_original_including_tail_tiles) is gated on
+// exactly that hardware and returns early without it; the ported
+// tests below cover pack() and the fallback predicate, which are
+// the parts that run everywhere.
+
+namespace emeraldstrata
+
+// The activation transpose (the oracle's pack): quantize to Q8_K,
+// then permute each block's codes — for destination chunk j (of 4,
+// 64 codes) and lane (of 8), the 8 codes are source chunk lane's
+// codes [j*8..j*8+8], where source chunks are the 8 chunks of 32.
+pub fn mxfp4_pack(x: [f32]) -> Vec<Q8K> {
+    let blocks = cmoe_quantize_q8k(x)
+    let out: Vec<Q8K> = Vec.new()
+    for blk in blocks {
+        let qs: Vec<i8> = Vec.filled(256, 0)
+        for j in 0..4 {
+            for lane in 0..8 {
+                for t in 0..8 {
+                    qs[j * 64 + lane * 8 + t] = blk.qs[lane * 32 + j * 8 + t]
+                }
+            }
+        }
+        out.push(Q8K { qs: qs, bs: blk.bs.clone(), d: blk.d })
+    }
+    out
+}
+
+// The rows() eligibility predicate: cols nonzero and divisible by
+// 256, at least one input, AVX512-VNNI/VBMI present, STRATA_SCALAR
+// unset, and every input exactly cols long. (The oracle's
+// has_avx512_tq and env read arrive as parameters, declared in the
+// header.)
+pub fn mxfp4_rows_eligible(cols: u64, n_inputs: u64, has_avx512_tq: bool, scalar_env: bool, lens_ok: bool) -> bool {
+    cols != 0 && cols % 256 == 0 && n_inputs > 0 && has_avx512_tq && !scalar_env && lens_ok
+}
+
+// Host MXFP4 expert rows: .None here — the AVX-512 kernel is NOT
+// PORTED (see header), so the general path serves these rows,
+// exactly as the oracle behaves without the hardware feature.
+pub fn mxfp4_rows(data: [u8], rows: u64, cols: u64, scale: f32, xs: Vec<Vec<f32>>) -> Option<Vec<f32>> {
+    let _ = data
+    let _ = rows
+    let _ = cols
+    let _ = scale
+    let _ = xs
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's non-gated case plus a pack() permutation case.
+
+test "mxfp4 partial blocks fall back" {
+    // The oracle's partial_blocks_fall_back: 32 columns is not a
+    // whole number of Q8_K blocks.
+    assert mxfp4_rows(Vec.filled(17, 0u8).view_of(), 1, 32, 1.0, [Vec.filled(32, 0.0)]) == .None
+    assert !mxfp4_rows_eligible(32, 1, true, false, true)
+    assert mxfp4_rows_eligible(256, 1, true, false, true)
+    assert !mxfp4_rows_eligible(256, 1, false, false, true)
+    assert !mxfp4_rows_eligible(256, 1, true, true, true)
+    assert !mxfp4_rows_eligible(256, 0, true, false, true)
+    assert !mxfp4_rows_eligible(512, 2, true, false, false)
+}
+
+test "mxfp4 pack permutes codes as specified" {
+    // Every packed position is checked against the inverse mapping:
+    // source index src = lane * 32 + j * 8 + t lands at packed index
+    // j * 64 + lane * 8 + t. bs and d pass through unchanged.
+    let x: Vec<f32> = Vec.new()
+    for i in 0..512 { x.push(((i * 37 % 251).to_f32() - 125.0) / 40.0) }
+    let orig = cmoe_quantize_q8k(x.view_of())
+    let packed = mxfp4_pack(x.view_of())
+    assert packed.len() == orig.len()
+    for bi in 0..orig.len() {
+        assert packed[bi].d == orig[bi].d
+        for g in 0..16 { assert packed[bi].bs[g] == orig[bi].bs[g] }
+        for src in 0..256 {
+            let lane = src / 32
+            let within = src % 32
+            let j = within / 8
+            let t = within % 8
+            assert packed[bi].qs[j * 64 + lane * 8 + t] == orig[bi].qs[src]
+        }
+    }
+}
