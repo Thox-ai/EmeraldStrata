@@ -1,0 +1,2387 @@
+// EmeraldStrata — emerald/src/grammar.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/grammar.rs (1304 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 25): the module is ported
+// COMPLETELY at its pure surface — it has no runtime
+// surface of its own (the tokenizer and the sampler
+// forwards that feed it are other modules). Ported:
+//   - gram_parse_bias: logit_bias in the OpenAI object
+//     form and the llama.cpp array form. THIS is the
+//     canonical port; serve.emerald's srv_parse_bias is
+//     a local copy over SrvJson from Phase 23 (the spec
+//     carries the mapping note; no refactor, the
+//     Phase 24 precedent).
+//   - The order-preserving JSON the schema writer
+//     walks (the oracle's Json enum), as an arena
+//     (GJson): node identity is the arena index, which
+//     is what the $ref table keys on. Its parser is the
+//     port's own (serde's error texts are not
+//     reproduced; numbers keep their source spelling;
+//     nesting past serde_json's 128 is refused).
+//   - gram_response_format: a response_format value to
+//     a Grammar — the JSON Schema writer (type lists,
+//     properties/required/additionalProperties, items /
+//     prefixItems tuples with min/maxItems, enum,
+//     const, anyOf/oneOf, allOf of one, local $refs
+//     with RFC 6901 percent-decoding), with the
+//     oracle's size (65536 bytes) and depth (64)
+//     bounds and its exact refusal texts.
+//   - The GBNF parser (Grammar::parse) into the
+//     oracle's own rule form: repetitions and groups
+//     become rules of their own, the element budget is
+//     checked before copies are made, and every rule
+//     start is expansion-checked at parse time.
+//   - The matcher: start / advance / may / feed over
+//     stacks, with the oracle's step budgets (STEPS
+//     200000, MASK_STEPS 20000000, CHECK_STEPS 200000,
+//     MAX_STACKS 1024) and its split-UTF-8 prefix rule
+//     (the surrogate gap included).
+//   - GramConstraint: Constraint::of / allows / mask /
+//     apply / accept / the think-block state, and
+//     gram_greedy — all pure over supplied token data:
+//     the vocab size, the per-text encodings, the
+//     per-token grammar bytes and the eos list arrive
+//     as parameters where the oracle reads them from
+//     the Tokenizer.
+// The four GBNF texts (JSON_GBNF, JSON_RULES, ARITH,
+// LIST) are transcribed byte for byte from the oracle
+// source (the build record names the extraction).
+//
+// Declared differences:
+//   - anyhow texts keep the oracle's message; the
+//     context chains (a serde detail after a colon, a
+//     backtrace of contexts) are not reproduced.
+//   - gram_feed returns the step budget it has left
+//     alongside the result, where the oracle threads a
+//     &mut counter; a failed feed reports the budget
+//     it started with (the oracle's partial consumption
+//     on a failed feed is not observable through its
+//     own API either — allows_in's caller only sees the
+//     boolean — but mask's accounting can differ by
+//     that much under budget exhaustion).
+//   - gram_pick (greedy's max_by) treats a NaN logit
+//     as never greater and never equal; the oracle
+//     unwraps partial_cmp and panics on NaN. Logits
+//     from a real forward are finite or -inf.
+//   - The `{:?}` of a character in "grammar: unexpected
+//     {:?}" is rendered exactly for printable ASCII
+//     and the common escapes; other control characters
+//     use the \u{...} form where Rust may spell a
+//     named escape.
+//   - u32::from_str_radix's leading '+' is honoured in
+//     \x / \u / \U escapes, as in the oracle.
+
+namespace emeraldstrata
+
+pub enum GramError {
+    Msg { msg: str },
+}
+
+// llama.cpp's grammars/json.gbnf (the oracle's
+// JSON_GBNF, byte for byte).
+pub const GRAM_JSON_GBNF: str = "\nroot   ::= object\nvalue  ::= object | array | string | number | (\"true\" | \"false\" | \"null\") ws\n\nobject ::=\n  \"{\" ws (\n            string \":\" ws value\n    (\",\" ws string \":\" ws value)*\n  )? \"}\" ws\n\narray  ::=\n  \"[\" ws (\n            value\n    (\",\" ws value)*\n  )? \"]\" ws\n\nstring ::=\n  \"\\\"\" (\n    [^\"\\\\\\x7F\\x00-\\x1F] |\n    \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4}) # escapes\n  )* \"\\\"\" ws\n\nnumber ::= (\"-\"? ([0-9] | [1-9] [0-9]{0,15})) (\".\" [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws\n\n# Optional space: by convention, applied in this grammar after literal chars when allowed\nws ::= | \" \" | \"\\n\" [ \\t]{0,20}\n"
+
+// The JSON rules a schema grammar uses (the oracle's
+// JSON_RULES, byte for byte).
+priv const GRAM_JSON_RULES: str = "\nvalue  ::= object | array | string | number | (\"true\" | \"false\" | \"null\") ws\nobject ::= \"{\" ws ( string \":\" ws value (\",\" ws string \":\" ws value)* )? \"}\" ws\narray  ::= \"[\" ws ( value (\",\" ws value)* )? \"]\" ws\nstring ::= \"\\\"\" ( [^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4}) )* \"\\\"\" ws\nnumber ::= (\"-\"? ([0-9] | [1-9] [0-9]{0,15})) (\".\" [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws\ninteger ::= (\"-\"? ([0-9] | [1-9] [0-9]{0,15})) ws\nboolean ::= (\"true\" | \"false\") ws\nnull ::= \"null\" ws\nws ::= | \" \" | \"\\n\" [ \\t]{0,20}\n"
+
+pub const GRAM_MAX_CHARS: u64 = 65536
+pub const GRAM_MAX_NEST: u64 = 64
+pub const GRAM_MAX_ELEMS: u64 = 65536
+pub const GRAM_STEPS: u64 = 200000
+pub const GRAM_MASK_STEPS: u64 = 20000000
+pub const GRAM_CHECK_STEPS: u64 = 200000
+pub const GRAM_MAX_STACKS: u64 = 1024
+
+// ---------------------------------------------------------------------------
+// Small text helpers.
+// ---------------------------------------------------------------------------
+
+priv fn gram_byte_len(s: str) -> u64 {
+    std.bytes.of_str(s.clone()).len()
+}
+
+priv fn gram_byte_tail(s: str, from: u64) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for i in from..b.len() { out.push(b[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn gram_chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for ch in s.chars() { let x: u32 = ch; out.push(x) }
+    out
+}
+
+priv fn gram_str_from_chars(cs: Vec<u32>) -> str {
+    let b: Vec<u8> = Vec.new()
+    for c in cs {
+        for x in utf8_encode(c) { b.push(x) }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn gram_hex_digit(c: u32) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 65 && c <= 70 { return .Some((c - 55).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 87).to_u64()) }
+    .None
+}
+
+// Rust's usize parse: an optional '+', then digits;
+// empty and overflow fail.
+priv fn gram_parse_usize(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    if b.is_empty() { return .None }
+    let start = if b[0] == 43 { 1u64 } else { 0u64 }
+    if start >= b.len() { return .None }
+    let v = 0u64
+    for i in start..b.len() {
+        let c = b[i]
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+priv fn gram_replace_all(s: str, pat: str, rep: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let p = std.bytes.of_str(pat.clone())
+    let r = std.bytes.of_str(rep.clone())
+    if p.is_empty() { return s.clone() }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < b.len() {
+        let hit = i + p.len() <= b.len() && gram_bytes_at(b.clone(), i, p.clone())
+        if hit {
+            for x in r { out.push(x) }
+            i = i + p.len()
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn gram_bytes_at(b: Vec<u8>, at: u64, p: Vec<u8>) -> bool {
+    for t in 0..p.len() {
+        if b[at + t] != p[t] { return false }
+    }
+    true
+}
+
+// Full UTF-8 validation (the second-byte ranges of
+// the standard table: no overlongs, no surrogates,
+// nothing past U+10FFFF).
+priv fn gram_utf8_valid(b: Vec<u8>) -> bool {
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 { i = i + 1; continue }
+        let n = 0u64
+        let lo2 = 0u64
+        let hi2 = 0u64
+        if c >= 0xc2 && c <= 0xdf { n = 2; lo2 = 0x80; hi2 = 0xbf }
+        else if c == 0xe0 { n = 3; lo2 = 0xa0; hi2 = 0xbf }
+        else if c >= 0xe1 && c <= 0xec { n = 3; lo2 = 0x80; hi2 = 0xbf }
+        else if c == 0xed { n = 3; lo2 = 0x80; hi2 = 0x9f }
+        else if c >= 0xee && c <= 0xef { n = 3; lo2 = 0x80; hi2 = 0xbf }
+        else if c == 0xf0 { n = 4; lo2 = 0x90; hi2 = 0xbf }
+        else if c >= 0xf1 && c <= 0xf3 { n = 4; lo2 = 0x80; hi2 = 0xbf }
+        else if c == 0xf4 { n = 4; lo2 = 0x80; hi2 = 0x8f }
+        else { return false }
+        if i + n > b.len() { return false }
+        if b[i + 1] < lo2 || b[i + 1] > hi2 { return false }
+        for j in 2..n {
+            if b[i + j] < 0x80 || b[i + j] > 0xbf { return false }
+        }
+        i = i + n
+    }
+    true
+}
+
+// Percent-decodes an RFC 6901 URI fragment (the
+// oracle's own decoder: no '+' rule).
+priv fn gram_percent_decode(s: str) -> Option<str> {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37 {
+            if i + 2 >= b.len() { return .None }
+            let h1 = gram_hex_digit(b[i + 1].to_u32())
+            let h2 = gram_hex_digit(b[i + 2].to_u32())
+            if h1 is .None || h2 is .None { return .None }
+            let hi = if h1 is .Some(x) { x } else { 0 }
+            let lo = if h2 is .Some(x) { x } else { 0 }
+            out.push(((hi << 4) | lo).to_u8())
+            i = i + 3
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    if !gram_utf8_valid(out.clone()) { return .None }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+// ---------------------------------------------------------------------------
+// The order-preserving JSON (the oracle's Json enum)
+// as an arena: node 0 is always Null, so a missing
+// key reads as node 0, as the oracle's get reads
+// &NULL. Node identity is the arena index.
+// ---------------------------------------------------------------------------
+
+pub enum GNode {
+    Map(Vec<(str, u64)>),
+    List(Vec<u64>),
+    Str(str),
+    Num(str),
+    Bool(bool),
+    Null,
+}
+
+pub struct GJson {
+    nodes: Vec<GNode>,
+    root: u64,
+}
+
+priv struct GParse {
+    b: Vec<u8>,
+    i: u64,
+    nodes: Vec<GNode>,
+    depth: u64,
+}
+
+priv fn gp_json_ws(move st: GParse) -> GParse {
+    while st.i < st.b.len() && (st.b[st.i] == 32 || st.b[st.i] == 9 || st.b[st.i] == 10 || st.b[st.i] == 13) {
+        st.i = st.i + 1
+    }
+    st
+}
+
+priv fn gp_json_push(move st: GParse, node: GNode) -> (GParse, u64) {
+    let idx = st.nodes.len()
+    st.nodes.push(node.clone())
+    (st, idx)
+}
+
+priv fn gp_json_hex4(st: GParse, at: u64) -> Option<u64> {
+    let v = 0u64
+    for t in 0..4 {
+        if at + t >= st.b.len() { return .None }
+        let d = gram_hex_digit(st.b[at + t].to_u32())
+        if d is .None { return .None }
+        let x = if d is .Some(y) { y } else { 0 }
+        v = v * 16 + x
+    }
+    .Some(v)
+}
+
+// A string at st.i (which is '"'): the decoded text,
+// or None. Surrogate pairs combine; a lone surrogate
+// is refused, as serde refuses it.
+priv fn gp_json_string(move st: GParse) -> (GParse, Option<str>) {
+    st.i = st.i + 1
+    let out: Vec<u8> = Vec.new()
+    loop {
+        if st.i >= st.b.len() { return (st, .None) }
+        let c = st.b[st.i]
+        if c == 34 {
+            st.i = st.i + 1
+            return (st, .Some(std.text.from_utf8_lossy(out)))
+        }
+        if c == 92 {
+            st.i = st.i + 1
+            if st.i >= st.b.len() { return (st, .None) }
+            let e = st.b[st.i]
+            st.i = st.i + 1
+            if e == 34 { out.push(34) }
+            else if e == 92 { out.push(92) }
+            else if e == 47 { out.push(47) }
+            else if e == 98 { out.push(8) }
+            else if e == 102 { out.push(12) }
+            else if e == 110 { out.push(10) }
+            else if e == 114 { out.push(13) }
+            else if e == 116 { out.push(9) }
+            else if e == 117 {
+                let cp0 = gp_json_hex4(st.clone(), st.i)
+                if cp0 is .None { return (st, .None) }
+                let cp = if cp0 is .Some(x) { x } else { 0 }
+                st.i = st.i + 4
+                if cp >= 0xd800 && cp <= 0xdbff {
+                    if st.i + 1 < st.b.len() && st.b[st.i] == 92 && st.b[st.i + 1] == 117 {
+                        let cp20 = gp_json_hex4(st.clone(), st.i + 2)
+                        if cp20 is .None { return (st, .None) }
+                        let cp2 = if cp20 is .Some(x) { x } else { 0 }
+                        if cp2 < 0xdc00 || cp2 > 0xdfff { return (st, .None) }
+                        st.i = st.i + 6
+                        let full = 0x10000 + ((cp - 0xd800) << 10) + (cp2 - 0xdc00)
+                        for x in utf8_encode(full.to_u32()) { out.push(x) }
+                    } else { return (st, .None) }
+                } else if cp >= 0xdc00 && cp <= 0xdfff { return (st, .None) }
+                else { for x in utf8_encode(cp.to_u32()) { out.push(x) } }
+            }
+            else { return (st, .None) }
+            continue
+        }
+        if c < 32 { return (st, .None) }
+        out.push(c)
+        st.i = st.i + 1
+    }
+}
+
+priv fn gp_json_number(move st: GParse) -> (GParse, Option<u64>) {
+    let start = st.i
+    if st.i < st.b.len() && st.b[st.i] == 45 { st.i = st.i + 1 }
+    if st.i >= st.b.len() { return (st, .None) }
+    if st.b[st.i] == 48 { st.i = st.i + 1 }
+    else if st.b[st.i] >= 49 && st.b[st.i] <= 57 {
+        while st.i < st.b.len() && st.b[st.i] >= 48 && st.b[st.i] <= 57 { st.i = st.i + 1 }
+    } else { return (st, .None) }
+    if st.i < st.b.len() && st.b[st.i] == 46 {
+        st.i = st.i + 1
+        if st.i >= st.b.len() || st.b[st.i] < 48 || st.b[st.i] > 57 { return (st, .None) }
+        while st.i < st.b.len() && st.b[st.i] >= 48 && st.b[st.i] <= 57 { st.i = st.i + 1 }
+    }
+    if st.i < st.b.len() && (st.b[st.i] == 101 || st.b[st.i] == 69) {
+        st.i = st.i + 1
+        if st.i < st.b.len() && (st.b[st.i] == 43 || st.b[st.i] == 45) { st.i = st.i + 1 }
+        if st.i >= st.b.len() || st.b[st.i] < 48 || st.b[st.i] > 57 { return (st, .None) }
+        while st.i < st.b.len() && st.b[st.i] >= 48 && st.b[st.i] <= 57 { st.i = st.i + 1 }
+    }
+    let bytes: Vec<u8> = Vec.new()
+    for t in start..st.i { bytes.push(st.b[t]) }
+    let (s2, idx) = gp_json_push(st, .Num(std.text.from_utf8_lossy(bytes)))
+    (s2, .Some(idx))
+}
+
+priv fn gp_json_literal(move st: GParse, word: str, node: GNode) -> (GParse, Option<u64>) {
+    let w = std.bytes.of_str(word.clone())
+    for t in 0..w.len() {
+        if st.i + t >= st.b.len() || st.b[st.i + t] != w[t] { return (st, .None) }
+    }
+    st.i = st.i + w.len()
+    if node is .Null { return (st, .Some(0)) }
+    let (s2, idx) = gp_json_push(st, node)
+    (s2, .Some(idx))
+}
+
+priv fn gp_json_value(move st: GParse) -> (GParse, Option<u64>) {
+    st = gp_json_ws(st)
+    if st.i >= st.b.len() { return (st, .None) }
+    let c = st.b[st.i]
+    if c == 123 {
+        st.depth = st.depth + 1
+        if st.depth > 128 { return (st, .None) }
+        st.i = st.i + 1
+        st = gp_json_ws(st)
+        let pairs: Vec<(str, u64)> = Vec.new()
+        if st.i < st.b.len() && st.b[st.i] == 125 {
+            st.i = st.i + 1
+            st.depth = st.depth - 1
+            let (s9, idx) = gp_json_push(st, .Map(pairs))
+            return (s9, .Some(idx))
+        }
+        loop {
+            st = gp_json_ws(st)
+            if st.i >= st.b.len() || st.b[st.i] != 34 { return (st, .None) }
+            let (s1, k) = gp_json_string(st); st = s1
+            if k is .None { return (st, .None) }
+            let key = if k is .Some(x) { x } else { "" }
+            st = gp_json_ws(st)
+            if st.i >= st.b.len() || st.b[st.i] != 58 { return (st, .None) }
+            st.i = st.i + 1
+            let (s2, v) = gp_json_value(st); st = s2
+            if v is .None { return (st, .None) }
+            let val = if v is .Some(x) { x } else { 0 }
+            pairs.push((key, val))
+            st = gp_json_ws(st)
+            if st.i < st.b.len() && st.b[st.i] == 44 { st.i = st.i + 1; continue }
+            if st.i < st.b.len() && st.b[st.i] == 125 {
+                st.i = st.i + 1
+                st.depth = st.depth - 1
+                let (s9, idx) = gp_json_push(st, .Map(pairs))
+                return (s9, .Some(idx))
+            }
+            return (st, .None)
+        }
+    }
+    if c == 91 {
+        st.depth = st.depth + 1
+        if st.depth > 128 { return (st, .None) }
+        st.i = st.i + 1
+        st = gp_json_ws(st)
+        let items: Vec<u64> = Vec.new()
+        if st.i < st.b.len() && st.b[st.i] == 93 {
+            st.i = st.i + 1
+            st.depth = st.depth - 1
+            let (s9, idx) = gp_json_push(st, .List(items))
+            return (s9, .Some(idx))
+        }
+        loop {
+            let (s1, v) = gp_json_value(st); st = s1
+            if v is .None { return (st, .None) }
+            let val = if v is .Some(x) { x } else { 0 }
+            items.push(val)
+            st = gp_json_ws(st)
+            if st.i < st.b.len() && st.b[st.i] == 44 { st.i = st.i + 1; continue }
+            if st.i < st.b.len() && st.b[st.i] == 93 {
+                st.i = st.i + 1
+                st.depth = st.depth - 1
+                let (s9, idx) = gp_json_push(st, .List(items))
+                return (s9, .Some(idx))
+            }
+            return (st, .None)
+        }
+    }
+    if c == 34 {
+        let (s1, s) = gp_json_string(st); st = s1
+        if s is .None { return (st, .None) }
+        let text = if s is .Some(x) { x } else { "" }
+        let (s9, idx) = gp_json_push(st, .Str(text))
+        return (s9, .Some(idx))
+    }
+    if c == 116 { return gp_json_literal(st, "true", .Bool(true)) }
+    if c == 102 { return gp_json_literal(st, "false", .Bool(false)) }
+    if c == 110 { return gp_json_literal(st, "null", .Null) }
+    if c == 45 || (c >= 48 && c <= 57) { return gp_json_number(st) }
+    (st, .None)
+}
+
+// The arena parse of a JSON text (the oracle's
+// serde_json::from_str::<Json>): keys keep their
+// order and their duplicates.
+pub fn gram_json_parse(text: str) -> Option<GJson> {
+    let st0 = GParse { b: std.bytes.of_str(text.clone()), i: 0, nodes: [.Null], depth: 0 }
+    let (st1, v) = gp_json_value(st0)
+    if v is .None { return .None }
+    let root = if v is .Some(x) { x } else { 0 }
+    let st2 = gp_json_ws(st1)
+    if st2.i != st2.b.len() { return .None }
+    .Some(GJson { nodes: st2.nodes, root: root })
+}
+
+pub fn gj_is_null(j: GJson, idx: u64) -> bool {
+    j.nodes[idx] is .Null
+}
+
+// The last value of `k` in a map (the oracle's get
+// walks in reverse), or None.
+pub fn gj_get(j: GJson, idx: u64, k: str) -> Option<u64> {
+    if j.nodes[idx] is .Map(pairs) {
+        let t = 0u64
+        while t < pairs.len() {
+            let (key, v) = pairs[pairs.len() - 1 - t]
+            if key == k { return .Some(v) }
+            t = t + 1
+        }
+    }
+    .None
+}
+
+// gj_get with the oracle's &NULL fallback: node 0.
+pub fn gj_get0(j: GJson, idx: u64, k: str) -> u64 {
+    let v = gj_get(j, idx, k.clone())
+    if v is .Some(x) { return x }
+    0
+}
+
+// The node unless it is Null (the oracle's opt).
+pub fn gj_opt(j: GJson, idx: u64) -> Option<u64> {
+    if gj_is_null(j, idx) { return .None }
+    .Some(idx)
+}
+
+pub fn gj_str(j: GJson, idx: u64) -> Option<str> {
+    if j.nodes[idx] is .Str(s) { return .Some(s.clone()) }
+    .None
+}
+
+pub fn gj_bool(j: GJson, idx: u64) -> Option<bool> {
+    if j.nodes[idx] is .Bool(x) { return .Some(x) }
+    .None
+}
+
+pub fn gj_pairs(j: GJson, idx: u64) -> Vec<(str, u64)> {
+    if j.nodes[idx] is .Map(pairs) { return pairs.clone() }
+    Vec.new()
+}
+
+pub fn gj_items(j: GJson, idx: u64) -> Vec<u64> {
+    if j.nodes[idx] is .List(items) { return items.clone() }
+    Vec.new()
+}
+
+// The JSON text of a node, keys in their order (the
+// oracle's Json::text).
+pub fn gj_text(j: GJson, idx: u64) -> str {
+    if j.nodes[idx] is .Null { return "null" }
+    if j.nodes[idx] is .Bool(x) { return if x { "true" } else { "false" } }
+    if j.nodes[idx] is .Num(tx) { return tx.clone() }
+    if j.nodes[idx] is .Str(s) { return chat_json_escape(s.clone()) }
+    if j.nodes[idx] is .List(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(gj_text(j, x)) }
+        return std.text.join(["[", std.text.join(parts, ","), "]"], "")
+    }
+    if j.nodes[idx] is .Map(pairs) {
+        let parts: Vec<str> = Vec.new()
+        for (k, v) in pairs {
+            parts.push(std.text.join([chat_json_escape(k.clone()), ":", gj_text(j, v)], ""))
+        }
+        return std.text.join(["{", std.text.join(parts, ","), "}"], "")
+    }
+    ""
+}
+
+// A JSON pointer (RFC 6901) into maps and lists; a
+// null at any step ends it (the oracle's pointer).
+pub fn gj_pointer(j: GJson, idx: u64, p: str) -> Option<u64> {
+    if p.is_empty() { return .Some(idx) }
+    if !p.starts_with("/") { return .None }
+    let rest = gram_byte_tail(p.clone(), 1)
+    let tokens = rest.split("/")
+    let cur = idx
+    for t0 in tokens {
+        let t = gram_replace_all(gram_replace_all(t0.clone(), "~1", "/"), "~0", "~")
+        if j.nodes[cur] is .Map(_) {
+            let v = gj_get(j, cur, t.clone())
+            if v is .None { return .None }
+            let n = if v is .Some(x) { x } else { 0 }
+            let o = gj_opt(j, n)
+            if o is .None { return .None }
+            cur = if o is .Some(x) { x } else { 0 }
+        } else if j.nodes[cur] is .List(items) {
+            let n0 = gram_parse_usize(t.clone())
+            if n0 is .None { return .None }
+            let n = if n0 is .Some(x) { x } else { 0 }
+            if n >= items.len() { return .None }
+            let o = gj_opt(j, items[n])
+            if o is .None { return .None }
+            cur = if o is .Some(x) { x } else { 0 }
+        } else { return .None }
+    }
+    .Some(cur)
+}
+
+// serde's as_u64 over the port's number text: only a
+// plain non-negative integer spelling counts.
+priv fn gram_num_u64(j: GJson, idx: u64) -> Option<u64> {
+    if j.nodes[idx] is .Num(tx) {
+        if tx.is_empty() { return .None }
+        let b = std.bytes.of_str(tx.clone())
+        let v = 0u64
+        for c in b {
+            if c < 48 || c > 57 { return .None }
+            let d = (c - 48).to_u64()
+            if v > (std.u64.MAX - d) / 10 { return .None }
+            v = v * 10 + d
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// logit_bias (the canonical port; serve's copy is
+// mapped to it in the spec).
+// ---------------------------------------------------------------------------
+
+pub enum GramBiasKey {
+    Id(u64),
+    Text(str),
+}
+
+priv fn gram_bias_key_str(s: str) -> GramBiasKey {
+    let n = gram_parse_usize(s.clone())
+    if n is .Some(x) {
+        if x <= 4294967295 { return .Id(x) }
+    }
+    .Text(s.clone())
+}
+
+priv fn gram_bias_key(j: ChatJson) -> GramBiasKey fails { GramError } {
+    if j is .Str(s) { return gram_bias_key_str(s.clone()) }
+    if j is .Num(tx) {
+        let b = std.bytes.of_str(tx.clone())
+        let v = 0u64
+        let ok = !b.is_empty()
+        for c in b {
+            if c < 48 || c > 57 { fail .Msg { msg: "logit_bias: a key must be a token id or a text" } }
+            let d = (c - 48).to_u64()
+            if v > (std.u64.MAX - d) / 10 { fail .Msg { msg: "logit_bias: a key must be a token id or a text" } }
+            v = v * 10 + d
+        }
+        if ok && v <= 4294967295 { return .Id(v) }
+        fail .Msg { msg: "logit_bias: a key must be a token id or a text" }
+    }
+    fail .Msg { msg: "logit_bias: a key must be a token id or a text" }
+}
+
+priv fn gram_bias_val(j: ChatJson) -> f32 fails { GramError } {
+    if j is .Bool(false) { return std.f32.NEG_INFINITY }
+    if j is .Num(tx) {
+        let f: Option<f64> = try { .Some(std.num.parse_f64(tx.clone())?) } catch { std.Malformed { .. } => .None }
+        if f is .Some(x) {
+            if x >= -100.0 && x <= 100.0 {
+                if x <= -100.0 { return std.f32.NEG_INFINITY }
+                return x.to_f32()
+            }
+        }
+    }
+    fail .Msg { msg: "logit_bias: a bias must be a number in [-100, 100] or false" }
+}
+
+pub fn gram_parse_bias(v: ChatJson) -> Vec<(GramBiasKey, f32)> fails { GramError } {
+    if v is .Null { return Vec.new() }
+    if v is .Obj(pairs) {
+        let sorted = pairs.clone()
+        sorted.sort_by({ (a, b) -> Ordering => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { .Equal } } })
+        let out: Vec<(GramBiasKey, f32)> = Vec.new()
+        for (k, val) in sorted {
+            out.push((gram_bias_key_str(k.clone()), gram_bias_val(val.clone())?))
+        }
+        return out
+    }
+    if v is .Arr(items) {
+        let out: Vec<(GramBiasKey, f32)> = Vec.new()
+        for e in items {
+            if e is .Arr(kv) {
+                if kv.len() == 2 {
+                    out.push((gram_bias_key(kv[0].clone())?, gram_bias_val(kv[1].clone())?))
+                    continue
+                }
+            }
+            fail .Msg { msg: "logit_bias: an entry must be [token, bias]" }
+        }
+        return out
+    }
+    fail .Msg { msg: "logit_bias must be an object or an array" }
+}
+
+// ---------------------------------------------------------------------------
+// The GBNF parser and the matcher.
+// ---------------------------------------------------------------------------
+
+pub enum GramElem {
+    Chars(bool, Vec<(u32, u32)>),
+    Rule(u64),
+}
+
+pub struct Grammar {
+    rules: Vec<Vec<Vec<GramElem>>>,
+    root: u64,
+}
+
+priv struct GramParser {
+    c: Vec<u32>,
+    i: u64,
+    names: Vec<str>,
+    rules: Vec<Option<Vec<Vec<GramElem>>>>,
+    nest: u64,
+    elems: u64,
+}
+
+priv fn gp_peek(p: GramParser) -> Option<u32> {
+    if p.i < p.c.len() { return .Some(p.c[p.i]) }
+    .None
+}
+
+priv fn gram_is_name_char(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+}
+
+// Spaces and `#` comments, and line ends when
+// `lines` (the oracle's ws: the comment arm is not
+// gated on `lines`).
+priv fn gp_ws(move p: GramParser, lines: bool) -> GramParser {
+    loop {
+        let ch = gp_peek(p.clone())
+        if ch is .None { return p }
+        let c = if ch is .Some(x) { x } else { 0 }
+        if c == 32 || c == 9 {
+            p.i = p.i + 1
+        } else if (c == 13 || c == 10) && lines {
+            p.i = p.i + 1
+        } else if c == 35 {
+            while gp_peek(p.clone()) is .Some(x) && x != 10 { p.i = p.i + 1 }
+        } else { return p }
+    }
+}
+
+priv fn gp_name(move p: GramParser) -> (GramParser, str) fails { GramError } {
+    let s = p.i
+    while gp_peek(p.clone()) is .Some(x) && gram_is_name_char(x) { p.i = p.i + 1 }
+    if p.i == s {
+        fail .Msg { msg: std.text.join(["grammar: a rule name was expected at character ", std.text.show(s)], "") }
+    }
+    let cs: Vec<u32> = Vec.new()
+    for t in s..p.i { cs.push(p.c[t]) }
+    (p, gram_str_from_chars(cs))
+}
+
+priv fn gp_id(move p: GramParser, name: str) -> (GramParser, u64) {
+    for t in 0..p.names.len() {
+        if p.names[t] == name { return (p, t) }
+    }
+    p.names.push(name.clone())
+    p.rules.push(.None)
+    (p, p.names.len() - 1)
+}
+
+priv fn gp_grow(move p: GramParser, n: u64) -> GramParser fails { GramError } {
+    p.elems = gram_sat_add(p.elems, n)
+    if p.elems > GRAM_MAX_ELEMS {
+        fail .Msg { msg: "grammar: more than 65536 elements once repetitions are written out" }
+    }
+    p
+}
+
+priv fn gram_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { return std.u64.MAX }
+    a + b
+}
+
+priv fn gram_sat_mul(a: u64, b: u64) -> u64 {
+    if a != 0 && b > std.u64.MAX / a { return std.u64.MAX }
+    a * b
+}
+
+priv fn gp_new_rule(move p: GramParser, alts: Vec<Vec<GramElem>>) -> (GramParser, u64) {
+    p.names.push("")
+    p.rules.push(.Some(alts.clone()))
+    (p, p.rules.len() - 1)
+}
+
+priv fn gp_set_rule(move p: GramParser, idx: u64, alts: Vec<Vec<GramElem>>) -> GramParser {
+    let out: Vec<Option<Vec<Vec<GramElem>>>> = Vec.new()
+    for t in 0..p.rules.len() {
+        out.push(if t == idx { .Some(alts.clone()) } else { p.rules[t].clone() })
+    }
+    p.rules = out
+    p
+}
+
+priv fn gp_hex(move p: GramParser, n: u64) -> (GramParser, u32) fails { GramError } {
+    if p.i + n > p.c.len() {
+        fail .Msg { msg: "grammar: a short escape" }
+    }
+    let start = p.i
+    let j = start
+    if j < start + n && p.c[j] == 43 { j = j + 1 }
+    if j == start + n {
+        fail .Msg { msg: "grammar: a bad hex escape" }
+    }
+    let v = 0u32
+    for t in j..start + n {
+        let d = gram_hex_digit(p.c[t])
+        if d is .None {
+            fail .Msg { msg: "grammar: a bad hex escape" }
+        }
+        let x = if d is .Some(y) { y } else { 0 }
+        v = v * 16 + x.to_u32()
+    }
+    p.i = start + n
+    (p, v)
+}
+
+// One character of a literal or a class, escapes
+// read (the oracle's chr: the value is a u32, not
+// range-checked, exactly as there).
+priv fn gp_chr(move p: GramParser) -> (GramParser, u32) fails { GramError } {
+    if p.i >= p.c.len() {
+        fail .Msg { msg: "grammar: unexpected end" }
+    }
+    let ch = p.c[p.i]
+    p.i = p.i + 1
+    if ch != 92 { return (p, ch) }
+    if p.i >= p.c.len() {
+        fail .Msg { msg: "grammar: unexpected end" }
+    }
+    let e = p.c[p.i]
+    p.i = p.i + 1
+    if e == 120 { return gp_hex(p, 2)? }
+    if e == 117 { return gp_hex(p, 4)? }
+    if e == 85 { return gp_hex(p, 8)? }
+    if e == 110 { return (p, 10) }
+    if e == 114 { return (p, 13) }
+    if e == 116 { return (p, 9) }
+    (p, e)
+}
+
+priv fn gp_alts(move p: GramParser, nested: bool) -> (GramParser, Vec<Vec<GramElem>>) fails { GramError } {
+    let (p1, first) = gp_seq(p, nested)?; p = p1
+    let out: Vec<Vec<GramElem>> = Vec.new()
+    out.push(first)
+    while gp_peek(p.clone()) is .Some(124) {
+        p.i = p.i + 1
+        p = gp_ws(p, true)
+        let (p2, s) = gp_seq(p, nested)?; p = p2
+        out.push(s)
+    }
+    (p, out)
+}
+
+// ws(false), then digits: the oracle's {m,n} number
+// (None when there are none, or on overflow).
+priv fn gp_num(move p: GramParser) -> (GramParser, Option<u64>) {
+    p = gp_ws(p, false)
+    let s = p.i
+    let v = 0u64
+    let over = false
+    while p.i < p.c.len() && p.c[p.i] >= 48 && p.c[p.i] <= 57 {
+        let d = (p.c[p.i] - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { over = true } else { v = v * 10 + d }
+        p.i = p.i + 1
+    }
+    if p.i == s || over { return (p, .None) }
+    (p, .Some(v))
+}
+
+priv fn gp_seq(move p: GramParser, nested: bool) -> (GramParser, Vec<GramElem>) fails { GramError } {
+    let out: Vec<GramElem> = Vec.new()
+    let last = 0u64
+    loop {
+        let pk = gp_peek(p.clone())
+        if pk is .None { return (p, out) }
+        let ch = if pk is .Some(x) { x } else { 0 }
+        let start = out.len()
+        if ch == 34 {
+            p.i = p.i + 1
+            while gp_peek(p.clone()) != .Some(34) {
+                let (p2, c) = gp_chr(p)?; p = p2
+                out.push(.Chars(false, [(c, c)]))
+            }
+            p.i = p.i + 1
+        } else if ch == 91 {
+            p.i = p.i + 1
+            let neg = gp_peek(p.clone()) is .Some(94)
+            if neg { p.i = p.i + 1 }
+            let rs: Vec<(u32, u32)> = Vec.new()
+            while gp_peek(p.clone()) != .Some(93) {
+                let (p2, lo) = gp_chr(p)?; p = p2
+                let hi = lo
+                if gp_peek(p.clone()) is .Some(45) && (p.i + 1 >= p.c.len() || p.c[p.i + 1] != 93) {
+                    p.i = p.i + 1
+                    let (p3, h) = gp_chr(p)?; p = p3
+                    hi = h
+                }
+                rs.push((lo, hi))
+            }
+            p.i = p.i + 1
+            out.push(.Chars(neg, rs))
+        } else if ch == 46 {
+            p.i = p.i + 1
+            out.push(.Chars(true, Vec.new()))
+        } else if ch == 40 {
+            p.i = p.i + 1
+            p = gp_ws(p, true)
+            p.nest = p.nest + 1
+            if p.nest > GRAM_MAX_NEST {
+                fail .Msg { msg: "grammar: groups nested more than 64 deep" }
+            }
+            let (p2, a) = gp_alts(p, true)?; p = p2
+            p.nest = p.nest - 1
+            if gp_peek(p.clone()) != .Some(41) {
+                fail .Msg { msg: std.text.join(["grammar: ')' expected at character ", std.text.show(p.i)], "") }
+            }
+            p.i = p.i + 1
+            let (p3, rid) = gp_new_rule(p, a); p = p3
+            out.push(.Rule(rid))
+        } else if ch == 42 || ch == 43 || ch == 63 || ch == 123 {
+            if last >= out.len() {
+                fail .Msg { msg: std.text.join(["grammar: '", gram_str_from_chars([ch]), "' with nothing before it at character ", std.text.show(p.i)], "") }
+            }
+            p.i = p.i + 1
+            let min = 0u64
+            let max: Option<u64> = .None
+            if ch == 42 { min = 0; max = .None }
+            else if ch == 43 { min = 1; max = .None }
+            else if ch == 63 { min = 0; max = .Some(1) }
+            else {
+                let (p2, mn) = gp_num(p); p = p2
+                if mn is .None {
+                    fail .Msg { msg: "grammar: a number expected after '{'" }
+                }
+                min = if mn is .Some(x) { x } else { 0 }
+                p = gp_ws(p, false)
+                if gp_peek(p.clone()) is .Some(44) {
+                    p.i = p.i + 1
+                    let (p3, mx) = gp_num(p); p = p3
+                    max = mx
+                } else { max = .Some(min) }
+                p = gp_ws(p, false)
+                let mok = if max is .Some(x) { x >= min } else { true }
+                if gp_peek(p.clone()) != .Some(125) || !mok {
+                    fail .Msg { msg: std.text.join(["grammar: a bad {m,n} at character ", std.text.show(p.i)], "") }
+                }
+                p.i = p.i + 1
+            }
+            let body: Vec<GramElem> = Vec.new()
+            for t in last..out.len() { body.push(out[t].clone()) }
+            out.truncate(last)
+            let (p4, out2) = gp_repeat(p, out, body, min, max)?; p = p4; out = out2
+            p = gp_ws(p, nested)
+            continue
+        } else if gram_is_name_char(ch) {
+            let save = p.i
+            let (p2, nm) = gp_name(p)?; p = p2
+            p = gp_ws(p, false)
+            if gp_at_colons(p.clone()) { p.i = save; return (p, out) }
+            let (p3, id) = gp_id(p, nm); p = p3
+            out.push(.Rule(id))
+        } else { return (p, out) }
+        last = start
+        p = gp_ws(p, nested)
+    }
+}
+
+priv fn gp_at_colons(p: GramParser) -> bool {
+    p.i + 2 < p.c.len() && p.c[p.i] == 58 && p.c[p.i + 1] == 58 && p.c[p.i + 2] == 61
+}
+
+// `body` from `min` to `max` (None: no limit) times,
+// as llama.cpp writes it out.
+priv fn gp_repeat(move p: GramParser, out0: Vec<GramElem>, body: Vec<GramElem>, min: u64, max: Option<u64>) -> (GramParser, Vec<GramElem>) fails { GramError } {
+    let out = out0.clone()
+    let factor = if max is .Some(x) { x } else { min }
+    let f2 = if factor > 1 { factor } else { 1 }
+    p = gp_grow(p, gram_sat_mul(body.len() + 1, f2))?
+    for _ in 0..min {
+        for e in body { out.push(e.clone()) }
+    }
+    if max is .None {
+        let (p2, r) = gp_new_rule(p, Vec.new()); p = p2
+        let a: Vec<GramElem> = Vec.new()
+        for e in body { a.push(e.clone()) }
+        a.push(.Rule(r))
+        let alts: Vec<Vec<GramElem>> = Vec.new()
+        alts.push(a)
+        alts.push(Vec.new())
+        p = gp_set_rule(p, r, alts)
+        out.push(.Rule(r))
+        return (p, out)
+    }
+    let mx = if max is .Some(x) { x } else { 0 }
+    let inner: Option<u64> = .None
+    for _ in min..mx {
+        let a: Vec<GramElem> = Vec.new()
+        for e in body { a.push(e.clone()) }
+        if inner is .Some(x) { a.push(.Rule(x)) }
+        let alts: Vec<Vec<GramElem>> = Vec.new()
+        alts.push(a)
+        alts.push(Vec.new())
+        let (p2, nr) = gp_new_rule(p, alts); p = p2
+        inner = .Some(nr)
+    }
+    if inner is .Some(x) { out.push(.Rule(x)) }
+    (p, out)
+}
+
+// The {:?} of a character, for the parse error: exact
+// for printable ASCII and the common escapes.
+priv fn gram_debug_char(c: u32) -> str {
+    if c == 10 { return "'\\n'" }
+    if c == 13 { return "'\\r'" }
+    if c == 9 { return "'\\t'" }
+    if c == 39 { return "'\\''" }
+    if c == 92 { return "'\\\\'" }
+    if c >= 32 && c < 127 {
+        return std.text.join(["'", gram_str_from_chars([c]), "'"], "")
+    }
+    let hexd = "0123456789abcdef"
+    let hb = std.bytes.of_str(hexd)
+    let out: Vec<u8> = Vec.new()
+    let v = c
+    let started = false
+    for t in 0..8 {
+        let shift = (7 - t) * 4
+        let nib = (v.to_u64() >> shift) & 15
+        if nib != 0 || started || shift == 0 {
+            started = true
+            out.push(hb[nib])
+        }
+    }
+    std.text.join(["'\\u{", std.text.from_utf8_lossy(out), "}'"], "")
+}
+
+// Grammar::parse: the rules, the root, the
+// definedness and size checks, and the parse-time
+// expansion check over every rule start.
+pub fn gram_parse(src: str) -> Grammar fails { GramError } {
+    let cs = gram_chars_of(src.clone())
+    if cs.len() > GRAM_MAX_CHARS {
+        fail .Msg { msg: "grammar: longer than 65536 characters" }
+    }
+    let p = GramParser { c: cs, i: 0, names: Vec.new(), rules: Vec.new(), nest: 0, elems: 0 }
+    p = gp_ws(p, true)
+    while p.i < p.c.len() {
+        let (p2, nm) = gp_name(p)?; p = p2
+        p = gp_ws(p, false)
+        if !gp_at_colons(p.clone()) {
+            fail .Msg { msg: std.text.join(["grammar: '::=' expected after ", nm.clone()], "") }
+        }
+        p.i = p.i + 3
+        p = gp_ws(p, true)
+        let (p3, id) = gp_id(p, nm.clone()); p = p3
+        let (p4, alts) = gp_alts(p, false)?; p = p4
+        if p.rules[id] is .Some(_) {
+            fail .Msg { msg: std.text.join(["grammar: rule ", nm.clone(), " is defined twice"], "") }
+        }
+        p = gp_set_rule(p, id, alts)
+        p = gp_ws(p, true)
+        if p.i < p.c.len() && !gram_is_name_char(p.c[p.i]) {
+            fail .Msg { msg: std.text.join(["grammar: unexpected ", gram_debug_char(p.c[p.i]), " at character ", std.text.show(p.i)], "") }
+        }
+    }
+    let root: Option<u64> = .None
+    for t in 0..p.names.len() {
+        if p.names[t] == "root" { root = .Some(t) }
+    }
+    if root is .None {
+        fail .Msg { msg: "grammar: no root rule" }
+    }
+    let rules: Vec<Vec<Vec<GramElem>>> = Vec.new()
+    for t in 0..p.rules.len() {
+        if p.rules[t] is .Some(a) { rules.push(a.clone()) }
+        else {
+            fail .Msg { msg: std.text.join(["grammar: rule ", p.names[t].clone(), " is used but not defined"], "") }
+        }
+    }
+    let total = 0u64
+    for alts in rules {
+        for a in alts { total = total + a.len() }
+    }
+    if total > GRAM_MAX_ELEMS {
+        fail .Msg { msg: "grammar: more than 65536 elements" }
+    }
+    let g = Grammar { rules: rules, root: if root is .Some(x) { x } else { 0 } }
+    let steps = GRAM_CHECK_STEPS
+    let sink: Vec<Vec<(u64, u64, u64)>> = Vec.new()
+    for r in 0..g.rules.len() {
+        for a in 0..g.rules[r].len() {
+            let (s2, o2) = gram_expand(g.clone(), [(r, a, 0)], 0, steps, sink)
+            steps = s2
+            sink = o2
+        }
+    }
+    if steps == 0 {
+        fail .Msg { msg: "grammar: its expansion takes too many steps (left recursion, or alternatives that multiply)" }
+    }
+    g
+}
+
+// The stacks `st` stands for with a character at the
+// top of each (an empty stack: the grammar is
+// complete). Budget exhaustion zeroes the budget,
+// as in the oracle.
+priv fn gram_expand(g: Grammar, move st0: Vec<(u64, u64, u64)>, depth: u64, steps0: u64, move out0: Vec<Vec<(u64, u64, u64)>>) -> (u64, Vec<Vec<(u64, u64, u64)>>) {
+    if depth > 200 || steps0 <= st0.len() { return (0, out0) }
+    if out0.len() >= GRAM_MAX_STACKS { return (steps0, out0) }
+    let steps = steps0 - (1 + st0.len())
+    let out = out0.clone()
+    let st = st0.clone()
+    loop {
+        if st.is_empty() {
+            out.push(st.clone())
+            return (steps, out)
+        }
+        let top = st[st.len() - 1]
+        let alt = g.rules[top.0][top.1]
+        if top.2 >= alt.len() {
+            st.truncate(st.len() - 1)
+            continue
+        }
+        let elem = alt[top.2]
+        if elem is .Chars(_, _) {
+            out.push(st.clone())
+            return (steps, out)
+        }
+        if elem is .Rule(k) {
+            st[st.len() - 1] = (top.0, top.1, top.2 + 1)
+            while !st.is_empty() {
+                let t2 = st[st.len() - 1]
+                if t2.2 == g.rules[t2.0][t2.1].len() { st.truncate(st.len() - 1) } else { break }
+            }
+            let steps_acc = steps
+            let out_acc = out
+            for ai in 0..g.rules[k].len() {
+                let s2 = st.clone()
+                s2.push((k, ai, 0))
+                let (s3, o3) = gram_expand(g, s2, depth + 1, steps_acc, out_acc)
+                steps_acc = s3
+                out_acc = o3
+            }
+            return (steps_acc, out_acc)
+        }
+    }
+}
+
+// The stacks of the grammar's start.
+pub fn gram_start(g: Grammar) -> Vec<Vec<(u64, u64, u64)>> {
+    let out: Vec<Vec<(u64, u64, u64)>> = Vec.new()
+    let steps = GRAM_CHECK_STEPS
+    let out_acc = out
+    let steps_acc = steps
+    for a in 0..g.rules[g.root].len() {
+        let (s2, o2) = gram_expand(g, [(g.root, a, 0)], 0, steps_acc, out_acc)
+        steps_acc = s2
+        out_acc = o2
+    }
+    out_acc
+}
+
+priv fn gram_stack_cmp(a: Vec<(u64, u64, u64)>, b: Vec<(u64, u64, u64)>) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = a[i]
+        let y = b[i]
+        if x.0 != y.0 { return if x.0 < y.0 { .Less } else { .Greater } }
+        if x.1 != y.1 { return if x.1 < y.1 { .Less } else { .Greater } }
+        if x.2 != y.2 { return if x.2 < y.2 { .Less } else { .Greater } }
+    }
+    if a.len() == b.len() { return .Equal }
+    if a.len() < b.len() { .Less } else { .Greater }
+}
+
+// The stacks after the character `c`, with the
+// budget threaded in and out.
+priv fn gram_advance(g: Grammar, stacks: Vec<Vec<(u64, u64, u64)>>, c: u32, steps0: u64) -> (Vec<Vec<(u64, u64, u64)>>, u64) {
+    let out: Vec<Vec<(u64, u64, u64)>> = Vec.new()
+    let steps_acc = steps0
+    for st in stacks {
+        if st.is_empty() { continue }
+        let top = st[st.len() - 1]
+        let alt = g.rules[top.0][top.1]
+        if top.2 >= alt.len() { continue }
+        let elem = alt[top.2]
+        if elem is .Chars(neg, rs) {
+            let hit = false
+            for (lo, hi) in rs {
+                if lo <= c && c <= hi { hit = true }
+            }
+            if neg != hit {
+                let s2 = st.clone()
+                s2[s2.len() - 1] = (top.0, top.1, top.2 + 1)
+                let (s3, o3) = gram_expand(g, s2, 0, steps_acc, out)
+                steps_acc = s3
+                out = o3
+            }
+        }
+    }
+    if out.len() > 1 {
+        out.sort_by(gram_stack_cmp)
+        let ded: Vec<Vec<(u64, u64, u64)>> = Vec.new()
+        for s in out {
+            if ded.is_empty() || ded[ded.len() - 1] != s { ded.push(s.clone()) }
+        }
+        out = ded
+    }
+    if out.len() > GRAM_MAX_STACKS { out.truncate(GRAM_MAX_STACKS) }
+    (out, steps_acc)
+}
+
+// Whether some stack top could match a character
+// from `lo` to `hi` (a character split across
+// tokens): a positive class needs one overlapping
+// range; a negated class fails only when its ranges
+// cover the whole interval.
+priv fn gram_may(g: Grammar, stacks: Vec<Vec<(u64, u64, u64)>>, lo: u32, hi: u32) -> bool {
+    for st in stacks {
+        if st.is_empty() { continue }
+        let top = st[st.len() - 1]
+        let alt = g.rules[top.0][top.1]
+        if top.2 >= alt.len() { continue }
+        let elem = alt[top.2]
+        if elem is .Chars(neg, rs) {
+            if !neg {
+                for (l, h) in rs {
+                    if l <= h && l <= hi && h >= lo { return true }
+                }
+            } else {
+                let cur = lo
+                let covered = false
+                loop {
+                    let best: Option<u32> = .None
+                    for (l, h) in rs {
+                        if l <= h && l <= cur && h >= cur {
+                            if best is .None { best = .Some(h) }
+                            else if best is .Some(bh) && h > bh { best = .Some(h) }
+                        }
+                    }
+                    if best is .None { return true }
+                    let bh = if best is .Some(x) { x } else { 0 }
+                    if bh >= hi { covered = true; break }
+                    cur = bh + 1
+                }
+                if covered { continue }
+            }
+        }
+    }
+    false
+}
+
+// The stacks and the unfinished UTF-8 bytes after
+// `bytes`, or None when the grammar does not allow
+// them; the step budget is threaded in and out (see
+// the header for the one accounting difference).
+pub fn gram_feed(g: Grammar, stacks: Vec<Vec<(u64, u64, u64)>>, part: Vec<u8>, bytes: Vec<u8>, steps0: u64) -> (Option<(Vec<Vec<(u64, u64, u64)>>, Vec<u8>)>, u64) {
+    let buf: Vec<u8> = Vec.new()
+    for x in part { buf.push(x) }
+    for x in bytes { buf.push(x) }
+    let cur = stacks.clone()
+    let steps = steps0
+    let i = 0u64
+    while i < buf.len() {
+        let b = buf[i]
+        let n = if b < 0x80 { 1u64 } else { if b >= 0xc2 && b < 0xe0 { 2u64 } else { if b >= 0xe0 && b < 0xf0 { 3u64 } else { if b >= 0xf0 && b < 0xf5 { 4u64 } else { return (.None, steps) } } } }
+        let have = if buf.len() - i < n { buf.len() - i } else { n }
+        let c = if n == 1 { b.to_u32() } else { (b & (0x7f >> n).to_u8()).to_u32() }
+        for j in 1..have {
+            let x = buf[i + j]
+            if x & 0xc0 != 0x80 { return (.None, steps) }
+            c = (c << 6) | (x & 0x3f).to_u32()
+        }
+        let least = [0u64, 0, 0x80, 0x800, 0x10000][n]
+        if have < n {
+            let k = 6 * (n - have)
+            let c64 = c.to_u64()
+            let lo = if (c64 << k) > least { c64 << k } else { least }
+            let hi0 = (c64 << k) | ((1u64 << k) - 1)
+            let hi = if hi0 < 0x10ffff { hi0 } else { 0x10ffff }
+            let hi2 = if lo < 0xe000 && hi >= 0xd800 { 0xd7ff } else { hi }
+            if lo <= hi2 && gram_may(g, cur.clone(), lo.to_u32(), hi2.to_u32()) {
+                let rest: Vec<u8> = Vec.new()
+                for t in i..buf.len() { rest.push(buf[t]) }
+                return (.Some((cur, rest)), steps)
+            }
+            return (.None, steps)
+        }
+        if c.to_u64() < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { return (.None, steps) }
+        let (next, s2) = gram_advance(g, cur.clone(), c, steps)
+        steps = s2
+        cur = next
+        if cur.is_empty() { return (.None, steps) }
+        i = i + n
+    }
+    (.Some((cur, Vec.new())), steps)
+}
+
+// ---------------------------------------------------------------------------
+// The JSON Schema writer (the oracle's Schema).
+// ---------------------------------------------------------------------------
+
+priv struct GramSchema {
+    root: u64,
+    rules: Vec<str>,
+    refs: Vec<(u64, u64)>,
+    size: u64,
+    depth: u64,
+}
+
+priv fn gs_grow(move s: GramSchema, n: u64) -> GramSchema fails { GramError } {
+    s.size = s.size + n
+    if s.size > GRAM_MAX_CHARS {
+        fail .Msg { msg: "response_format: the schema's grammar is longer than 65536 characters" }
+    }
+    s
+}
+
+priv fn gs_add(move s: GramSchema, body: str) -> (GramSchema, str) fails { GramError } {
+    s = gs_grow(s, gram_byte_len(body.clone()))?
+    s.rules.push(body.clone())
+    (s, std.text.join(["s", std.text.show(s.rules.len() - 1)], ""))
+}
+
+priv fn gs_set_rule(move s: GramSchema, idx: u64, body: str) -> GramSchema {
+    let out: Vec<str> = Vec.new()
+    for t in 0..s.rules.len() {
+        out.push(if t == idx { body.clone() } else { s.rules[t].clone() })
+    }
+    s.rules = out
+    s
+}
+
+// A GBNF literal of a JSON text, then `ws`.
+priv fn gs_lit_text(text: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let b = std.bytes.of_str(text.clone())
+    out.push(34)
+    for c in b {
+        if c == 34 { out.push(92); out.push(34) }
+        else if c == 92 { out.push(92); out.push(92) }
+        else { out.push(c) }
+    }
+    out.push(34)
+    std.text.join([std.text.from_utf8_lossy(out), " ws"], "")
+}
+
+priv fn gs_lit(j: GJson, node: u64) -> str {
+    gs_lit_text(gj_text(j, node))
+}
+
+priv fn gs_rule(move s: GramSchema, j: GJson, node: u64) -> (GramSchema, str) fails { GramError } {
+    if s.depth >= 64 {
+        fail .Msg { msg: "response_format: the schema nests deeper than 64" }
+    }
+    s.depth = s.depth + 1
+    let (s2, r) = gs_rule_in(s, j, node)?; s = s2
+    s.depth = s.depth - 1
+    s = gs_grow(s, gram_byte_len(r.clone()))?
+    (s, r)
+}
+
+priv fn gs_rule_in(move s: GramSchema, j: GJson, node: u64) -> (GramSchema, str) fails { GramError } {
+    if !(j.nodes[node] is .Map(_)) {
+        if j.nodes[node] is .Bool(false) {
+            fail .Msg { msg: "response_format: a false schema takes no value" }
+        }
+        return (s, "value")
+    }
+    let refv = gj_get0(j, node, "$$ref")
+    let refstr = gj_str(j, refv)
+    if refstr is .Some(r) {
+        if !r.starts_with("#") {
+            fail .Msg { msg: std.text.join(["response_format: only local $$refs work, not ", r.clone()], "") }
+        }
+        let path0 = gram_byte_tail(r.clone(), 1)
+        let path = gram_percent_decode(path0)
+        if path is .None {
+            fail .Msg { msg: std.text.join(["response_format: bad percent-encoding in $$ref ", r.clone()], "") }
+        }
+        let decoded = if path is .Some(x) { x } else { "" }
+        let target = gj_pointer(j, s.root, decoded)
+        if target is .None {
+            fail .Msg { msg: std.text.join(["response_format: $$ref ", r.clone(), " is not in the schema"], "") }
+        }
+        let t = if target is .Some(x) { x } else { 0 }
+        for ri in 0..s.refs.len() {
+            let (n, i) = s.refs[ri]
+            if n == t { return (s, std.text.join(["s", std.text.show(i)], "")) }
+        }
+        let idx = s.rules.len()
+        s.rules.push("")
+        s.refs.push((t, idx))
+        let (s2, body) = gs_rule(s, j, t)?; s = s2
+        s = gs_set_rule(s, idx, body)
+        return (s, std.text.join(["s", std.text.show(idx)], ""))
+    }
+    let constv = gj_get(j, node, "const")
+    if constv is .Some(c) {
+        return (s, gs_lit(j, c))
+    }
+    let ev = gj_get0(j, node, "enum")
+    if !gj_is_null(j, ev) {
+        if !(j.nodes[ev] is .List(_)) {
+            fail .Msg { msg: "response_format: enum must be a non-empty array" }
+        }
+        let items = gj_items(j, ev)
+        if items.is_empty() {
+            fail .Msg { msg: "response_format: enum must be a non-empty array" }
+        }
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(gs_lit(j, x)) }
+        return (s, std.text.join(["(", std.text.join(parts, " | "), ")"], ""))
+    }
+    for k in ["anyOf", "oneOf"] {
+        let av = gj_get0(j, node, k)
+        if gj_is_null(j, av) { continue }
+        if !(j.nodes[av] is .List(_)) {
+            fail .Msg { msg: std.text.join(["response_format: ", k.clone(), " must be a non-empty array"], "") }
+        }
+        let items = gj_items(j, av)
+        if items.is_empty() {
+            fail .Msg { msg: std.text.join(["response_format: ", k.clone(), " must be a non-empty array"], "") }
+        }
+        let parts: Vec<str> = Vec.new()
+        for x in items {
+            let (s2, r) = gs_rule(s, j, x)?; s = s2
+            parts.push(r)
+        }
+        return (s, std.text.join(["(", std.text.join(parts, " | "), ")"], ""))
+    }
+    let allv = gj_get0(j, node, "allOf")
+    if j.nodes[allv] is .List(items) {
+        if items.len() != 1 {
+            fail .Msg { msg: "response_format: allOf works only with one schema" }
+        }
+        return gs_rule(s, j, items[0])?
+    }
+    let tv = gj_get0(j, node, "type")
+    if gj_is_null(j, tv) {
+        let props = gj_get(j, node, "properties")
+        let props_ok = if props is .Some(x) { !gj_is_null(j, x) } else { false }
+        let ap = gj_get(j, node, "additionalProperties")
+        let ap_ok = if ap is .Some(x) { !gj_is_null(j, x) } else { false }
+        if props_ok || ap_ok { return gs_object(s, j, node)? }
+        let items_p = gj_get(j, node, "items")
+        let items_ok = if items_p is .Some(x) { !gj_is_null(j, x) } else { false }
+        let prefix_p = gj_get(j, node, "prefixItems")
+        let prefix_ok = if prefix_p is .Some(x) { !gj_is_null(j, x) } else { false }
+        if items_ok || prefix_ok { return gs_array(s, j, node)? }
+        return (s, "value")
+    }
+    let types: Vec<str> = Vec.new()
+    let tstr = gj_str(j, tv)
+    if tstr is .Some(t) {
+        types.push(t.clone())
+    } else if j.nodes[tv] is .List(items) {
+        if items.is_empty() {
+            fail .Msg { msg: "response_format: type must not be an empty array" }
+        }
+        for x in items {
+            let xs = gj_str(j, x)
+            if xs is .None {
+                fail .Msg { msg: "response_format: a type must be a string" }
+            }
+            types.push(if xs is .Some(y) { y.clone() } else { "" })
+        }
+    } else {
+        fail .Msg { msg: "response_format: type must be a string or an array" }
+    }
+    let alts: Vec<str> = Vec.new()
+    for t in types {
+        if t == "object" {
+            let (s2, r) = gs_object(s, j, node)?; s = s2
+            alts.push(r)
+        } else if t == "array" {
+            let (s2, r) = gs_array(s, j, node)?; s = s2
+            alts.push(r)
+        } else if t == "string" || t == "number" || t == "integer" || t == "boolean" || t == "null" {
+            alts.push(t.clone())
+        } else {
+            fail .Msg { msg: std.text.join(["response_format: unknown type ", t.clone()], "") }
+        }
+    }
+    if alts.len() == 1 { return (s, alts[0].clone()) }
+    (s, std.text.join(["(", std.text.join(alts, " | "), ")"], ""))
+}
+
+priv fn gs_object(move s: GramSchema, j: GJson, node: u64) -> (GramSchema, str) fails { GramError } {
+    let req: Vec<str> = Vec.new()
+    let rv = gj_get0(j, node, "required")
+    if j.nodes[rv] is .List(items) {
+        for x in items {
+            let xs = gj_str(j, x)
+            if xs is .Some(y) { req.push(y.clone()) }
+        }
+    }
+    let ap0 = gj_get(j, node, "additionalProperties")
+    let add_prop: Option<u64> = if ap0 is .Some(x) { gj_opt(j, x) } else { .None }
+    let pv = gj_get0(j, node, "properties")
+    let props: Vec<(str, u64)> = Vec.new()
+    if j.nodes[pv] is .Map(pairs) {
+        for pr in pairs { props.push(pr.clone()) }
+    } else if !gj_is_null(j, pv) {
+        fail .Msg { msg: "response_format: properties must be an object" }
+    }
+    let extra_req: Vec<str> = Vec.new()
+    for r in req {
+        let in_props = false
+        for (k, v) in props {
+            if k == r { in_props = true }
+        }
+        if !in_props && !extra_req.contains(r.clone()) { extra_req.push(r.clone()) }
+    }
+    if add_prop is .Some(ap) {
+        if j.nodes[ap] is .Bool(false) && !extra_req.is_empty() {
+            fail .Msg { msg: std.text.join(["response_format: required property ", chat_json_escape(extra_req[0].clone()), " is disallowed by additionalProperties: false"], "") }
+        }
+    }
+    let extra_val: Option<str> = .None
+    if add_prop is .None {
+        if props.is_empty() && !extra_req.is_empty() { extra_val = .Some("value") }
+    } else if add_prop is .Some(ap) {
+        if j.nodes[ap] is .Bool(false) {
+            if props.is_empty() {
+                return gs_add(s, "\"{\" ws \"}\" ws")?
+            }
+        } else if j.nodes[ap] is .Bool(true) {
+            extra_val = .Some("value")
+        } else if j.nodes[ap] is .Map(_) {
+            let (s2, r) = gs_rule(s, j, ap)?; s = s2
+            extra_val = .Some(r)
+        } else {
+            fail .Msg { msg: "response_format: additionalProperties must be a boolean or an object" }
+        }
+    }
+    if props.is_empty() && extra_req.is_empty() {
+        if extra_val is .Some(val) {
+            if val != "value" {
+                return gs_add(s, std.text.join(["\"{\" ws (string \":\" ws ", val.clone(), " (\",\" ws string \":\" ws ", val.clone(), ")*)? \"}\" ws"], ""))?
+            }
+        }
+        return (s, "object")
+    }
+    let kv: Vec<(bool, str)> = Vec.new()
+    for (k, v) in props {
+        let (s2, val) = gs_rule(s, j, v)?; s = s2
+        kv.push((req.contains(k.clone()), std.text.join([gs_lit_text(chat_json_escape(k.clone())), " \":\" ws ", val], "")))
+    }
+    let req_extra_val = if extra_val is .Some(x) { x } else { "value" }
+    for k in extra_req {
+        kv.push((true, std.text.join([gs_lit_text(chat_json_escape(k.clone())), " \":\" ws ", req_extra_val.clone()], "")))
+    }
+    let extra: Option<(str, str)> = .None
+    if extra_val is .Some(val) {
+        let kv_rule = std.text.join(["string \":\" ws ", val.clone()], "")
+        let (s2, tail) = gs_add(s, std.text.join(["(\",\" ws ", kv_rule.clone(), ")*"], ""))?; s = s2
+        extra = .Some((kv_rule, tail))
+    }
+    let rests: Vec<str> = Vec.new()
+    for _ in 0..kv.len() + 1 { rests.push("") }
+    if extra is .Some((_, tail)) { rests[kv.len()] = tail.clone() }
+    for t in 0..kv.len() {
+        let i = kv.len() - 1 - t
+        let tail = if rests[i + 1].is_empty() { "" } else { std.text.join([" ", rests[i + 1].clone()], "") }
+        let body = if kv[i].0 {
+            std.text.join(["\",\" ws ", kv[i].1.clone(), tail], "")
+        } else {
+            std.text.join(["(\",\" ws ", kv[i].1.clone(), ")?", tail], "")
+        }
+        let (s2, nm) = gs_add(s, body)?; s = s2
+        rests[i] = nm
+    }
+    let first: Vec<str> = Vec.new()
+    for i in 0..kv.len() {
+        let tail = if rests[i + 1].is_empty() { "" } else { std.text.join([" ", rests[i + 1].clone()], "") }
+        first.push(std.text.join([kv[i].1.clone(), tail], ""))
+        if kv[i].0 { break }
+    }
+    let any_req = false
+    for (r, x) in kv {
+        if r { any_req = true }
+    }
+    if !any_req {
+        if extra is .Some((kv_rule, tail)) {
+            first.push(std.text.join([kv_rule.clone(), " ", tail.clone()], ""))
+        }
+    }
+    let empty = if any_req { "" } else { " | " }
+    gs_add(s, std.text.join(["\"{\" ws (", std.text.join(first, " | "), empty, ") \"}\" ws"], ""))?
+}
+
+priv fn gs_array_repeat(item: str, min: u64, max: Option<u64>) -> str {
+    if max is .None {
+        if min == 0 {
+            return std.text.join(["(\",\" ws ", item.clone(), ")*"], "")
+        }
+        return std.text.join(["(\",\" ws ", item.clone(), "){", std.text.show(min), ",}"], "")
+    }
+    let mx = if max is .Some(x) { x } else { 0 }
+    if mx == 0 { return "" }
+    if min == mx {
+        return std.text.join(["(\",\" ws ", item.clone(), "){", std.text.show(min), "}"], "")
+    }
+    std.text.join(["(\",\" ws ", item.clone(), "){", std.text.show(min), ",", std.text.show(mx), "}"], "")
+}
+
+priv fn gs_sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+// minItems / maxItems: absent or null is None; a
+// non-integer leaf and a non-leaf both fail with the
+// oracle's text.
+priv fn gs_count(j: GJson, node: u64, k: str) -> Option<u64> fails { GramError } {
+    let v0 = gj_get(j, node, k.clone())
+    if v0 is .None { return .None }
+    let v = if v0 is .Some(x) { x } else { 0 }
+    if gj_is_null(j, v) { return .None }
+    if j.nodes[v] is .Map(_) || j.nodes[v] is .List(_) {
+        fail .Msg { msg: std.text.join(["response_format: ", k.clone(), " must be a non-negative integer"], "") }
+    }
+    let n = gram_num_u64(j, v)
+    if n is .None {
+        fail .Msg { msg: std.text.join(["response_format: ", k.clone(), " must be a non-negative integer"], "") }
+    }
+    n
+}
+
+priv fn gs_array(move s: GramSchema, j: GJson, node: u64) -> (GramSchema, str) fails { GramError } {
+    let pi0 = gj_get(j, node, "prefixItems")
+    let pi: Option<u64> = if pi0 is .Some(x) { gj_opt(j, x) } else { .None }
+    let it0 = gj_get(j, node, "items")
+    let it: Option<u64> = if it0 is .Some(x) { gj_opt(j, x) } else { .None }
+    let prefix: Vec<u64> = Vec.new()
+    let rest: Option<u64> = .None
+    if pi is .Some(p) {
+        if j.nodes[p] is .List(items) {
+            for x in items { prefix.push(x) }
+            rest = it
+        } else {
+            fail .Msg { msg: "response_format: prefixItems must be an array" }
+        }
+    } else if it is .Some(t) {
+        if j.nodes[t] is .List(items) {
+            for x in items { prefix.push(x) }
+            let ai0 = gj_get(j, node, "additionalItems")
+            rest = if ai0 is .Some(x) { gj_opt(j, x) } else { .None }
+        } else {
+            rest = it
+        }
+    } else {
+        rest = it
+    }
+    let min_items0 = gs_count(j, node, "minItems")?
+    let min_items = if min_items0 is .Some(x) { x } else { 0 }
+    let max_items = gs_count(j, node, "maxItems")?
+    if max_items is .Some(mx) {
+        if min_items > mx {
+            fail .Msg { msg: std.text.join(["response_format: minItems (", std.text.show(min_items), ") exceeds maxItems (", std.text.show(mx), ")"], "") }
+        }
+    }
+    let closed = if rest is .Some(r) { j.nodes[r] is .Bool(false) } else { false }
+    if max_items is .Some(mx) {
+        if mx <= prefix.len() { closed = true }
+        if prefix.len() > mx { prefix.truncate(mx) }
+    }
+    if closed && min_items > prefix.len() {
+        fail .Msg { msg: std.text.join(["response_format: array minItems (", std.text.show(min_items), ") cannot be satisfied when additional items are disallowed"], "") }
+    }
+    if prefix.is_empty() {
+        if closed {
+            return gs_add(s, "\"[\" ws \"]\" ws")?
+        }
+        let item = "value"
+        if rest is .Some(r) {
+            let (s2, rr) = gs_rule(s, j, r)?; s = s2
+            item = rr
+        }
+        let max_tail: Option<u64> = if max_items is .Some(mx) { .Some(gs_sat_sub(mx, 1)) } else { .None }
+        let tail = gs_array_repeat(item.clone(), gs_sat_sub(min_items, 1), max_tail)
+        let sep = if tail.is_empty() { "" } else { std.text.join([" ", tail], "") }
+        let body = if min_items > 0 {
+            std.text.join([item.clone(), sep], "")
+        } else {
+            std.text.join(["(", item.clone(), sep, ")?"], "")
+        }
+        return gs_add(s, std.text.join(["\"[\" ws ", body, " \"]\" ws"], ""))?
+    }
+    let elems: Vec<str> = Vec.new()
+    for p in prefix {
+        let (s2, r) = gs_rule(s, j, p)?; s = s2
+        elems.push(r)
+    }
+    let cur = ""
+    if !closed {
+        let t = "value"
+        if rest is .Some(r) {
+            let (s2, rr) = gs_rule(s, j, r)?; s = s2
+            t = rr
+        }
+        let max_tail: Option<u64> = if max_items is .Some(mx) { .Some(gs_sat_sub(mx, elems.len())) } else { .None }
+        cur = gs_array_repeat(t, gs_sat_sub(min_items, elems.len()), max_tail)
+    }
+    let req = if min_items < elems.len() { min_items } else { elems.len() }
+    for t2 in 0..elems.len() - 1 {
+        let i = elems.len() - 1 - t2
+        let sep = if cur.is_empty() { "" } else { std.text.join([" ", cur.clone()], "") }
+        let body = if i < req {
+            std.text.join(["\",\" ws ", elems[i].clone(), sep], "")
+        } else {
+            std.text.join(["(\",\" ws ", elems[i].clone(), sep, ")?"], "")
+        }
+        let (s2, nm) = gs_add(s, body)?; s = s2
+        cur = nm
+    }
+    let sep = if cur.is_empty() { "" } else { std.text.join([" ", cur.clone()], "") }
+    let body = if req > 0 {
+        std.text.join([elems[0].clone(), sep], "")
+    } else {
+        std.text.join(["(", elems[0].clone(), sep, ")?"], "")
+    }
+    gs_add(s, std.text.join(["\"[\" ws ", body, " \"]\" ws"], ""))?
+}
+
+// The grammar of a request's `response_format`.
+pub fn gram_response_format(j: GJson) -> Option<Grammar> fails { GramError } {
+    if gj_is_null(j, j.root) { return .None }
+    let tv = gj_get0(j, j.root, "type")
+    let ts = gj_str(j, tv)
+    if ts is .Some("text") { return .None }
+    let schema_node = 0u64
+    if ts is .Some("json_object") {
+        let sc = gj_get0(j, j.root, "schema")
+        if gj_is_null(j, sc) {
+            let g = gram_parse(GRAM_JSON_GBNF)?
+            return .Some(g)
+        }
+        schema_node = sc
+    } else if ts is .Some("json_schema") {
+        let inner = gj_get0(j, j.root, "json_schema")
+        let sc = gj_get0(j, inner, "schema")
+        if !gj_is_null(j, sc) {
+            schema_node = sc
+        } else {
+            schema_node = gj_get0(j, j.root, "schema")
+        }
+    } else {
+        fail .Msg { msg: "response_format.type must be text, json_object or json_schema" }
+    }
+    if !(j.nodes[schema_node] is .Map(_)) && gj_bool(j, schema_node) is .None {
+        fail .Msg { msg: "response_format: the schema must be an object" }
+    }
+    let s0 = GramSchema { root: schema_node, rules: Vec.new(), refs: Vec.new(), size: 0, depth: 0 }
+    let (s, root_rule) = gs_rule(s0, j, schema_node)?
+    let src = std.text.join(["root ::= ", root_rule, "\n"], "")
+    for i in 0..s.rules.len() {
+        src = std.text.join([src, "s", std.text.show(i), " ::= ", s.rules[i].clone(), "\n"], "")
+    }
+    src = std.text.join([src, GRAM_JSON_RULES], "")
+    let g = gram_parse(src)?
+    .Some(g)
+}
+
+// ---------------------------------------------------------------------------
+// The Constraint (bias + grammar over a reply).
+// ---------------------------------------------------------------------------
+
+pub struct GramConstraint {
+    bias: Vec<(u64, f32)>,
+    gram: Option<Grammar>,
+    stacks: Vec<Vec<(u64, u64, u64)>>,
+    part: Vec<u8>,
+    bytes: Vec<Vec<u8>>,
+    eos: Vec<u64>,
+    wait: Option<u64>,
+    think: Option<(u64, u64)>,
+}
+
+// Constraint::of over supplied tokenizer data: the
+// vocab size (an Id bias must be under it), the
+// encoding of each Text bias key (the token ids the
+// text stands for), the per-token grammar bytes and
+// the eos list. None when there is neither a bias
+// nor a grammar.
+pub fn gram_constraint_of(pairs: Vec<(GramBiasKey, f32)>, vocab_size: u64, encode: Vec<(str, Vec<u64>)>, gram: Option<Grammar>, bytes: Vec<Vec<u8>>, eos: Vec<u64>) -> Option<GramConstraint> fails { GramError } {
+    if pairs.is_empty() && gram is .None { return .None }
+    let bias: Vec<(u64, f32)> = Vec.new()
+    for (k, v) in pairs {
+        if k is .Id(id) {
+            if id >= vocab_size {
+                fail .Msg { msg: std.text.join(["logit_bias: ", std.text.show(id), " is not a token id"], "") }
+            }
+            bias.push((id, v))
+        }
+        if k is .Text(t) {
+            for (et, ids) in encode {
+                if et == t {
+                    for id in ids { bias.push((id, v)) }
+                }
+            }
+        }
+    }
+    let stacks: Vec<Vec<(u64, u64, u64)>> = if gram is .Some(g) { gram_start(g) } else { Vec.new() }
+    .Some(GramConstraint { bias: bias, gram: gram.clone(), stacks: stacks, part: Vec.new(), bytes: bytes.clone(), eos: eos.clone(), wait: .None, think: .None })
+}
+
+// A grammar-only constraint over supplied token data
+// (the shape the oracle's tests build directly).
+pub fn gram_constraint_new(g: Grammar, bytes: Vec<Vec<u8>>, eos: Vec<u64>) -> GramConstraint {
+    let stacks = gram_start(g.clone())
+    GramConstraint { bias: Vec.new(), gram: .Some(g.clone()), stacks: stacks, part: Vec.new(), bytes: bytes.clone(), eos: eos.clone(), wait: .None, think: .None }
+}
+
+// The reply starts inside a think block that `close`
+// ends: the grammar waits for it.
+pub fn gram_after_think(move c: GramConstraint, close: u64) -> GramConstraint {
+    if c.gram is .Some(_) { c.wait = .Some(close) }
+    c
+}
+
+// The reply may open a think block with `open`: the
+// grammar allows it then, and waits for `close`.
+pub fn gram_may_think(move c: GramConstraint, open: u64, close: u64) -> GramConstraint {
+    if c.gram is .Some(_) { c.think = .Some((open, close)) }
+    c
+}
+
+pub fn gram_waiting(c: GramConstraint) -> bool {
+    c.wait is .Some(_)
+}
+
+pub fn gram_add_bias(c: GramConstraint, logits: Vec<f32>) -> Vec<f32> {
+    let out = logits.clone()
+    for (t, b) in c.bias {
+        if t < out.len() { out[t] = out[t] + b }
+    }
+    out
+}
+
+priv fn gram_token_bytes(c: GramConstraint, t: u64) -> Vec<u8> {
+    if t < c.bytes.len() { return c.bytes[t].clone() }
+    Vec.new()
+}
+
+priv fn gram_allows_in(c: GramConstraint, t: u64, steps: u64) -> (bool, u64) {
+    if c.gram is .None { return (true, steps) }
+    if c.wait is .Some(_) { return (true, steps) }
+    if c.think is .Some((open, _)) {
+        if open == t { return (true, steps) }
+    }
+    if c.eos.contains(t) {
+        let any_empty = false
+        for st in c.stacks {
+            if st.is_empty() { any_empty = true }
+        }
+        return (c.part.is_empty() && any_empty, steps)
+    }
+    let tb = gram_token_bytes(c, t)
+    if tb.is_empty() { return (false, steps) }
+    if c.gram is .Some(g) {
+        let (f, s2) = gram_feed(g, c.stacks.clone(), c.part.clone(), tb, steps)
+        if f is .Some(_) { return (true, s2) }
+        return (false, s2)
+    }
+    (false, steps)
+}
+
+// Whether the grammar allows token `t` next: an
+// end-of-turn token only once the grammar is
+// complete, a special token (no bytes) never.
+pub fn gram_allows(c: GramConstraint, t: u64) -> bool {
+    gram_allows_in(c, t, GRAM_STEPS).0
+}
+
+// The logits with the disallowed tokens set to -inf
+// (a no-op without a grammar, or while waiting for
+// the think close).
+pub fn gram_mask(c: GramConstraint, logits: Vec<f32>) -> Vec<f32> {
+    if c.gram is .None || c.wait is .Some(_) { return logits.clone() }
+    let out = logits.clone()
+    let steps = GRAM_MASK_STEPS
+    for t in 0..out.len() {
+        let mine = if steps < GRAM_STEPS { steps } else { GRAM_STEPS }
+        let left = steps - mine
+        let mine2 = mine
+        if out[t] != std.f32.NEG_INFINITY {
+            let (ok, m2) = gram_allows_in(c, t, mine)
+            mine2 = m2
+            if !ok { out[t] = std.f32.NEG_INFINITY }
+        }
+        steps = left + mine2
+    }
+    out
+}
+
+// The bias, then the mask when the best token is
+// not allowed (or the pick is sampled, not greedy).
+pub fn gram_apply(c: GramConstraint, logits: Vec<f32>, greedy: bool) -> Vec<f32> {
+    let out = gram_add_bias(c, logits)
+    if !greedy || !gram_allows(c, argmax(out.clone())) {
+        return gram_mask(c, out)
+    }
+    out
+}
+
+// The reply got token `t`: the think state first
+// (an armed think is consumed by the first token,
+// opener or not — the oracle's think.take()), then
+// the wait, then the grammar feed; a feed the
+// grammar refuses resets the matcher, as the
+// oracle's unwrap_or_default does.
+pub fn gram_accept(move c: GramConstraint, t: u64) -> GramConstraint {
+    if c.think is .Some((open, close)) {
+        c.think = .None
+        if t == open {
+            c.wait = .Some(close)
+            return c
+        }
+    }
+    if c.wait is .Some(close) {
+        if t == close { c.wait = .None }
+        return c
+    }
+    if c.gram is .None { return c }
+    if c.eos.contains(t) { return c }
+    if c.gram is .Some(g) {
+        let tb = gram_token_bytes(c, t)
+        let (f, _) = gram_feed(g, c.stacks.clone(), c.part.clone(), tb, GRAM_STEPS)
+        if f is .Some((ns, np)) {
+            c.stacks = ns
+            c.part = np
+        } else {
+            c.stacks = Vec.new()
+            c.part = Vec.new()
+        }
+    }
+    c
+}
+
+// greedy's pick: the LAST of equal maxima (the
+// oracle's max_by over partial_cmp; NaN is declared
+// in the header).
+priv fn gram_pick(logits: Vec<f32>) -> u64 {
+    if logits.is_empty() { return 0 }
+    let best = 0u64
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] || logits[i] == logits[best] { best = i }
+    }
+    best
+}
+
+// The greedy choice of the separate model forwards:
+// unchanged without a constraint, else after the
+// bias and (when needed) the mask, and the
+// constraint follows the token.
+pub fn gram_greedy(lim: Option<GramConstraint>, logits: Vec<f32>) -> (u64, Option<GramConstraint>) {
+    if lim is .Some(cv) {
+        let c = cv.clone()
+        let l1 = gram_add_bias(c.clone(), logits)
+        let t = gram_pick(l1.clone())
+        let t2 = t
+        if !gram_allows(c.clone(), t) {
+            let l3 = gram_mask(c.clone(), l1)
+            t2 = gram_pick(l3)
+        }
+        let c2 = gram_accept(c, t2)
+        return (t2, .Some(c2))
+    }
+    (gram_pick(logits), .None)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's ten, ported (the same grammars,
+// schemas and assertions; string building uses joins
+// where the oracle uses format!).
+// ---------------------------------------------------------------------------
+
+priv const GRAM_ARITH: str = "\nroot  ::= (expr \"=\" ws term \"\\n\")+\nexpr  ::= term ([-+*/] term)*\nterm  ::= ident | num | \"(\" ws expr \")\" ws\nident ::= [a-z] [a-z0-9_]* ws\nnum   ::= [0-9]+ ws\nws    ::= [ \\t\\n]*\n"
+
+priv const GRAM_LIST: str = "\nroot ::= item+\n\n# Excludes various line break characters\nitem ::= \"- \" [^\\r\\n\\x0b\\x0c\\x85  ]+ \"\\n\"\n"
+
+priv fn gram_test_json(text: str) -> GJson {
+    let v = gram_json_parse(text.clone())
+    if v is .Some(x) { return x }
+    GJson { nodes: [.Null], root: 0 }
+}
+
+priv fn gram_test_rf(text: str) -> Grammar fails { GramError } {
+    let j = gram_test_json(text.clone())
+    let r = gram_response_format(j)?
+    if r is .Some(g) { return g }
+    fail .Msg { msg: "response_format returned none" }
+}
+
+priv fn gram_test_rv_ok(text: str) -> bool {
+    let j = gram_test_json(text.clone())
+    try { gram_response_format(j)?; true } catch { GramError.Msg { msg } => false }
+}
+
+priv fn gram_test_rf_none(text: str) -> bool {
+    let j = gram_test_json(text.clone())
+    try { let o = gram_response_format(j)?; o is .None } catch { GramError.Msg { msg } => false }
+}
+
+priv fn gram_test_parse_err(text: str) -> bool {
+    try { gram_parse(text.clone())?; false } catch { GramError.Msg { msg } => true }
+}
+
+priv fn gram_test_feed(g: Grammar, stacks: Vec<Vec<(u64, u64, u64)>>, part: Vec<u8>, bytes: Vec<u8>) -> Option<(Vec<Vec<(u64, u64, u64)>>, Vec<u8>)> {
+    gram_feed(g, stacks, part, bytes, GRAM_STEPS).0
+}
+
+priv fn gram_test_full(g: Grammar, s: str) -> bool {
+    let st = gram_start(g.clone())
+    let f = gram_test_feed(g, st, Vec.new(), std.bytes.of_str(s.clone()))
+    if f is .Some((stacks, part)) {
+        if !part.is_empty() { return false }
+        for x in stacks {
+            if x.is_empty() { return true }
+        }
+        return false
+    }
+    false
+}
+
+priv fn gram_test_prefix(g: Grammar, s: str) -> bool {
+    let st = gram_start(g.clone())
+    gram_test_feed(g, st, Vec.new(), std.bytes.of_str(s.clone())) is .Some(_)
+}
+
+priv fn gram_test_repeat(s: str, n: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    for _ in 0..n { parts.push(s.clone()) }
+    std.text.join(parts, "")
+}
+
+priv fn gram_test_bytes_of(nums: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for x in nums { out.push(x.to_u8()) }
+    out
+}
+
+priv fn gram_test_unfeed(f: Option<(Vec<Vec<(u64, u64, u64)>>, Vec<u8>)>) -> (Vec<Vec<(u64, u64, u64)>>, Vec<u8>) {
+    if f is .Some((a, b)) { return (a.clone(), b.clone()) }
+    (Vec.new(), Vec.new())
+}
+
+priv fn gram_test_wrap(schema: str) -> str {
+    std.text.join(["{\"type\": \"json_schema\", \"json_schema\": {\"schema\": ", schema.clone(), "}}"], "")
+}
+
+test "grammar waits for think close" {
+    let g = gram_parse(GRAM_JSON_GBNF)?
+    let bytes: Vec<Vec<u8>> = [std.bytes.of_str("{"), std.bytes.of_str("}"), std.bytes.of_str("hello"), Vec.new(), Vec.new()]
+    let c = gram_constraint_new(g, bytes, [4])
+    let c = gram_after_think(c, 3)
+    assert gram_allows(c, 2) && gram_allows(c, 3)
+    let c = gram_accept(c, 2)
+    let c = gram_accept(c, 3)
+    assert !gram_allows(c, 2) && gram_allows(c, 0) && !gram_allows(c, 4)
+    let l = gram_mask(c, [0.0, 0.0, 0.0, 0.0, 0.0])
+    assert l[2] == std.f32.NEG_INFINITY && l[0] == 0.0
+    let c = gram_accept(c, 0)
+    let c = gram_accept(c, 1)
+    assert gram_allows(c, 4)
+}
+
+test "grammar may start with a think block" {
+    let g = gram_parse(GRAM_JSON_GBNF)?
+    let bytes: Vec<Vec<u8>> = [std.bytes.of_str("{"), std.bytes.of_str("}"), std.bytes.of_str("hello"), Vec.new(), Vec.new(), Vec.new()]
+    let c0 = gram_constraint_new(g, bytes, [4])
+    let c = gram_may_think(c0.clone(), 5, 3)
+    assert gram_allows(c, 5) && gram_allows(c, 0) && !gram_allows(c, 2)
+    let c = gram_accept(c, 5)
+    assert gram_waiting(c) && gram_allows(c, 2)
+    let c = gram_accept(c, 2)
+    let c = gram_accept(c, 3)
+    assert !gram_waiting(c) && !gram_allows(c, 2) && gram_allows(c, 0)
+    let c = gram_may_think(c0.clone(), 5, 3)
+    let c = gram_accept(c, 0)
+    assert !gram_waiting(c) && !gram_allows(c, 5) && gram_allows(c, 1)
+}
+
+test "grammar json grammar" {
+    let g = gram_parse(GRAM_JSON_GBNF)?
+    assert gram_test_full(g, "{\"a\": [1, -2.5e3, 1e10, 1e-10, 3e100, true, null], \"b\": {\"c\": \"x\\\"\\\\/é ✓\"}}")
+    assert gram_test_full(g, "{}")
+    assert !gram_test_full(g, "{\"a\": 1,}")
+    assert !gram_test_full(g, "[1]")
+    assert !gram_test_full(g, "{\"a\": 01x}")
+    assert gram_test_prefix(g, "{\"key\": [1, 2")
+    assert !gram_test_prefix(g, "hello")
+    // A character split across tokens: the start of
+    // "é" is allowed inside a string, not after "{".
+    let st = gram_start(g)
+    let (s1, p) = gram_test_unfeed(gram_test_feed(g, st.clone(), Vec.new(), std.bytes.of_str("{\"")))
+    assert p.is_empty()
+    let (s2, p) = gram_test_unfeed(gram_test_feed(g, s1, p, gram_test_bytes_of([0xc3])))
+    assert p == gram_test_bytes_of([0xc3])
+    let f3 = gram_test_feed(g, s2, p, gram_test_bytes_of([0xa9]))
+    let (_, p3) = gram_test_unfeed(f3.clone())
+    assert f3 is .Some(_) && p3.is_empty()
+    assert gram_test_feed(g, st, Vec.new(), gram_test_bytes_of([123, 0xc3])) is .None
+}
+
+test "grammar arithmetic and list grammars" {
+    let g = gram_parse(GRAM_ARITH)?
+    assert gram_test_full(g, "1+2=3\n")
+    assert gram_test_full(g, "(a*b_2) -7 = x\nx=1\n")
+    assert !gram_test_full(g, "(a * b) = 1\n")
+    assert !gram_test_full(g, "1+=3\n")
+    assert !gram_test_full(g, "1+2=3")
+    let g2 = gram_parse(GRAM_LIST)?
+    assert gram_test_full(g2, "- one\n- two words\n")
+    assert !gram_test_full(g2, "- \n")
+    assert !gram_test_full(g2, "* one\n")
+}
+
+test "grammar syntax" {
+    let g = gram_parse("root ::= \"a\"{2,3} [^x]? . # note\n")?
+    assert gram_test_full(g, "aab") && gram_test_full(g, "aaa") && gram_test_full(g, "aaaqx") && gram_test_full(g, "aaaab") && !gram_test_full(g, "aaaxq") && !gram_test_full(g, "aaaaab") && !gram_test_full(g, "ab")
+    assert gram_test_full(gram_parse("root ::= (\"x\" | [0-9]){3,}")?, "x12x")
+    assert gram_test_parse_err("root ::= foo")
+    assert gram_test_parse_err("start ::= \"a\"")
+    assert gram_test_parse_err("root ::= \"a\"\nroot ::= \"b\"")
+    assert gram_test_parse_err("root ::= (\"a\"")
+    // Left recursion, and grammars that are too big
+    // to write out or expand, are refused.
+    assert gram_test_parse_err("root ::= root \"a\" | \"b\"")
+    let parens = std.text.join(["root ::= ", gram_test_repeat("(", 100), "\"a\"", gram_test_repeat(")", 100)], "")
+    assert gram_test_parse_err(parens)
+    assert gram_test_parse_err("root ::= \"a\"{100000}") && !gram_test_parse_err("root ::= ((\"a\"{1000}){1000}){1000}")
+    let blow_parts: Vec<str> = Vec.new()
+    for i in 0..40 {
+        blow_parts.push(std.text.join(["r", std.text.show(i), " ::= r", std.text.show(i + 1), " r", std.text.show(i + 1), " | \"\"\n"], ""))
+    }
+    let blow = std.text.join(["root ::= r0\n", std.text.join(blow_parts, ""), "r40 ::= \"y\""], "")
+    assert gram_test_parse_err(blow)
+    assert gram_test_parse_err(gram_test_repeat("a", GRAM_MAX_CHARS + 1))
+    // Stacks that grow with the text spend the budget
+    // by their depth and end (refused) instead of
+    // running on.
+    let g2 = gram_parse("root ::= \"a\" root \"b\" | \"\"")?
+    assert gram_test_full(g2, std.text.join([gram_test_repeat("a", 50), gram_test_repeat("b", 50)], "")) && !gram_test_prefix(g2, gram_test_repeat("a", 5000))
+}
+
+priv fn gram_test_key_id(k: GramBiasKey) -> Option<u64> {
+    if k is .Id(x) { return .Some(x) }
+    .None
+}
+
+priv fn gram_test_key_text(k: GramBiasKey) -> Option<str> {
+    if k is .Text(s) { return .Some(s.clone()) }
+    .None
+}
+
+priv fn gram_test_bias_err(text: str) -> bool {
+    let v = chat_json_parse(text.clone())
+    if v is .None { return true }
+    let j: ChatJson = if v is .Some(x) { x } else { .Null }
+    try { gram_parse_bias(j)?; false } catch { GramError.Msg { msg } => true }
+}
+
+test "grammar logit bias forms" {
+    let v1 = chat_json_parse("{\"15\": 5, \"hi\": -100}")
+    let j1: ChatJson = if v1 is .Some(x) { x } else { .Null }
+    let b1 = gram_parse_bias(j1)?
+    assert b1.len() == 2
+    assert gram_test_key_id(b1[0].0.clone()) is .Some(15) && b1[0].1 == 5.0
+    assert gram_test_key_text(b1[1].0.clone()) is .Some("hi") && b1[1].1 == std.f32.NEG_INFINITY
+    let v2 = chat_json_parse("[[15, false], [\"hi\", 1.5]]")
+    let j2: ChatJson = if v2 is .Some(x) { x } else { .Null }
+    let b2 = gram_parse_bias(j2)?
+    assert b2.len() == 2
+    assert gram_test_key_id(b2[0].0.clone()) is .Some(15) && b2[0].1 == std.f32.NEG_INFINITY
+    assert gram_test_key_text(b2[1].0.clone()) is .Some("hi") && b2[1].1 == 1.5
+    assert gram_test_bias_err("{\"1\": 101}") && gram_test_bias_err("[[1]]") && gram_test_bias_err("3")
+}
+
+test "grammar response format schema" {
+    let g = gram_test_rf("{\"type\": \"json_object\"}")?
+    assert gram_test_full(g, "{\"a\": 1}") && !gram_test_full(g, "[1]")
+    assert gram_test_rf_none("{\"type\": \"text\"}")
+    assert !gram_test_rv_ok("{\"type\": \"xml\"}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"name\": \"p\", \"schema\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"age\": {\"type\": \"integer\"}, \"tags\": {\"type\": \"array\", \"items\": {\"enum\": [\"a\", \"b\\\"c\"]}}, \"kind\": {\"$$ref\": \"#/$$defs/k\"}}, \"required\": [\"name\", \"kind\"], \"$$defs\": {\"k\": {\"anyOf\": [{\"const\": 1}, {\"type\": \"null\"}]}}}}}")?
+    assert gram_test_full(g, "{\"name\": \"x\", \"kind\": 1}")
+    assert gram_test_full(g, "{\"name\": \"x\", \"age\": -3, \"tags\": [\"a\", \"b\\\"c\"], \"kind\": null}")
+    assert !gram_test_full(g, "{\"name\": \"x\"}")
+    assert !gram_test_full(g, "{\"kind\": 1, \"name\": \"x\"}")
+    assert !gram_test_full(g, "{\"name\": \"x\", \"age\": 1.5, \"kind\": 1}")
+    assert !gram_test_full(g, "{\"name\": \"x\", \"tags\": [\"c\"], \"kind\": 1}")
+    // No required property: any subset in order, or none.
+    let g = gram_test_rf("{\"type\": \"json_object\", \"schema\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"boolean\"}, \"b\": {\"type\": \"number\"}}}}")?
+    for t in ["{}", "{\"a\": true}", "{\"b\": 2.5}", "{\"a\": false, \"b\": 1}"] { assert gram_test_full(g, t) }
+    assert !gram_test_full(g, "{\"b\": 1, \"a\": true}") && !gram_test_full(g, "{,\"b\": 1}")
+    // A schema that refers to itself.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"$$ref\": \"#/$$defs/n\", \"$$defs\": {\"n\": {\"type\": \"object\", \"properties\": {\"next\": {\"anyOf\": [{\"$$ref\": \"#/$$defs/n\"}, {\"type\": \"null\"}]}}, \"required\": [\"next\"]}}}}}")?
+    assert gram_test_full(g, "{\"next\": {\"next\": null}}") && !gram_test_full(g, "{}")
+    // Explicit `"const": null` must match only `null`.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"err\": {\"const\": null}, \"val\": {\"anyOf\": [{\"type\": \"string\"}, {\"const\": null}]}}, \"required\": [\"err\", \"val\"]}}}")?
+    assert gram_test_full(g, "{\"err\": null, \"val\": null}")
+    assert gram_test_full(g, "{\"err\": null, \"val\": \"ok\"}")
+    assert !gram_test_full(g, "{\"err\": 1, \"val\": null}")
+    assert !gram_test_full(g, "{\"err\": \"x\", \"val\": null}")
+    assert !gram_test_full(g, "{\"err\": null, \"val\": 123}")
+    // Escaped slashes and exponents in schema-derived rules.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\"}, \"scale\": {\"type\": \"number\"}}, \"required\": [\"url\", \"scale\"]}}}")?
+    assert gram_test_full(g, "{\"url\": \"https:\\\\/\\\\/example.com\\\\/a\", \"scale\": 1e10}")
+    assert gram_test_full(g, "{\"url\": \"<\\\\/script>\", \"scale\": 2.5e-10}")
+    // A $ref pointing to a null definition is rejected.
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"$$ref\": \"#/$$defs/n\", \"$$defs\": {\"n\": null}}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"$$ref\": \"#/$$defs/arr/0\", \"$$defs\": {\"arr\": [null]}}}}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"$$ref\": \"#/$$defs/arr/0\", \"$$defs\": {\"arr\": [{\"type\": \"string\"}]}}}}")?
+    assert gram_test_full(g, "\"ok\"") && !gram_test_full(g, "123")
+    // A large const repeated through $refs is fine;
+    // repeated directly, or a deep $ref chain, is not.
+    let big = gram_test_repeat("x", 4000)
+    let ref_parts: Vec<str> = Vec.new()
+    for _ in 0..100 { ref_parts.push("{\"$$ref\": \"#/$$defs/a\"}") }
+    let refs = std.text.join(ref_parts, ",")
+    let src1 = std.text.join(["{\"type\": \"json_object\", \"schema\": {\"anyOf\": [", refs, "], \"$$defs\": {\"a\": {\"const\": \"", big.clone(), "\"}}}}}"], "")
+    assert gram_test_rv_ok(src1)
+    let wide_parts: Vec<str> = Vec.new()
+    for _ in 0..100 { wide_parts.push(std.text.join(["{\"const\": \"", big.clone(), "\"}"], "")) }
+    let wide = std.text.join(wide_parts, ",")
+    let src2 = std.text.join(["{\"type\": \"json_object\", \"schema\": {\"anyOf\": [", wide, "]}}"], "")
+    assert !gram_test_rv_ok(src2)
+    let def_parts: Vec<str> = Vec.new()
+    for i in 0..100 {
+        def_parts.push(std.text.join(["\"d", std.text.show(i), "\": {\"$$ref\": \"#/$$defs/d", std.text.show(i + 1), "\"}"], ""))
+    }
+    let defs = std.text.join(def_parts, ",")
+    let src3 = std.text.join(["{\"type\": \"json_object\", \"schema\": {\"$$ref\": \"#/$$defs/d0\", \"$$defs\": {", defs, ", \"d100\": {\"type\": \"null\"}}}}"], "")
+    assert !gram_test_rv_ok(src3)
+}
+
+test "grammar response format additional properties and tuples" {
+    // Empty `type: []` must be rejected.
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": []}}}")
+    // Strict empty objects.
+    for schema in ["{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}", "{\"type\": \"object\", \"additionalProperties\": false}", "{\"additionalProperties\": false}"] {
+        let g = gram_test_rf(gram_test_wrap(schema))?
+        assert gram_test_full(g, "{}") && gram_test_full(g, "{ }")
+        assert !gram_test_full(g, "{\"a\": 1}") && !gram_test_full(g, "123")
+    }
+    // Typed maps.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"integer\"}}}}")?
+    assert gram_test_full(g, "{}") && gram_test_full(g, "{\"a\": 1, \"b\": -2}")
+    assert !gram_test_full(g, "{\"a\": \"no\"}") && !gram_test_full(g, "{\"a\": 1.5}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"additionalProperties\": {\"type\": \"boolean\"}}}}")?
+    assert gram_test_full(g, "{}") && gram_test_full(g, "{\"ok\": true}")
+    assert !gram_test_full(g, "{\"ok\": 1}") && !gram_test_full(g, "true")
+    // Declared properties with additionalProperties.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": {\"type\": \"integer\"}}}}")?
+    assert gram_test_full(g, "{\"id\": \"x\"}") && gram_test_full(g, "{\"id\": \"x\", \"a\": 1, \"b\": 2}")
+    assert !gram_test_full(g, "{\"a\": 1}") && !gram_test_full(g, "{\"id\": \"x\", \"a\": \"bad\"}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"boolean\"}}, \"additionalProperties\": {\"type\": \"integer\"}}}}")?
+    for ok in ["{}", "{\"a\": true}", "{\"a\": true, \"x\": 1}", "{\"x\": 1, \"y\": 2}"] { assert gram_test_full(g, ok) }
+    assert !gram_test_full(g, "{\"x\": \"bad\"}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": true}}}")?
+    assert gram_test_full(g, "{\"id\": \"x\"}") && gram_test_full(g, "{\"id\": \"x\", \"extra\": [1, \"a\"]}") && !gram_test_full(g, "{\"extra\": 1}")
+    // Unsatisfiable `required` with additionalProperties: false.
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {}, \"required\": [\"a\"], \"additionalProperties\": false}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}, \"required\": [\"a\", \"missing\"], \"additionalProperties\": false}}}")
+    // `required` keys outside `properties`.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\", \"extra\", \"extra\"], \"additionalProperties\": {\"type\": \"integer\"}}}}")?
+    assert gram_test_full(g, "{\"id\": \"x\", \"extra\": 1}") && gram_test_full(g, "{\"id\": \"x\", \"extra\": 1, \"more\": 2}")
+    assert !gram_test_full(g, "{\"id\": \"x\"}") && !gram_test_full(g, "{\"id\": \"x\", \"extra\": \"bad\"}") && !gram_test_full(g, "{\"extra\": 1}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"opt\": {\"type\": \"boolean\"}}, \"required\": [\"extra\"], \"additionalProperties\": {\"type\": \"integer\"}}}}")?
+    for ok in ["{\"extra\": 1}", "{\"extra\": 1, \"more\": 2}", "{\"opt\": true, \"extra\": 1}", "{\"opt\": true, \"extra\": 1, \"more\": 2}"] { assert gram_test_full(g, ok) }
+    assert !gram_test_full(g, "{}") && !gram_test_full(g, "{\"opt\": true}") && !gram_test_full(g, "{\"more\": 2}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"required\": [\"a\", \"b\"], \"additionalProperties\": {\"type\": \"integer\"}}}}")?
+    assert gram_test_full(g, "{\"a\": 1, \"b\": 2}") && gram_test_full(g, "{\"a\": 1, \"b\": 2, \"c\": 3}")
+    assert !gram_test_full(g, "{}") && !gram_test_full(g, "{\"a\": 1}") && !gram_test_full(g, "{\"a\": 1, \"b\": \"bad\"}") && !gram_test_full(g, "{\"a\": 1, \"b\": 2, \"c\": \"bad\"}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"required\": [\"a\"], \"additionalProperties\": true}}}")?
+    assert gram_test_full(g, "{\"a\": 1}") && gram_test_full(g, "{\"a\": \"ok\", \"b\": true}")
+    assert !gram_test_full(g, "{}") && !gram_test_full(g, "{\"b\": 1}")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"required\": [\"a\"]}}}")?
+    assert gram_test_full(g, "{\"a\": 1}") && gram_test_full(g, "{\"a\": null, \"b\": 2}")
+    assert !gram_test_full(g, "{}") && !gram_test_full(g, "{\"b\": 1}")
+    // `items: false` produces an empty-array grammar.
+    for schema in ["{\"type\": \"array\", \"items\": false}", "{\"items\": false}"] {
+        let g = gram_test_rf(gram_test_wrap(schema))?
+        assert gram_test_full(g, "[]") && !gram_test_full(g, "[1]") && !gram_test_full(g, "{}")
+    }
+    // Closed tuple with minItems.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}, {\"type\": \"integer\"}], \"items\": false, \"minItems\": 2}}}")?
+    assert gram_test_full(g, "[\"a\", 1]")
+    assert !gram_test_full(g, "[]") && !gram_test_full(g, "[\"a\"]") && !gram_test_full(g, "[1, \"a\"]") && !gram_test_full(g, "[\"a\", 1, true]")
+    // Closed tuple without minItems.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}, {\"type\": \"integer\"}], \"items\": false}}}")?
+    assert gram_test_full(g, "[]") && gram_test_full(g, "[\"a\"]") && gram_test_full(g, "[\"a\", 1]")
+    assert !gram_test_full(g, "[1]") && !gram_test_full(g, "[\"a\", \"b\"]") && !gram_test_full(g, "[\"a\", 1, 2]")
+    // Variadic and open tuples, Draft-07 items, maxItems.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}], \"items\": {\"type\": \"boolean\"}, \"minItems\": 1}}}")?
+    assert gram_test_full(g, "[\"x\"]") && gram_test_full(g, "[\"x\", true, false]")
+    assert !gram_test_full(g, "[]") && !gram_test_full(g, "[true]") && !gram_test_full(g, "[\"x\", 1]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"prefixItems\": [{\"type\": \"integer\"}, {\"type\": \"boolean\"}]}}}")?
+    assert gram_test_full(g, "[]") && gram_test_full(g, "[1]") && gram_test_full(g, "[1, true]") && gram_test_full(g, "[1, true, \"extra\"]")
+    assert !gram_test_full(g, "[\"bad\"]") && !gram_test_full(g, "[1, \"bad\"]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": [{\"type\": \"string\"}, {\"type\": \"number\"}], \"additionalItems\": false, \"minItems\": 2}}}")?
+    assert gram_test_full(g, "[\"k\", 2.5]") && !gram_test_full(g, "[\"k\"]") && !gram_test_full(g, "[\"k\", 2.5, true]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}, {\"type\": \"integer\"}], \"maxItems\": 1}}}")?
+    assert gram_test_full(g, "[]") && gram_test_full(g, "[\"a\"]") && !gram_test_full(g, "[\"a\", 1]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}], \"items\": {\"type\": \"integer\"}, \"minItems\": 2, \"maxItems\": 3}}}")?
+    assert gram_test_full(g, "[\"a\", 1]") && gram_test_full(g, "[\"a\", 1, 2]")
+    assert !gram_test_full(g, "[\"a\"]") && !gram_test_full(g, "[\"a\", 1, 2, 3]")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}], \"items\": false, \"minItems\": 2}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}], \"minItems\": 2, \"maxItems\": 1}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [{\"type\": \"string\"}], \"items\": {\"type\": \"integer\"}, \"minItems\": 100000}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": \"bad\"}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"additionalProperties\": 123}}}")
+    // Homogeneous arrays enforce minItems / maxItems.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"minItems\": 2, \"maxItems\": 3}}}")?
+    assert gram_test_full(g, "[1, 2]") && gram_test_full(g, "[1, 2, 3]")
+    assert !gram_test_full(g, "[]") && !gram_test_full(g, "[1]") && !gram_test_full(g, "[1, 2, 3, 4]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"prefixItems\": [], \"items\": {\"type\": \"integer\"}, \"minItems\": 2}}}")?
+    assert gram_test_full(g, "[1, 2]") && gram_test_full(g, "[1, 2, 3, 4]")
+    assert !gram_test_full(g, "[]") && !gram_test_full(g, "[1]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"maxItems\": 2}}}")?
+    assert gram_test_full(g, "[]") && gram_test_full(g, "[1]") && gram_test_full(g, "[1, 2]") && !gram_test_full(g, "[1, 2, 3]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"maxItems\": 0}}}")?
+    assert gram_test_full(g, "[]") && !gram_test_full(g, "[1]")
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"minItems\": 1, \"maxItems\": 1}}}")?
+    assert gram_test_full(g, "[7]") && !gram_test_full(g, "[]") && !gram_test_full(g, "[7, 8]")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"minItems\": 100000}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"maxItems\": 100000}}}")
+    // RFC 6901 percent-decoded $refs.
+    let g = gram_test_rf("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"type\": \"object\", \"properties\": {\"u\": {\"$$ref\": \"#/$$defs/User%20Info\"}, \"c\": {\"$$ref\": \"#/$$defs/caf%C3%A9\"}, \"s\": {\"$$ref\": \"#/$$defs/a~1b\"}, \"p\": {\"$$ref\": \"#/$$defs/c%25d\"}, \"t\": {\"$$ref\": \"#/$$defs/m%7E0n\"}}, \"required\": [\"u\", \"c\", \"s\", \"p\", \"t\"], \"$$defs\": {\"User Info\": {\"type\": \"string\"}, \"café\": {\"type\": \"integer\"}, \"a/b\": {\"type\": \"boolean\"}, \"c%d\": {\"type\": \"null\"}, \"m~n\": {\"type\": \"integer\"}}}}}")?
+    assert gram_test_full(g, "{\"u\": \"hi\", \"c\": 42, \"s\": true, \"p\": null, \"t\": 7}") && !gram_test_full(g, "{\"u\": 1, \"c\": 42, \"s\": true, \"p\": null, \"t\": 7}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"$$ref\": \"#/$$defs/bad%2\", \"$$defs\": {\"bad%2\": {\"type\": \"string\"}}}}}")
+    assert !gram_test_rv_ok("{\"type\": \"json_schema\", \"json_schema\": {\"schema\": {\"$$ref\": \"#/$$defs/bad%ZZ\", \"$$defs\": {\"bad%ZZ\": {\"type\": \"string\"}}}}}")
+}
+
+test "grammar utf8 surrogate prefix is rejected" {
+    let g = gram_parse(GRAM_JSON_GBNF)?
+    let st = gram_start(g)
+    let (s1, p) = gram_test_unfeed(gram_test_feed(g, st.clone(), Vec.new(), std.bytes.of_str("{\"")))
+    assert p.is_empty()
+    // Hangul "한" (U+D55C = ED 95 9C) split across tokens.
+    let (s2, p1) = gram_test_unfeed(gram_test_feed(g, s1.clone(), p.clone(), gram_test_bytes_of([0xed])))
+    assert p1 == gram_test_bytes_of([0xed])
+    let (s3, p2) = gram_test_unfeed(gram_test_feed(g, s2.clone(), p1.clone(), gram_test_bytes_of([0x95])))
+    assert p2 == gram_test_bytes_of([0xed, 0x95])
+    let f = gram_test_feed(g, s3.clone(), p2.clone(), gram_test_bytes_of([0x9c]))
+    let (_, p3) = gram_test_unfeed(f.clone())
+    assert f is .Some(_) && p3.is_empty()
+    // Every surrogate prefix ED A0..BF is refused at
+    // once, combined and split.
+    for b2 in 160..192 {
+        assert gram_test_feed(g, s1.clone(), Vec.new(), gram_test_bytes_of([0xed, b2])) is .None
+        assert gram_test_feed(g, s2.clone(), p1.clone(), gram_test_bytes_of([b2])) is .None
+    }
+    // End to end through a Constraint.
+    let bytes: Vec<Vec<u8>> = [std.bytes.of_str("{\""), gram_test_bytes_of([0xed]), gram_test_bytes_of([0x95]), gram_test_bytes_of([0x9c]), gram_test_bytes_of([0xa0]), gram_test_bytes_of([0xed, 0xa0]), gram_test_bytes_of([0x80]), Vec.new()]
+    let c = gram_constraint_new(g, bytes, [7])
+    let c = gram_accept(c, 0)
+    assert gram_allows(c, 1) && !gram_allows(c, 5)
+    let c = gram_accept(c, 1)
+    assert gram_allows(c, 2) && !gram_allows(c, 4)
+    let logits = gram_mask(c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert logits[2] == 0.0
+    assert logits[4] == std.f32.NEG_INFINITY
+    // [^\x00-\ud7ff] refuses the 0xED lead, allows 0xEE.
+    let high_only = gram_parse("root ::= [^\\x00-\\ud7ff]")?
+    let hs = gram_start(high_only)
+    assert gram_test_feed(high_only, hs.clone(), Vec.new(), gram_test_bytes_of([0xed])) is .None
+    assert gram_test_feed(high_only, hs, Vec.new(), gram_test_bytes_of([0xee])) is .Some(_)
+}
+
+test "grammar partial utf8 negated unions and inverted ranges" {
+    // Adjacent negated ranges together cover 0xC2.
+    let g = gram_parse("root ::= [^\\u0080-\\u009f\\u00a0-\\u00bf]")?
+    let st = gram_start(g)
+    assert gram_test_feed(g, st.clone(), Vec.new(), gram_test_bytes_of([0xc2])) is .None
+    assert gram_test_feed(g, st, Vec.new(), gram_test_bytes_of([0xc3])) is .Some(_)
+    // A single uncovered code point (U+009F) allows 0xC2.
+    let g_gap = gram_parse("root ::= [^\\u0080-\\u009e\\u00a0-\\u00bf]")?
+    let st_gap = gram_start(g_gap)
+    assert gram_test_feed(g_gap, st_gap.clone(), Vec.new(), gram_test_bytes_of([0xc2])) is .Some(_)
+    assert gram_test_feed(g_gap, st_gap.clone(), Vec.new(), gram_test_bytes_of([0xc2, 0x9f])) is .Some(_)
+    assert gram_test_feed(g_gap, st_gap, Vec.new(), gram_test_bytes_of([0xc2, 0x9e])) is .None
+    // An inverted positive range matches nothing.
+    let g_inv = gram_parse("root ::= [\\u00b0-\\u0090]")?
+    assert gram_test_feed(g_inv, gram_start(g_inv), Vec.new(), gram_test_bytes_of([0xc2])) is .None
+    // Exhaustive: every 2-byte prefix of a 3- or
+    // 4-byte sequence inside a JSON string is accepted
+    // iff a valid UTF-8 completion exists.
+    let json = gram_parse(GRAM_JSON_GBNF)?
+    let (in_str, _) = gram_test_unfeed(gram_test_feed(json, gram_start(json), Vec.new(), std.bytes.of_str("{\"")))
+    for b1 in 224u64..245 {
+        let n: u64 = if b1 < 240 { 3 } else { 4 }
+        for b2 in 128u64..192 {
+            let got = gram_test_feed(json, in_str.clone(), Vec.new(), gram_test_bytes_of([b1, b2])) is .Some(_)
+            let valid = false
+            for b3 in 128u64..192 {
+                if n == 3 {
+                    if gram_utf8_valid(gram_test_bytes_of([b1, b2, b3])) { valid = true }
+                } else {
+                    if gram_utf8_valid(gram_test_bytes_of([b1, b2, b3, 128])) { valid = true }
+                }
+            }
+            assert got == valid
+        }
+    }
+}
