@@ -1,0 +1,672 @@
+// EmeraldStrata — emerald/src/calibrate.emerald
+//
+// Port of src/calibrate.rs (698 LOC): the universal calibration
+// search — a deterministic low-discrepancy coarse sweep, multi-start
+// coordinate descent, a joint polish over the cheap knobs, a hard
+// sample budget, and the baseline competing at MIN_GAIN. Ported pure:
+//
+//   - the Objective (balanced / normalized / score) and
+//     aggregate_score over supplied measurements,
+//   - low_discrepancy (Halton radical inverses over the first 12
+//     primes), quantize and default_knobs,
+//   - calibration_rates (the mean-rate fold evaluate reports),
+//   - the sample line's text (cal_sample_line) and labels,
+//   - the whole search (cal_search) with the measurement supplied as
+//     an inline closure returning CalMeasureOutcome — the oracle's
+//     FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>.
+//
+// RECONCILIATION with the Phase 26 ports (mapping, no duplicates):
+// the calibrate types ride in main.emerald as the Mn* forms recorded
+// in the spec (Knobs as the pair Vec with mn_knobs_get / mn_knobs_set
+// / mn_knobs_i / mn_knobs_label, MnKnobSpec, MnWorkload,
+// MnMeasurement with mn_measurement_valid, MnTrial, MnSearchResult);
+// stream_config_candidates, resident_layer_grid and
+// stream_baseline_knobs are canonical in stream_cli.emerald
+// (sc_stream_config_candidates, sc_resident_layer_grid,
+// sc_stream_baseline_knobs), and stream_chunk_candidates is
+// canonical in main.emerald. This file ports what was left: the
+// search itself and its scoring core.
+//
+// Declared differences: the deadline arrives as a supplied `late`
+// snapshot (the oracle reads Instant::now() at every budget check;
+// a deadline that passes mid-search is the caller's to re-supply);
+// Trial/SearchResult elapsed_ms are 0 (wall-clock timings are not
+// modelled); a measure error arrives as the outcome's text (the
+// oracle formats anyhow's {:#} chain) or as the GpuDead variant (the
+// oracle's serve::gpu_dead chain test); evaluate's term:: sample
+// hooks and say! line are not invoked — cal_sample_line computes the
+// line's exact text for the caller; serde JSON shapes of the types
+// are not reproduced (the report assembly lives in the main ports);
+// quantize skips a spec with no values (the oracle panics on the
+// index). Knobs equality (cal_knobs_eq) is BTreeMap equality over
+// the pair Vec: same keys, same values, order-free.
+
+namespace emeraldstrata
+
+pub enum CalFail {
+    Msg { msg: str },
+    GpuDead,
+}
+
+pub enum CalMeasureOutcome {
+    Ok(Vec<MnMeasurement>),
+    Failed(str),
+    GpuDead,
+}
+
+// --- Objective ---
+
+pub struct CalObjective {
+    pub prefill: f64,
+    pub decode: f64,
+}
+
+pub fn cal_objective_balanced() -> CalObjective { CalObjective { prefill: 0.5, decode: 0.5 } }
+
+pub fn cal_objective_normalized(o: CalObjective) -> CalObjective {
+    let sum = o.prefill + o.decode
+    if sum <= 0.0 || !std.f64.is_finite(sum) { return cal_objective_balanced() }
+    CalObjective { prefill: o.prefill / sum, decode: o.decode / sum }
+}
+
+pub fn cal_objective_score(o: CalObjective, m: MnMeasurement, base: MnMeasurement) -> f64 {
+    let pf = std.f64.clamp(m.prefill_tok_s / base.prefill_tok_s, 0.001, 1000.0)
+    let dec = std.f64.clamp(m.decode_tok_s / base.decode_tok_s, 0.001, 1000.0)
+    let n = cal_objective_normalized(o)
+    std.f64.pow(pf, n.prefill) * std.f64.pow(dec, n.decode)
+}
+
+pub fn cal_measurement_default() -> MnMeasurement {
+    MnMeasurement { prefill_tok_s: 0.0, decode_tok_s: 0.0, drafts_offered: 0, drafts_accepted: 0 }
+}
+
+pub fn cal_aggregate_score(ms: Vec<MnMeasurement>, bases: Vec<MnMeasurement>, obj: CalObjective) -> f64 {
+    let fallback = if bases.is_empty() { cal_measurement_default() } else { bases[0].clone() }
+    let acc = 0.0
+    let n = 0u64
+    for i in 0..ms.len() {
+        let m = ms[i].clone()
+        if !mn_measurement_valid(m.clone()) { continue }
+        let base = if i < bases.len() { bases[i].clone() } else { fallback.clone() }
+        acc = acc + std.f64.ln(cal_objective_score(obj, m, base))
+        n = n + 1
+    }
+    if n == 0 { 0.0 } else { std.f64.exp(acc / n.to_f64()) }
+}
+
+// --- The low-discrepancy sequence and the knob mapping ---
+
+pub fn cal_low_discrepancy(index: u64, dims: u64, seed: u64) -> Vec<f64> {
+    let primes: Vec<u64> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+    let out: Vec<f64> = Vec.new()
+    for d in 0..dims {
+        let base = if d < primes.len() { primes[d] } else { 37 }
+        let n = std.u64.wrapping_add(index, std.u64.wrapping_mul(seed, base))
+        let f = 1.0 / base.to_f64()
+        let acc = 0.0
+        while n > 0 {
+            acc = acc + f * (n % base).to_f64()
+            n = n / base
+            f = f / base.to_f64()
+        }
+        out.push(acc)
+    }
+    out
+}
+
+pub fn cal_quantize(specs: Vec<MnKnobSpec>, unit: Vec<f64>) -> Vec<(str, f64)> {
+    let k: Vec<(str, f64)> = Vec.new()
+    let n = if specs.len() < unit.len() { specs.len() } else { unit.len() }
+    for i in 0..n {
+        let spec = specs[i].clone()
+        if spec.values.is_empty() { continue }
+        let idx0 = std.f64.clamp(unit[i], 0.0, 0.999999) * spec.values.len().to_f64()
+        let idx = idx0.to_u64()
+        let capped = if idx < spec.values.len() { idx } else { spec.values.len() - 1 }
+        mn_knobs_set(mut k, spec.name.clone(), spec.values[capped])
+    }
+    k
+}
+
+pub fn cal_default_knobs(specs: Vec<MnKnobSpec>) -> Vec<(str, f64)> {
+    let k: Vec<(str, f64)> = Vec.new()
+    for s in specs {
+        if !s.values.is_empty() { mn_knobs_set(mut k, s.name.clone(), s.values[0]) }
+    }
+    k
+}
+
+pub fn cal_min_gain() -> f64 { 1.02 }
+
+// BTreeMap equality over the pair Vec (order-free).
+pub fn cal_knobs_eq(a: Vec<(str, f64)>, b: Vec<(str, f64)>) -> bool {
+    if a.len() != b.len() { return false }
+    for (name, v) in a {
+        if mn_knobs_get(b.clone(), name.clone()) is .Some(w) {
+            if !(w == v) { return false }
+        } else { return false }
+    }
+    true
+}
+
+// --- calibration_rates: the mean rates over the valid samples ---
+
+pub fn cal_calibration_rates(samples: Vec<MnMeasurement>) -> (Option<f64>, Option<f64>, Option<(u64, u64)>) {
+    let valid: Vec<MnMeasurement> = Vec.new()
+    for m in samples { if mn_measurement_valid(m.clone()) { valid.push(m.clone()) } }
+    if valid.is_empty() { return (.None, .None, .None) }
+    let prefill = 0.0
+    let decode = 0.0
+    let offered = 0u64
+    let accepted = 0u64
+    for m in valid.clone() {
+        prefill = prefill + m.prefill_tok_s
+        decode = decode + m.decode_tok_s
+        offered = offered + m.drafts_offered
+        accepted = accepted + m.drafts_accepted
+    }
+    let count = valid.len().to_f64()
+    let drafts: Option<(u64, u64)> = if offered > 0 { .Some((offered, accepted)) } else { .None }
+    (.Some(prefill / count), .Some(decode / count), drafts)
+}
+
+// --- The sample line (evaluate's say! text and term hook labels) ---
+
+pub fn cal_sample_label(n: u64, samples: u64) -> str { "sample ${std.text.show(n)}/${std.text.show(samples)}" }
+
+priv fn cal_first_line(e: str) -> str {
+    let b = std.bytes.of_str(e.clone())
+    let end = 0u64
+    while end < b.len() && b[end] != 10 { end = end + 1 }
+    let line = std.text.from_utf8_lossy(b[0..end])
+    if line.ends_with("\r") {
+        let lb = std.bytes.of_str(line.clone())
+        std.text.from_utf8_lossy(lb[0..lb.len() - 1])
+    } else { line }
+}
+
+// The exact line evaluate prints for one sample (its term::
+// calibration_sample_done rates come from cal_calibration_rates).
+pub fn cal_sample_line(n: u64, samples_cfg: u64, knobs: Vec<(str, f64)>, subset_len: u64, trial: MnTrial, elapsed_s: f64) -> str {
+    let rates = cal_calibration_rates(trial.measurements.clone())
+    let detail = ""
+    if rates.0 is .Some(p) && rates.1 is .Some(d) {
+        let draft = if rates.2 is .Some(dr) {
+            " · draft ${srv_fmt_fixed(dr.1.to_f64() * 100.0 / dr.0.to_f64(), 1)}%"
+        } else { "" }
+        detail = " · prefill ${srv_fmt_fixed(p, 0)} tok/s · decode ${srv_fmt_fixed(d, 1)} tok/s${draft}"
+    }
+    let what = if trial.error is .Some(e) {
+        "failed: ${cal_first_line(e)}"
+    } else {
+        "score ${srv_fmt_fixed(trial.score, 3)}"
+    }
+    "sample ${std.text.show(n)}/${std.text.show(samples_cfg)}: ${mn_knobs_label(knobs)} on ${std.text.show(subset_len)} workload(s), ${what}${detail} (${srv_fmt_fixed(elapsed_s, 0)} s)"
+}
+
+// --- The search ---
+
+pub struct CalSearchConfig {
+    pub samples: u64,
+    pub coarse: u64,
+    pub starts: u64,
+    pub patience: u64,
+    pub seed: u64,
+    pub late: bool,
+}
+
+pub fn cal_search_config_default() -> CalSearchConfig {
+    CalSearchConfig { samples: 24, coarse: 8, starts: 3, patience: 2, seed: 1, late: false }
+}
+
+priv struct CalCtx {
+    pub seen: Vec<(str, u64)>,
+    pub n: u64,
+    pub baselines: Vec<MnMeasurement>,
+}
+
+priv fn cal_full(ctx_used: u64, cfg: CalSearchConfig) -> bool {
+    ctx_used >= cfg.samples || cfg.late
+}
+
+priv fn cal_evaluate(mut ctx: CalCtx, knobs: Vec<(str, f64)>, subset: Vec<MnWorkload>, obj: CalObjective,
+                     measure: (Vec<(str, f64)>, Vec<MnWorkload>) -> CalMeasureOutcome from { measure }) -> MnTrial fails { CalFail } {
+    let outcome = measure(knobs.clone(), subset.clone())
+    let measurements: Vec<MnMeasurement> = Vec.new()
+    let error: Option<str> = .None
+    if outcome is .GpuDead { fail .GpuDead }
+    if outcome is .Failed(e) {
+        error = .Some(e.clone())
+    }
+    if outcome is .Ok(ms) {
+        measurements = ms.clone()
+        let any_valid = false
+        for m in ms { if mn_measurement_valid(m) { any_valid = true } }
+        if !any_valid { error = .Some("no valid measurement (all rates were zero or non-finite)") }
+    }
+    let score = if error is .Some(_) { 0.0 } else { cal_aggregate_score(measurements.clone(), ctx.baselines.clone(), obj) }
+    ctx.n = ctx.n + 1
+    MnTrial { knobs: knobs.clone(), measurements: measurements.clone(), score: score, error: error, elapsed_ms: 0, workloads: subset.len() }
+}
+
+priv fn cal_eval_unique(mut ctx: CalCtx, knobs: Vec<(str, f64)>, subset: Vec<MnWorkload>, obj: CalObjective,
+                        measure: (Vec<(str, f64)>, Vec<MnWorkload>) -> CalMeasureOutcome from { measure }) -> Option<MnTrial> fails { CalFail } {
+    let key = (mn_knobs_label(knobs.clone()), subset.len())
+    for (l, c) in ctx.seen.clone() {
+        if l == key.0 && c == key.1 { return .None }
+    }
+    ctx.seen.push(key)
+    .Some(cal_evaluate(mut ctx, knobs, subset, obj, measure)?)
+}
+
+pub fn cal_search(space: Vec<MnKnobSpec>, workloads: Vec<MnWorkload>, cfg: CalSearchConfig, obj: CalObjective,
+                  baseline_knobs: Vec<(str, f64)>, baseline: Vec<MnMeasurement>,
+                  measure: (Vec<(str, f64)>, Vec<MnWorkload>) -> CalMeasureOutcome from { measure }) -> MnSearchResult fails { CalFail } {
+    if space.is_empty() || workloads.is_empty() {
+        fail .Msg { msg: "calibration needs a knob space and at least one workload" }
+    }
+    let fallback = MnMeasurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, drafts_offered: 0, drafts_accepted: 0 }
+    for m in baseline.clone() {
+        if mn_measurement_valid(m.clone()) { fallback = m.clone(); break }
+    }
+    let baselines = baseline.clone()
+    while baselines.len() < workloads.len() { baselines.push(fallback.clone()) }
+
+    let trials: Vec<MnTrial> = Vec.new()
+    let any_base_valid = false
+    for m in baseline.clone() { if mn_measurement_valid(m) { any_base_valid = true } }
+    trials.push(MnTrial {
+        knobs: baseline_knobs.clone(), measurements: baseline.clone(),
+        score: cal_aggregate_score(baseline.clone(), baselines.clone(), obj) * cal_min_gain(),
+        error: if any_base_valid { .None } else { .Some("baseline measurement failed") },
+        elapsed_ms: 0, workloads: workloads.len(),
+    })
+    let ctx = CalCtx { seen: Vec.new(), n: 0, baselines: baselines }
+    ctx.seen.push((mn_knobs_label(baseline_knobs.clone()), workloads.len()))
+    let used = 0u64
+
+    // Stage A: coarse joint sweep on the first workload.
+    let coarse0 = if cfg.coarse < cfg.samples / 3 { cfg.coarse } else { cfg.samples / 3 }
+    let coarse1 = if coarse0 < 16 { coarse0 } else { 16 }
+    let coarse = if coarse1 < 1 { 1 } else { coarse1 }
+    for i in 0..coarse {
+        if cal_full(used, cfg) { break }
+        let k = cal_quantize(space.clone(), cal_low_discrepancy(i, space.len(), cfg.seed))
+        if cal_eval_unique(mut ctx, k, workloads.slice(0, 1), obj, measure)? is .Some(t) {
+            used = used + 1
+            trials.push(t)
+        }
+        if cal_full(used, cfg) { break }
+    }
+
+    // Stage B: multi-start coordinate descent on the full matrix.
+    let seeds: Vec<(Vec<(str, f64)>, f64)> = Vec.new()
+    for t in trials.clone() {
+        if t.error is .None { seeds.push((t.knobs.clone(), t.score)) }
+    }
+    // Stable sort by score, descending (partial_cmp, NaN is Equal).
+    let si = 1u64
+    while si < seeds.len() {
+        let key = seeds[si].clone()
+        let sj = si
+        while sj > 0 && seeds[sj - 1].1 < key.1 {
+            seeds[sj] = seeds[sj - 1].clone()
+            sj = sj - 1
+        }
+        seeds[sj] = key
+        si = si + 1
+    }
+    let deduped: Vec<(Vec<(str, f64)>, f64)> = Vec.new()
+    for s in seeds {
+        let dup = if deduped.is_empty() { false } else { cal_knobs_eq(deduped[deduped.len() - 1].0.clone(), s.0.clone()) }
+        if !dup { deduped.push(s.clone()) }
+    }
+    let starts_cap = if cfg.starts < 1 { 1 } else { cfg.starts }
+    let seed_list: Vec<(Vec<(str, f64)>, f64)> = Vec.new()
+    for s in deduped {
+        if seed_list.len() >= starts_cap { break }
+        seed_list.push(s.clone())
+    }
+    if seed_list.is_empty() { seed_list.push((cal_default_knobs(space.clone()), 0.0)) }
+
+    let converged_all = true
+    for (cur, seed_score) in seed_list {
+        let stop_reason = "budget"
+        if cal_full(used, cfg) { break }
+        let cur_trial = if cal_eval_unique(mut ctx, cur.clone(), workloads.clone(), obj, measure)? is .Some(t) {
+            used = used + 1
+            trials.push(t.clone())
+            t
+        } else {
+            let found: Option<MnTrial> = .None
+            for t in trials.clone() {
+                if t.workloads == workloads.len() && cal_knobs_eq(t.knobs.clone(), cur.clone()) { found = .Some(t.clone()); break }
+            }
+            if found is .Some(ft) { ft } else {
+                MnTrial { knobs: cur.clone(), measurements: Vec.new(), score: 0.0, error: .None, elapsed_ms: 0, workloads: workloads.len() }
+            }
+        }
+        let stale = 0u64
+        let patience_max = if cfg.patience < 1 { 1 } else { cfg.patience }
+        for rd in 0..(patience_max + 2) {
+            let improved = false
+            for s in space.clone() {
+                let original = mn_knobs_get(cur_trial.knobs.clone(), s.name.clone())
+                let local_best = cur_trial.clone()
+                for v in s.values.clone() {
+                    let same = if original is .Some(o) { o == v } else { false }
+                    if same || cal_full(used, cfg) { continue }
+                    let candidate = cur_trial.knobs.clone()
+                    mn_knobs_set(mut candidate, s.name.clone(), v)
+                    if cal_eval_unique(mut ctx, candidate, workloads.clone(), obj, measure)? is .Some(t) {
+                        used = used + 1
+                        trials.push(t.clone())
+                        if t.error is .None && t.score > local_best.score { local_best = t }
+                    }
+                    if cal_full(used, cfg) { break }
+                }
+                if local_best.error is .None && local_best.score > cur_trial.score {
+                    cur_trial = local_best
+                    improved = true
+                }
+                if cal_full(used, cfg) { break }
+            }
+            if !improved {
+                stale = stale + 1
+                if stale >= patience_max { stop_reason = "converged" }
+            } else { stale = 0 }
+            if cal_full(used, cfg) || stop_reason == "converged" { break }
+        }
+        if cal_full(used, cfg) { converged_all = false; break }
+        if stop_reason != "converged" { converged_all = false }
+    }
+
+    // Stage C: one coordinate pass from the overall winner over the
+    // cheap (non-reload) knobs.
+    let best_found: Option<MnTrial> = .None
+    for t in trials.clone() {
+        if t.error is .None && t.workloads == workloads.len() {
+            if best_found is .Some(b) {
+                if !(t.score < b.score) { best_found = .Some(t.clone()) }
+            } else { best_found = .Some(t.clone()) }
+        }
+    }
+    let best = if best_found is .Some(bf) { bf } else {
+        MnTrial { knobs: cal_default_knobs(space.clone()), measurements: Vec.new(), score: 0.0,
+                  error: .Some("no successful full-matrix measurement"), elapsed_ms: 0, workloads: 0 }
+    }
+    if !cal_full(used, cfg) {
+        for s in space.clone() {
+            if s.reload { continue }
+            let original = mn_knobs_get(best.knobs.clone(), s.name.clone())
+            for v in s.values.clone() {
+                let same = if original is .Some(o) { o == v } else { false }
+                if same || cal_full(used, cfg) { continue }
+                let candidate = best.knobs.clone()
+                mn_knobs_set(mut candidate, s.name.clone(), v)
+                if cal_eval_unique(mut ctx, candidate, workloads.clone(), obj, measure)? is .Some(t) {
+                    used = used + 1
+                    trials.push(t.clone())
+                    if t.error is .None && t.score > best.score { best = t }
+                }
+            }
+        }
+    }
+    let stop_reason = if cfg.late {
+        "time"
+    } else if cal_full(used, cfg) || !converged_all {
+        "budget"
+    } else { "converged" }
+    MnSearchResult {
+        best: best, baseline: baseline.clone(), trials: trials, samples_used: used,
+        stop_reason: stop_reason, elapsed_ms: 0, seed: cfg.seed,
+    }
+}
+
+// --- Tests (the oracle's calibrate.rs tests, ported; the two
+// call-counting closures are asserted through samples_used, which
+// counts the same evaluations, and the deadline arrives as the
+// supplied late flag — both declared in the header. The
+// stream_config_candidates and resident_layer_grid oracle tests
+// belong to the canonical stream_cli port and are not repeated.) ---
+
+pub fn cal_test_space() -> Vec<MnKnobSpec> {
+    [
+        MnKnobSpec { name: "chunk", values: [256.0, 1024.0, 4096.0], reload: false },
+        MnKnobSpec { name: "mtp", values: [0.0, 1.0, 2.0], reload: false },
+    ]
+}
+
+pub fn cal_test_workloads() -> Vec<MnWorkload> {
+    [MnWorkload { pp: 128, tg: 16, task: "prose" }, MnWorkload { pp: 512, tg: 16, task: "prose" }]
+}
+
+pub fn cal_test_base() -> MnMeasurement {
+    MnMeasurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, drafts_offered: 0, drafts_accepted: 0 }
+}
+
+pub fn cal_test_baseline_knobs() -> Vec<(str, f64)> {
+    let k: Vec<(str, f64)> = Vec.new()
+    mn_knobs_set(mut k, "chunk", 256.0)
+    mn_knobs_set(mut k, "mtp", 0.0)
+    k
+}
+
+pub fn cal_test_baseline() -> Vec<MnMeasurement> {
+    let v: Vec<MnMeasurement> = Vec.new()
+    v.push(cal_test_base())
+    v.push(cal_test_base())
+    v
+}
+
+priv fn cal_measure_boost(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    let boost = (if mn_knobs_i(k.clone(), "chunk") == .Some(1024) { 2.0 } else { 1.0 })
+        * (if mn_knobs_i(k.clone(), "mtp") == .Some(1) { 1.5 } else { 1.0 })
+    .Ok([MnMeasurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, drafts_offered: 0, drafts_accepted: 0 }])
+}
+
+priv fn cal_measure_ramp(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    let c = if mn_knobs_i(k.clone(), "chunk") is .Some(v) { v } else { 0 }
+    let m = if mn_knobs_i(k.clone(), "mtp") is .Some(v) { v } else { 0 }
+    let boost = 1.0 + c.to_f64() / 1000.0 + m.to_f64() / 100.0
+    .Ok([MnMeasurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, drafts_offered: 0, drafts_accepted: 0 }])
+}
+
+priv fn cal_measure_short_prompt(k: Vec<(str, f64)>, subset: Vec<MnWorkload>) -> CalMeasureOutcome {
+    let mtp = if mn_knobs_i(k.clone(), "mtp") is .Some(v) { v } else { 0 }
+    let out: Vec<MnMeasurement> = Vec.new()
+    for w in subset {
+        let boost = if mtp == 1 { if w.pp == 128 { 2.0 } else { 0.25 } } else { 1.0 }
+        out.push(MnMeasurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, drafts_offered: 0, drafts_accepted: 0 })
+    }
+    .Ok(out)
+}
+
+priv fn cal_measure_gpu_dead(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome { .GpuDead }
+
+priv fn cal_measure_oom(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    if mn_knobs_i(k.clone(), "mtp") == .Some(1) { return .Failed("out of memory") }
+    .Ok(cal_test_baseline())
+}
+
+priv fn cal_measure_flat(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    .Ok(cal_test_baseline())
+}
+
+priv fn cal_measure_one(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    .Ok([MnMeasurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, drafts_offered: 0, drafts_accepted: 0 }])
+}
+
+priv fn cal_measure_fine_ramp(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    let c = if mn_knobs_i(k.clone(), "chunk") is .Some(v) { v } else { 0 }
+    let m = if mn_knobs_i(k.clone(), "mtp") is .Some(v) { v } else { 0 }
+    let boost = 1.0 + c.to_f64() / 10000.0 + m.to_f64() / 10.0
+    .Ok([MnMeasurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, drafts_offered: 0, drafts_accepted: 0 }])
+}
+
+priv fn cal_measure_slower(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    .Ok([MnMeasurement { prefill_tok_s: 50.0, decode_tok_s: 10.0, drafts_offered: 0, drafts_accepted: 0 },
+         MnMeasurement { prefill_tok_s: 50.0, decode_tok_s: 10.0, drafts_offered: 0, drafts_accepted: 0 }])
+}
+
+priv fn cal_measure_unit(k: Vec<(str, f64)>, w: Vec<MnWorkload>) -> CalMeasureOutcome {
+    .Ok([MnMeasurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, drafts_offered: 0, drafts_accepted: 0 }])
+}
+
+test "calibrate objective is a geometric mean of two signals" {
+    let o = cal_objective_balanced()
+    assert std.f64.abs(cal_objective_score(o, cal_test_base(), cal_test_base()) - 1.0) < 0.000000001
+    let better = MnMeasurement { prefill_tok_s: 200.0, decode_tok_s: 10.0, drafts_offered: 0, drafts_accepted: 0 }
+    assert std.f64.abs(cal_objective_score(o, better, cal_test_base()) - 1.0) < 0.000000001
+    let gain = MnMeasurement { prefill_tok_s: 200.0, decode_tok_s: 40.0, drafts_offered: 0, drafts_accepted: 0 }
+    assert std.f64.abs(cal_objective_score(o, gain, cal_test_base()) - 2.0) < 0.000000001
+    let mixed = MnMeasurement { prefill_tok_s: 1000.0, decode_tok_s: 1.0, drafts_offered: 0, drafts_accepted: 0 }
+    assert cal_objective_score(o, mixed, cal_test_base()) < 1.0
+}
+
+test "calibrate low discrepancy is deterministic and spread" {
+    assert cal_low_discrepancy(7, 3, 42) == cal_low_discrepancy(7, 3, 42)
+    let xs: Vec<str> = Vec.new()
+    for i in 0..16 {
+        let p = cal_low_discrepancy(i, 2, 1)
+        let x = srv_fmt_fixed(p[0], 2)
+        if !xs.contains(x.clone()) { xs.push(x) }
+    }
+    assert xs.len() >= 8
+}
+
+test "calibrate search respects the budget and finds the best region" {
+    let cfg = CalSearchConfig { samples: 12, coarse: 4, starts: 2, patience: 1, seed: 5, late: false }
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_boost(k, w) })?
+    assert r.samples_used <= cfg.samples
+    assert r.samples_used > 0
+    assert mn_knobs_i(r.best.knobs.clone(), "chunk") == .Some(1024)
+    assert mn_knobs_i(r.best.knobs.clone(), "mtp") == .Some(1)
+    assert r.best.score > 1.0
+}
+
+test "calibrate every start gets a full descent" {
+    let chunk_values: Vec<f64> = Vec.new()
+    for i in 1..9 { chunk_values.push(i.to_f64() * 100.0) }
+    let mtp_values: Vec<f64> = Vec.new()
+    for i in 0..8 { mtp_values.push(i.to_f64()) }
+    let big: Vec<MnKnobSpec> = Vec.new()
+    big.push(MnKnobSpec { name: "chunk", values: chunk_values, reload: false })
+    big.push(MnKnobSpec { name: "mtp", values: mtp_values, reload: false })
+    let cfg = CalSearchConfig { samples: 40, coarse: 3, starts: 3, patience: 2, seed: 9, late: false }
+    let r = cal_search(big, cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_ramp(k, w) })?
+    assert r.samples_used > 25
+}
+
+test "calibrate short prompt only gains cannot win" {
+    let cfg = CalSearchConfig { samples: 14, coarse: 6, starts: 3, patience: 1, seed: 3, late: false }
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_short_prompt(k, w) })?
+    assert mn_knobs_i(r.best.knobs.clone(), "mtp") != .Some(1)
+    assert r.best.measurements.len() == 2
+}
+
+test "calibrate lost device stops before another sample" {
+    let cfg = CalSearchConfig { samples: 8, coarse: 4, starts: 1, patience: 1, seed: 2, late: false }
+    let refused = try {
+        cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_gpu_dead(k, w) })?
+        false
+    } catch { CalFail.GpuDead => true, _ => false }
+    assert refused
+}
+
+test "calibrate failed measurements are recorded and never win" {
+    let cfg = CalSearchConfig { samples: 8, coarse: 4, starts: 1, patience: 1, seed: 2, late: false }
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_oom(k, w) })?
+    assert mn_knobs_i(r.best.knobs.clone(), "mtp") != .Some(1)
+    let saw = false
+    for t in r.trials.clone() {
+        if t.error is .Some(e) && e.contains("out of memory") { saw = true }
+    }
+    assert saw
+}
+
+test "calibrate an empty baseline still allows the search to run" {
+    let cfg = CalSearchConfig { samples: 10, coarse: 3, starts: 1, patience: 1, seed: 6, late: false }
+    let empty: Vec<MnMeasurement> = Vec.new()
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), empty, { (k, w) -> CalMeasureOutcome => cal_measure_one(k, w) })?
+    assert r.best.error is .None
+    assert r.samples_used > 0
+}
+
+test "calibrate the same knob point is never measured twice" {
+    let cfg = CalSearchConfig { samples: 60, coarse: 6, starts: 3, patience: 2, seed: 7, late: false }
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_fine_ramp(k, w) })?
+    let keys: Vec<(str, u64)> = Vec.new()
+    for t in r.trials.clone() { keys.push((mn_knobs_label(t.knobs.clone()), t.workloads)) }
+    let unique: Vec<(str, u64)> = Vec.new()
+    for k in keys.clone() {
+        let dup = false
+        for u in unique.clone() { if u.0 == k.0 && u.1 == k.1 { dup = true } }
+        if !dup { unique.push(k.clone()) }
+    }
+    assert unique.len() == r.trials.len()
+    assert r.trials.len() > cfg.coarse
+}
+
+test "calibrate every start converging is recorded as converged" {
+    let cfg = CalSearchConfig { samples: 60, coarse: 3, starts: 2, patience: 2, seed: 4, late: false }
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), cal_test_baseline_knobs(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_flat(k, w) })?
+    assert r.samples_used < cfg.samples
+    assert r.stop_reason == "converged"
+}
+
+test "calibrate deadline stops the search" {
+    let space: Vec<MnKnobSpec> = Vec.new()
+    space.push(MnKnobSpec { name: "chunk", values: [256.0, 512.0, 1024.0], reload: true })
+    let ws: Vec<MnWorkload> = Vec.new()
+    ws.push(MnWorkload { pp: 128, tg: 16, task: "prose" })
+    let cfg = CalSearchConfig { samples: 20, coarse: 8, starts: 3, patience: 2, seed: 1, late: true }
+    let empty: Vec<MnMeasurement> = Vec.new()
+    let no_knobs: Vec<(str, f64)> = Vec.new()
+    let r = cal_search(space, ws, cfg, cal_objective_balanced(), no_knobs, empty, { (k, w) -> CalMeasureOutcome => cal_measure_unit(k, w) })?
+    assert r.samples_used == 0
+    assert r.stop_reason == "time"
+}
+
+test "calibrate a slower candidate can never beat the baseline" {
+    let cfg = CalSearchConfig { samples: 20, coarse: 6, starts: 3, patience: 2, seed: 11, late: false }
+    let base_knobs = cal_test_baseline_knobs()
+    let r = cal_search(cal_test_space(), cal_test_workloads(), cfg, cal_objective_balanced(), base_knobs.clone(), cal_test_baseline(), { (k, w) -> CalMeasureOutcome => cal_measure_slower(k, w) })?
+    assert cal_knobs_eq(r.best.knobs.clone(), base_knobs.clone())
+    assert std.f64.abs(r.best.score - cal_min_gain()) < 0.000000001
+    let saw = false
+    for t in r.trials.clone() {
+        if cal_knobs_eq(t.knobs.clone(), base_knobs.clone()) && t.score == cal_min_gain() { saw = true }
+    }
+    assert saw
+}
+
+test "calibrate aggregate score ignores invalid workloads" {
+    let bad = cal_measurement_default()
+    let bases = cal_test_baseline()
+    let mixed: Vec<MnMeasurement> = Vec.new()
+    mixed.push(cal_test_base())
+    mixed.push(bad.clone())
+    assert std.f64.abs(cal_aggregate_score(mixed, bases.clone(), cal_objective_balanced()) - 1.0) < 0.000000001
+    let only_bad: Vec<MnMeasurement> = Vec.new()
+    only_bad.push(bad)
+    assert cal_aggregate_score(only_bad, bases, cal_objective_balanced()) == 0.0
+}
+
+test "calibrate rates and sample line" {
+    let samples: Vec<MnMeasurement> = Vec.new()
+    samples.push(MnMeasurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, drafts_offered: 10, drafts_accepted: 5 })
+    samples.push(cal_measurement_default())
+    samples.push(MnMeasurement { prefill_tok_s: 300.0, decode_tok_s: 40.0, drafts_offered: 30, drafts_accepted: 15 })
+    let rates = cal_calibration_rates(samples)
+    assert rates == (.Some(200.0), .Some(30.0), .Some((40, 20)))
+    let one_bad: Vec<MnMeasurement> = Vec.new()
+    one_bad.push(cal_measurement_default())
+    let none_rates = cal_calibration_rates(one_bad)
+    assert none_rates == (.None, .None, .None)
+    let knobs: Vec<(str, f64)> = Vec.new()
+    mn_knobs_set(mut knobs, "chunk", 1024.0)
+    let trial = MnTrial { knobs: knobs.clone(), measurements: [cal_test_base()], score: 1.5, error: .None, elapsed_ms: 0, workloads: 2 }
+    assert cal_sample_line(1, 8, knobs, 2, trial, 3.0) == "sample 1/8: chunk=1024 on 2 workload(s), score 1.500 · prefill 100 tok/s · decode 20.0 tok/s (3 s)"
+    assert cal_sample_label(2, 8) == "sample 2/8"
+}
