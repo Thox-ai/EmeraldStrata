@@ -560,8 +560,13 @@ priv fn dq_q2k(b: [u8], mut y: Vec<f32>, yo: u64) {
 
 // The 16 6-bit scales of a Q3_K block (bias 32 not removed).
 pub fn q3k_scales(b: [u8]) -> Vec<i16> {
+    // The oracle reads only aux[0..3] (bytes 96..108); aux[3] is
+    // computed below, never read. (Phase 6 fix: the port previously
+    // read a fourth u32 at byte 108, out of bounds for a 110-byte
+    // block and overwritten before use.)
     let aux: Vec<u32> = Vec.new()
-    for i in 0..4 { aux.push(u32_at(b, 96 + 4 * i)) }
+    for i in 0..3 { aux.push(u32_at(b, 96 + 4 * i)) }
+    aux.push(0)
     let (k1, k2, tmp) = (0x03030303u32, 0x0f0f0f0fu32, aux[2])
     aux[2] = ((aux[0] >> 4) & k2) | (((tmp >> 4) & k1) << 4)
     aux[3] = ((aux[1] >> 4) & k2) | (((tmp >> 6) & k1) << 4)
