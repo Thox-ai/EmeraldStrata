@@ -1,0 +1,370 @@
+// EmeraldStrata — emerald/src/model_flash_attention.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/model/flash_attention.rs (1,057 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 5): the module's PURE MATH CORE is ported
+// completely — the full eligibility/bounds validation, the blocked
+// online-softmax group kernel (TILE_KV = 64 tiling, running-max /
+// running-sum rescaling, Fp32 and Fp64Accum partition-sum policies),
+// the GQA dispatch (uniform 4-head groups and the general
+// blocks-of-4-plus-remainder path), and the scalar forms of
+// f16_slice_to_f32 / scale_f32_slice / axpy_heads — in real Blood
+// 0.0.26 syntax, verified with the Blood 0.0.26 toolchain via a
+// `.blood`-renamed scratch copy of this package. Summation order
+// inside every dot product and partition sum mirrors the oracle
+// (scores via the ops port's pack_heads/head_dots, whose per-head
+// accumulation order is the oracle's packed_dots order).
+//
+// The oracle's module doc comment's numerical contract is preserved:
+// scores and tile exponentials in f32; under Fp64Accum the running
+// partition sum, inter-tile rescaling and final reciprocal are f64;
+// output accumulators are f32, rescaled once per tile by
+// alpha = exp(old_max - new_max) when a tile raises the running max;
+// all-(-inf) tiles contribute zero weight without NaN; NaN scores
+// propagate NaN. Blocked online softmax is mathematically equivalent
+// to two-pass attention but not bit-identical (the oracle says the
+// same of itself).
+//
+// What is NOT PORTED (loud stubs / absent, reasons stated):
+//   - The SIMD kernels (AVX/F16C f16 widening, AVX slice scaling,
+//     AVX2+FMA axpy) and SimdCaps runtime detection: the port runs the
+//     oracle's own portable scalar fallbacks for all three helpers,
+//     which the oracle selects on any CPU without those features.
+//     No SIMD is faked.
+//   - Rayon parallelism (par_chunks_mut fan-out over sub-groups /
+//     KV heads): the port runs the oracle's sequential branches,
+//     which process the same independent groups in the same order;
+//     outputs are identical, only wall-clock differs.
+//   - cpu_flash_attn_enabled's env read (STRATA_CPU_FLASH_ATTN):
+//     Blood 0.0.26 has no confirmed env-var getter (the same gap
+//     declared in main.emerald); the function fails NotPorted and
+//     callers pass `enabled` explicitly, as Mellum does in the
+//     oracle.
+//
+// Representational adaptations (declared, not silent):
+//   - The oracle's const-generic flash_group<H> becomes a runtime
+//     head count h (1..=4) over flat Vec<f32> layouts, the same
+//     adaptation the ops port uses for packed attention.
+//   - try_attention's `out: &mut [f32]` becomes a Vec<f32> parameter
+//     plus return: flash_try_attention returns (handled, out); on
+//     handled == false the returned out is the caller's buffer
+//     unmodified, exactly the oracle's fallback contract.
+//   - Scratch buffers (packed queries, tile keys, widened rows) are
+//     allocated per group instead of reused through FlashScratch;
+//     contents are identical, allocation counts differ.
+//   - usize becomes u64; the oracle's checked_mul overflow guards
+//     become explicit division guards with the same accept/reject
+//     outcomes for every representable input.
+
+namespace emeraldstrata
+
+// Bounded number of visible KV rows processed per online-softmax
+// tile.
+pub const TILE_KV: u64 = 64
+
+// Minimum visible KV length before the oracle fans out across Rayon
+// workers. The port is sequential (see the header); the constant is
+// kept for parity of the module surface.
+pub const PARALLEL_MIN_CELLS: u64 = 32
+
+// NOT PORTED: the env gate (see the header).
+pub fn cpu_flash_attn_enabled() -> bool fails { ModelError } {
+    fail .NotPorted { what: "cpu_flash_attn_enabled env read (STRATA_CPU_FLASH_ATTN; no Blood env getter)" }
+}
+
+// Widen f16 values into f32 (scalar form; the oracle's AVX+F16C form
+// is not ported, see the header).
+pub fn flash_f16_to_f32(src: [f16]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for x in src { out.push(std.f16.to_f32(x)) }
+    out
+}
+
+// Multiply every element by `factor` (scalar form).
+pub fn flash_scale_slice(mut dst: Vec<f32>, factor: f32) {
+    for i in 0..dst.len() { dst[i] = dst[i] * factor }
+}
+
+// Accumulate out[head * hd + d] += weights[head] * v[d] for head in
+// 0..h, reusing v across all h heads (scalar form).
+pub fn flash_axpy_heads(mut out: Vec<f32>, hd: u64, v: [f32], weights: [f32]) {
+    for head in 0..weights.len() {
+        let w = weights[head]
+        for d in 0..hd { out[head * hd + d] = out[head * hd + d] + w * v[d] }
+    }
+}
+
+// Blocked online-softmax attention for `h` query heads sharing
+// physical KV head `kv_head`. Returns the group's output (h * hd,
+// zero-filled first, as in the oracle).
+pub fn flash_group(q: [f32], kc: KvBuf, vc: KvBuf, kv_head: u64, n_head_kv: u64, hd: u64, scale: f32, cells: [u64], precision: ReductionPrecision, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(h * hd, 0.0)
+    let packed = pack_heads(q, hd, h)
+    let running_max: Vec<f32> = Vec.filled(h, std.f32.NEG_INFINITY)
+    let running_sum_f64: Vec<f64> = Vec.filled(h, 0.0)
+    let running_sum_f32: Vec<f32> = Vec.filled(h, 0.0)
+    let tile_start: u64 = 0
+    while tile_start < cells.len() {
+        let len = std.num.min(TILE_KV, cells.len() - tile_start)
+        // 1. Scaled Q.K scores for this tile, per head.
+        let tile_scores: Vec<Vec<f32>> = Vec.new()
+        for _ in 0..h { tile_scores.push(Vec.filled(len, 0.0)) }
+        for j in 0..len {
+            let cell = cells[tile_start + j]
+            let off = (cell * n_head_kv + kv_head) * hd
+            let krow = kvbuf_row_to_f32(kc, off, hd)
+            let dots = head_dots(packed.view_of(), krow.view_of(), h)
+            for head in 0..h { tile_scores[head][j] = dots[head] * scale }
+        }
+        // 2. Online softmax update per head.
+        let any_active = false
+        for head in 0..h {
+            let tile_max: f32 = std.f32.NEG_INFINITY
+            for j in 0..len { tile_max = std.f32.max(tile_max, tile_scores[head][j]) }
+            if tile_max == std.f32.NEG_INFINITY {
+                let has_nan = false
+                for j in 0..len { if std.f32.is_nan(tile_scores[head][j]) { has_nan = true } }
+                if !has_nan {
+                    for j in 0..len { tile_scores[head][j] = 0.0 }
+                    continue
+                }
+            }
+            any_active = true
+            let old_max = running_max[head]
+            let new_max = std.f32.max(old_max, tile_max)
+            let alpha: f32 = if old_max == std.f32.NEG_INFINITY {
+                0.0
+            } else if new_max > old_max {
+                let a = std.f32.exp(old_max - new_max)
+                for d in 0..hd { out[head * hd + d] = out[head * hd + d] * a }
+                a
+            } else {
+                1.0
+            }
+            match precision {
+                .Fp64Accum => {
+                    let tile_sum: f64 = 0.0
+                    for j in 0..len {
+                        let w = std.f32.exp(tile_scores[head][j] - new_max)
+                        tile_scores[head][j] = w
+                        tile_sum = tile_sum + w.to_f64()
+                    }
+                    running_sum_f64[head] = running_sum_f64[head] * alpha.to_f64() + tile_sum
+                },
+                .Fp32 => {
+                    let tile_sum: f32 = 0.0
+                    for j in 0..len {
+                        let w = std.f32.exp(tile_scores[head][j] - new_max)
+                        tile_scores[head][j] = w
+                        tile_sum = tile_sum + w
+                    }
+                    running_sum_f32[head] = running_sum_f32[head] * alpha + tile_sum
+                },
+            }
+            running_max[head] = new_max
+        }
+        if !any_active {
+            tile_start = tile_start + len
+            continue
+        }
+        // 3. Weighted V accumulation, reusing each V row across heads.
+        for j in 0..len {
+            let cell = cells[tile_start + j]
+            let off = (cell * n_head_kv + kv_head) * hd
+            let vrow = kvbuf_row_to_f32(vc, off, hd)
+            let weights: Vec<f32> = Vec.new()
+            for head in 0..h { weights.push(tile_scores[head][j]) }
+            flash_axpy_heads(mut out, hd, vrow.view_of(), weights.view_of())
+        }
+        tile_start = tile_start + len
+    }
+    // 4. Normalize each head once after all tiles.
+    for head in 0..h {
+        let inv = match precision {
+            .Fp64Accum => if running_sum_f64[head] == 0.0 { 0.0 } else { (1.0 / running_sum_f64[head]).to_f32() },
+            .Fp32 => if running_sum_f32[head] == 0.0 { 0.0 } else { 1.0 / running_sum_f32[head] },
+        }
+        for d in 0..hd { out[head * hd + d] = out[head * hd + d] * inv }
+    }
+    out
+}
+
+// Attempt single-query blocked CPU Flash Attention over `cells`.
+// Returns (true, out) when the path handled the call, or
+// (false, out) with `out` unmodified when the configuration is
+// unsupported, signalling the caller to fall back (the oracle's
+// contract; the sequential form of both dispatch branches, see the
+// header).
+pub fn flash_try_attention(enabled: bool, q: Vec<f32>, out_in: Vec<f32>, kc: KvBuf, vc: KvBuf, n_head: u64, n_head_kv: u64, head_dim: u64, scale: f32, cells: [u64], has_sinks: bool, reduction: ReductionPolicy) -> (bool, Vec<f32>) {
+    let out = out_in.clone()
+    if !enabled { return (false, out) }
+    if has_sinks { return (false, out) }
+    if head_dim == 0 || n_head == 0 || n_head_kv == 0 || n_head % n_head_kv != 0 { return (false, out) }
+    if head_dim != 0 && n_head > 18446744073709551615 / head_dim { return (false, out) }
+    let expected_len = n_head * head_dim
+    if q.len() != expected_len || out.len() != expected_len || !std.f32.is_finite(scale) { return (false, out) }
+    if cells.is_empty() {
+        for i in 0..out.len() { out[i] = 0.0 }
+        return (true, out)
+    }
+    if head_dim != 0 && n_head_kv > 18446744073709551615 / head_dim { return (false, out) }
+    let kv_stride = n_head_kv * head_dim
+    let max_cell: u64 = 0
+    for c in cells { max_cell = std.num.max(max_cell, c) }
+    if kv_stride != 0 && max_cell + 1 > 18446744073709551615 / kv_stride { return (false, out) }
+    let max_end = (max_cell + 1) * kv_stride
+    if max_end > std.num.min(kvbuf_len(kc), kvbuf_len(vc)) { return (false, out) }
+    let gqa = n_head / n_head_kv
+    let precision = reduction.attn_softmax
+    if gqa % 4 == 0 {
+        let sub_groups_per_kv = gqa / 4
+        let total_sub_groups = n_head / 4
+        for sg in 0..total_sub_groups {
+            let kv_head = sg / sub_groups_per_kv
+            let lo = sg * 4 * head_dim
+            let q_chunk = q.slice(lo, lo + 4 * head_dim)
+            let og = flash_group(q_chunk.view_of(), kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, 4)
+            for i in 0..og.len() { out[lo + i] = og[i] }
+        }
+    } else {
+        for kv_head in 0..n_head_kv {
+            let head0 = kv_head * gqa
+            let local: u64 = 0
+            while local + 4 <= gqa {
+                let lo = (head0 + local) * head_dim
+                let q_chunk = q.slice(lo, lo + 4 * head_dim)
+                let og = flash_group(q_chunk.view_of(), kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, 4)
+                for i in 0..og.len() { out[lo + i] = og[i] }
+                local = local + 4
+            }
+            let rem = gqa - local
+            if rem > 0 {
+                let lo = (head0 + local) * head_dim
+                let q_chunk = q.slice(lo, lo + rem * head_dim)
+                let og = flash_group(q_chunk.view_of(), kc, vc, kv_head, n_head_kv, head_dim, scale, cells, precision, rem)
+                for i in 0..og.len() { out[lo + i] = og[i] }
+            }
+        }
+    }
+    (true, out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's flash_attention tests in reduced shape sets.
+// The reference is the oracle's own two_pass_attention (same ops:
+// dot_slice scores, softmax_sink_with, axpy_slice), ported on the
+// ported KvBuf helpers. The oracle's caps variants collapse to the
+// scalar path here (see the header).
+// ---------------------------------------------------------------------------
+
+priv fn flash_make_vec(len: u64, seed: u64, amp: f32) -> Vec<f32> {
+    let s = seed
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..len {
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        out.push((((s >> 8).to_f32() / 16777216.0) * 2.0 - 1.0) * amp)
+    }
+    out
+}
+
+priv fn flash_make_kv(prec: CpuKvPrecision, rows: u64, n_head_kv: u64, hd: u64, seed: u64) -> KvBuf {
+    let buf = kvbuf_new(prec)
+    let data = flash_make_vec(rows * n_head_kv * hd, seed, 1.5)
+    kvbuf_push_f32(mut buf, data.view_of())
+    buf
+}
+
+priv fn flash_two_pass(q: Vec<f32>, kc: KvBuf, vc: KvBuf, n_head: u64, n_head_kv: u64, hd: u64, scale: f32, cells: [u64], policy: ReductionPolicy) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n_head * hd, 0.0)
+    let gqa = n_head / n_head_kv
+    for i in 0..n_head {
+        let g = i / gqa
+        let qh = q.slice(i * hd, (i + 1) * hd)
+        let sc: Vec<f32> = Vec.new()
+        for t in cells { sc.push(kvbuf_dot_slice(kc, (t * n_head_kv + g) * hd, qh.view_of()) * scale) }
+        softmax_sink_with(mut sc, .None, policy.attn_softmax)
+        let oh: Vec<f32> = Vec.filled(hd, 0.0)
+        for ci in 0..cells.len() { kvbuf_axpy_slice(vc, (cells[ci] * n_head_kv + g) * hd, sc[ci], mut oh) }
+        for d in 0..hd { out[i * hd + d] = oh[d] }
+    }
+    out
+}
+
+priv fn flash_max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for i in 0..a.len() { m = std.f32.max(m, std.f32.abs(a[i] - b[i])) }
+    m
+}
+
+test "flash matches two pass across formats reductions gqa and partial tiles" {
+    let shapes: Vec<(u64, u64, u64)> = [(2, 2, 12), (3, 1, 16), (6, 2, 32), (8, 2, 64)]
+    let tile_lengths: Vec<u64> = [1, 17, 64, 65, 130]
+    let formats: Vec<(CpuKvPrecision, CpuKvPrecision)> = [(.F32, .F32), (.F16, .F16), (.F32, .F16), (.F16, .F32)]
+    for (nh, nkv, hd) in shapes {
+        let max_rows: u64 = 140
+        let q = flash_make_vec(nh * hd, 0x101 + nh, 1.25)
+        let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+        for (kp, vp) in formats {
+            let kc = flash_make_kv(kp, max_rows, nkv, hd, 0x202 + if kp == .F16 { 1 } else { 0 })
+            let vc = flash_make_kv(vp, max_rows, nkv, hd, 0x303 + if vp == .F16 { 1 } else { 0 })
+            for policy in [reduction_policy_default(), reduction_policy_fp64_accum()] {
+                for len in tile_lengths {
+                    let cells: Vec<u64> = Vec.new()
+                    for c in 0..len { cells.push(c) }
+                    let expected = flash_two_pass(q, kc, vc, nh, nkv, hd, scale, cells.view_of(), policy)
+                    let got_in: Vec<f32> = Vec.filled(nh * hd, -999.0)
+                    let (ok, got) = flash_try_attention(true, q, got_in, kc, vc, nh, nkv, hd, scale, cells.view_of(), false, policy)
+                    assert ok
+                    assert flash_max_abs_diff(got.view_of(), expected.view_of()) < 1e-5
+                }
+            }
+        }
+    }
+}
+
+test "flash fallback leaves output untouched and empty cells zero" {
+    let (nh, nkv, hd): (u64, u64, u64) = (4, 1, 16)
+    let q = flash_make_vec(nh * hd, 7, 1.0)
+    let kc = flash_make_kv(.F32, 8, nkv, hd, 11)
+    let vc = flash_make_kv(.F32, 8, nkv, hd, 13)
+    let cells: Vec<u64> = [0, 1, 2]
+    let sentinel: Vec<f32> = Vec.filled(nh * hd, 42.0)
+    let (ok1, out1) = flash_try_attention(true, q, sentinel, kc, vc, nh, nkv, hd, 0.25, cells.view_of(), true, reduction_policy_default())
+    assert !ok1
+    assert out1 == sentinel
+    let (ok2, out2) = flash_try_attention(false, q, sentinel, kc, vc, nh, nkv, hd, 0.25, cells.view_of(), false, reduction_policy_default())
+    assert !ok2
+    assert out2 == sentinel
+    let (ok3, out3) = flash_try_attention(true, q, sentinel, kc, vc, nh, nkv, 0, 0.25, cells.view_of(), false, reduction_policy_default())
+    assert !ok3
+    assert out3 == sentinel
+    let (ok4, out4) = flash_try_attention(true, q, sentinel, kc, vc, nh, nkv, hd, 0.25, [999], false, reduction_policy_default())
+    assert !ok4
+    assert out4 == sentinel
+    let empty: Vec<u64> = Vec.new()
+    let (ok5, out5) = flash_try_attention(true, q, sentinel, kc, vc, nh, nkv, hd, 0.25, empty.view_of(), false, reduction_policy_default())
+    assert ok5
+    for x in out5 { assert x == 0.0 }
+}
+
+test "flash all neg inf keys give zero and nan propagates" {
+    let (nh, nkv, hd): (u64, u64, u64) = (2, 1, 8)
+    let q: Vec<f32> = Vec.filled(nh * hd, 1.0)
+    let kc = kvbuf_new(.F32)
+    kvbuf_push_f32(mut kc, Vec.filled(4 * nkv * hd, std.f32.NEG_INFINITY).view_of())
+    let vc = flash_make_kv(.F32, 4, nkv, hd, 21)
+    let cells: Vec<u64> = [0, 1, 2, 3]
+    let (ok, out) = flash_try_attention(true, q, Vec.filled(nh * hd, 5.0), kc, vc, nh, nkv, hd, 1.0, cells.view_of(), false, reduction_policy_default())
+    assert ok
+    for x in out { assert x == 0.0 }
+    let kc2 = kvbuf_new(.F32)
+    let kdata = flash_make_vec(4 * nkv * hd, 23, 1.0)
+    kdata[0] = std.f32.NAN
+    kvbuf_push_f32(mut kc2, kdata.view_of())
+    let (ok2, out2) = flash_try_attention(true, q, Vec.filled(nh * hd, 5.0), kc2, vc, nh, nkv, hd, 1.0, cells.view_of(), false, reduction_policy_default())
+    assert ok2
+    for i in 0..hd { assert std.f32.is_nan(out2[i]) }
+}
