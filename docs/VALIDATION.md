@@ -34,6 +34,17 @@ The synthetic models are small and random. They show that the arithmetic agrees,
 
 The 16 texts cover accents, eight scripts, emoji, code, runs of spaces and line breaks, digits, contractions and chat markers.
 
+### The 0.1.0 release files
+
+Built from commit `8b283bf2`, which carries the tag `v0.1.0`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.0-linux-x86_64.tar.gz` | `641b81535b45049bfc145fd9099c8146dfde225c2446fe09429671d64e1df78e` | `parity.py` on two real models and the seven synthetic ones: no bit differs. The published copy was downloaded again, and its checksum and `version` match |
+| `emeraldstrata-0.1.0-macos-arm64.tar.gz` | `fb645f3575f2b29ec31d9f83d92911cfe7a56fd949f56573ea478f8696449cb9` | 702 tests on that Mac. The packaged command generates text, and its `score` output has the same SHA-256 as Linux's |
+
+They were not run on an older Linux (glibc 2.34 to 2.38), on macOS 15 or 26, or on a second machine of either kind. Those minimums are read from the binaries.
+
 ### What the comparison caught
 
 The check fails when it should. It found two faults before it passed:

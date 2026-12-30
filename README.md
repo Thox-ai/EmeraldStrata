@@ -111,7 +111,7 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 
 ## Releases
 
-[0.1.0](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.0), 30 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
+[0.1.0](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.0), 30 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
 
 ## Agent handoff
 

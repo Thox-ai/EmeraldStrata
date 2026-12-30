@@ -7,6 +7,7 @@ Policy: THOX-REPO-001 v1.0
 
 - Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 702 of 702 tests on Linux x86-64 and Apple silicon. README, guides, validation report, decisions, queue and graphics
 - In progress: nothing claimed. Before you start, say which files you take on the bridge or in this file; two lanes pushed to `main` on 2026-12-30
+- Released: v0.1.0 on 2026-12-30, marked as a pre-release. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
 - Next: item 1 of [docs/QUEUE.md](../docs/QUEUE.md)
 
 | Path | Role |
