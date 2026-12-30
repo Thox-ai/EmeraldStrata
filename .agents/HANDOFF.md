@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 21 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 22 rewrite lane.
 
 ## Status
 
@@ -192,6 +192,15 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 21 rewrite lane.
   - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 472 picked, 472 passed, 0 failed (443 prior + 13 forward + 5 chat + 4 cpu + 7 gguf), fresh verdicts (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (unwired_export for the new entry points, needless_clone advice — the established classes).
   - Parity: Rust oracle on the Mac clone — `cargo test --release glm::` 5 passed / 0 failed (forward 2/2 ported, chat_tests: parses_calls ported, the 2 llama-reference tests Rust-side); `cargo test --release mellum::` 20 passed / 0 failed (cpu 5 — all covered verbatim, portable-form or adapted as declared; gguf 15 — 7 ported in full or in their config half, 8 Rust-side as declared). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
   - Coverage: 35/138 fully ported, 56 core-ported, 46 untouched, main CLI surface only. Next in Phase 5 family order: Kolibri (forward.rs 743 DEVICE, chat.rs 266 SERVER, mod.rs 91 CONFIG), then Cascade (mod.rs 412 + chat.rs 208 SERVER).
+- Phase 22 (2026-12-29, this pass): Kolibri and Cascade closed out; the Phase 5 family inventory is CLOSED.
+  - `kolibri_mod.emerald` NEW: `src/kolibri/mod.rs` CONFIG COMPLETE (253 vs 91, 2 tests). kolibri1 arch, the full from_gguf validation (kind, shapes, the seen-accumulator layer coverage, the per-layer indexer/KV-source map) with the oracle's exact error strings. The oracle file has no tests; the tests are the port's own.
+  - `kolibri_chat.emerald` NEW: `src/kolibri/chat.rs` PURE SURFACE (720 vs 266, 3 tests). Effort resolution, byte-exact render (system/tools block, the think split on the last real user turn, tool rendering over caller-supplied Json::dump texts — chat::Json::dump preserves key order with spaced separators, unlike serde), parse_calls (parse_after_think flow, hard-fail semantics) over a hand-rolled JSON reader/renderer with declared differences, the emit_check scan. The oracle's template_and_calls test ported verbatim. NOT PORTED (declared): generate/chat/serve/decode bodies, the Jinja/Template engine.
+  - `kolibri_forward.emerald` NEW: `src/kolibri/forward.rs` PURE/HOST CORE (488 vs 743, 6 tests). NVFP4 e4m3/e2m1 rounding per the ggml rules the oracle cites, NeoX RoPE, route, top_n (full sort for select_nth, declared), select over supplied score tables, head_group scalar forms, balance. Four oracle tests verbatim (nvfp4, rope, sparse selection, routing) + 2 port tests (head_group derived from the definition; balance). NOT PORTED (declared): KolibriModel and every execution body, tr, share() (env/OnceLock/device probe); the 2 GPU-matching oracle tests stay Rust-side (they skip without a GPU).
+  - `cascade_mod.emerald` NEW: `src/cascade/mod.rs` CONFIG + PURE CORE (399 vs 412, 5 tests). nemotron_h_moe arch, the full from_gguf (16-entry fixed-shape ensure table, routing/scale validation), the layer-array reader, the block-kind match, the recurrent scan (8-lane partial sums in the oracle's order), route (corrected top_k, the max(sum, 1e-4) floor, scale). Both oracle tests verbatim + 3 port tests. NOT PORTED (declared): Cascade::new Mat construction, the Mamba/Attention/Moe step bodies, prefill/step/reset, relu2.
+  - `cascade_chat.emerald` NEW: `src/cascade/chat.rs` PURE SURFACE (241 vs 208, 4 tests, the port's own; the oracle file has no tests). The template source read (the Jinja engine is NOT PORTED), begin's too-long/cache decision with serve::too_long's exact message, serve's think resolution and text-only gate, the finish reason, decode's UTF-8 piece assembly (Ready/Wait/Lossy; the lossy spelling can differ from Rust's in edge cases). NOT PORTED (declared): template(), decode's loop, generate/chat/serve bodies, gpu_defaults, the grammar Constraint.
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 492 picked, 492 passed, 0 failed, fresh full run (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (the established classes).
+  - Parity: Rust oracle on the Mac clone — `cargo test --release kolibri::` 7 passed / 0 failed (chat 1/1 ported; forward 6 — 4 ported verbatim, the 2 GPU-matching tests Rust-side); `cargo test --release cascade::` 2 passed / 0 failed (mod 2/2 ported verbatim; chat has no oracle tests). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
+  - Coverage: 35/138 fully ported, 61 core-ported, 41 untouched, main CLI surface only. The Phase 5 family inventory is CLOSED — every model family is ported at the pure/host boundary. Next: the Phase 6 non-family remainder, serve.rs first.
 
 ## Key files
 
@@ -256,6 +265,11 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 21 rewrite lane.
 | `emerald/src/glm_chat.emerald` | Pure-surface port of the chat template in `src/glm/mod.rs` (chat_prompt, parse_calls); generate/chat/serve are NOT PORTED |
 | `emerald/src/mellum_cpu.emerald` | Pure/host-surface port of `src/mellum/cpu.rs` (policies, portable router, profiles); the router_x86 SIMD kernels are NOT PORTED |
 | `emerald/src/mellum_gguf.emerald` | Fixture + header-test port of `src/mellum/gguf.rs` (tiny builder, production headers); Model/tokenizer/template tests are NOT PORTED |
+| `emerald/src/kolibri_mod.emerald` | Config-complete port of `src/kolibri/mod.rs` (kolibri1 derivation + full validation); the oracle file has no tests |
+| `emerald/src/kolibri_chat.emerald` | Pure-surface port of `src/kolibri/chat.rs` (effort, render, parse_calls over a hand-rolled JSON reader/renderer); generate/chat/serve and the Jinja engine are NOT PORTED |
+| `emerald/src/kolibri_forward.emerald` | Pure/host-core port of `src/kolibri/forward.rs` (NVFP4 rounding, NeoX RoPE, routing, sparse selection); KolibriModel execution is NOT PORTED |
+| `emerald/src/cascade_mod.emerald` | Config + pure-core port of `src/cascade/mod.rs` (derivation, recurrent scan, router); Cascade::new and the step bodies are NOT PORTED |
+| `emerald/src/cascade_chat.emerald` | Pure-surface port of `src/cascade/chat.rs` (template source, begin/serve decisions, piece assembly); the Jinja engine and generate/chat/serve are NOT PORTED |
 | `docs/EMERALD_REWRITE_SPEC.md` | Rewrite control surface: module map, phases, gates, toolchain record |
 | `src/` (Rust) | Parity oracle. Do not modify in rewrite passes |
 | `LICENSE.md` | RustingStrata License 1.0, verbatim. Never replace with MIT |
