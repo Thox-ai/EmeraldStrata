@@ -1,0 +1,597 @@
+// EmeraldStrata — emerald/src/model.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/model.rs
+// (3,122 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 4): the PURE CORE is ported completely, in real
+// Blood 0.0.26 syntax, verified with the Blood 0.0.26 toolchain via a
+// `.blood`-renamed scratch copy of this package:
+//   - The LoRA data types (LoraEntry, Lora) and load_lora's parsing core
+//     as load_lora_from_gguf over an in-memory Gguf (the oracle's own
+//     adapter test is ported below with the same values).
+//   - rope_cs_slice over the ops port's RopeFreq (owned Vec in place of
+//     the oracle's caller stack/heap buffers; same pairs, same order).
+//   - select_experts (router top-k with optional ranking bias; the
+//     oracle's MiniCPM5 test is ported with the same values).
+//   - push_qsa_key and the PLE/QSA geometry constants (the oracle's QSA
+//     pooling test is ported; its finish callback takes the completed
+//     block and its index and returns the finished block, where the
+//     oracle mutates the block in place).
+//   - LayerState / State construction: state_new / state_new_with_kv
+//     with the oracle's exact size math (DeltaNet channels, conv and
+//     state lengths, QSA/SWA window rule, PLE history length), Mtp's
+//     default, state_reset, and the K/V byte counters over new buffers.
+//   - model_ram_estimate's arithmetic over caller-supplied built-tensor
+//     sizes (the oracle sums its built map and recurses into the draft
+//     model; both are supplied as values here, declared below).
+//
+// What is NOT PORTED (loud stubs / absent, reasons stated):
+//   - The Model struct and its whole forward implementation (load,
+//     load_with_lora, load_with_aux, load_with_matvec, apply_lora,
+//     prefill and every layer/mixer/FFN/MoE body, ~1,700 lines): it is
+//     bound to Weights lifetimes, cpu_moe's quantized kernels, the
+//     mellum CPU module, rayon and the cvec feature, none of which are
+//     ported. model_load / model_load_with_aux / model_prefill are
+//     failing stubs; the pure helpers the forward uses are the ported
+//     functions above and in ops.emerald.
+//   - load_lora(path): opening a GGUF file is itself a declared stub in
+//     gguf.emerald (file IO / mmap). The path form fails NotPorted; the
+//     parsing core is load_lora_from_gguf.
+//   - State save/restore/rollback: src/model/rollback.rs is a separate
+//     module, next in spec order with the rest of the model/ group.
+//     saved/undo are therefore always absent in this port: the byte
+//     counters over them return 0 (exactly the oracle's None case),
+//     state_commit_rollback is the oracle's no-journal no-op, and
+//     state_save_state / state_restore_state / state_rollback fail
+//     NotPorted.
+//   - KvBuf storage: src/model/cpu_kv.rs is also in the model/ group,
+//     next in spec order. The KvBuf here is the empty-buffer surface
+//     State construction needs (precision only); a new buffer's
+//     logical/allocated bytes are 0, as in the oracle. Its storage
+//     internals land with the cpu_kv port.
+//   - Ple (holds weights::DirectRows), RtLora keyed by tensor data
+//     address, and the cvec feature surface: not representable without
+//     the unported modules named above.
+//
+// Representational adaptations (declared, not silent):
+//   - State's rope_pos / ple_prev are Vec<i32> / Vec<i64> of the oracle's
+//     fixed lengths (4 / 2); saved/undo are presence flags (always
+//     false here, see above).
+//   - usize becomes u64 throughout, as in every port in this package.
+
+namespace emeraldstrata
+
+pub enum ModelError {
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+// ---------------------------------------------------------------------------
+// LoRA types and the adapter parser.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LoraEntry {
+    pub rank: u64,
+    pub in_dim: u64,
+    pub out_dim: u64,
+    pub n_expert: u64,
+    pub a: Vec<Vec<f32>>,
+    pub b: Vec<Vec<f32>>,
+}
+
+@derive(Eq, Show)
+pub struct Lora {
+    pub scale: f32,
+    pub alpha: f32,
+    pub entries: Map<str, LoraEntry>,
+}
+
+// The parsing core of the oracle's load_lora over an in-memory Gguf
+// (the oracle opens the path first; file IO is not ported, see the
+// header). Error strings mirror the oracle's, minus the path prefix
+// the in-memory form does not have.
+pub fn load_lora_from_gguf(g: Gguf, scale: f32) -> Lora fails { ModelError } {
+    if !std.f32.is_finite(scale) { fail .Msg { msg: "lora: scale must be finite" } }
+    let alpha = if g.meta.lookup("adapter.lora.alpha") is .Some(v) { v.as_f32() ?? 0.0 } else { 0.0 }
+    let bases: Vec<str> = Vec.new()
+    for name in g.tensors.keys_view() {
+        if name.ends_with(".lora_a") { bases.push(name[0..name.len() - 7].clone()) }
+        if name.ends_with(".lora_b") { bases.push(name[0..name.len() - 7].clone()) }
+    }
+    bases.sort()
+    let uniq: Vec<str> = Vec.new()
+    for b in bases {
+        if uniq.len() == 0 || uniq[uniq.len() - 1] != b { uniq.push(b.clone()) }
+    }
+    let entries: Map<str, LoraEntry> = Map.new()
+    for base in uniq {
+        let a_info = g.tensors.lookup("${base}.lora_a") ?? fail .Msg { msg: "missing lora_a" }
+        let b_info = g.tensors.lookup("${base}.lora_b") ?? fail .Msg { msg: "missing lora_b" }
+        let a_t = lora_tensor(g, a_info)?
+        let b_t = lora_tensor(g, b_info)?
+        let a_flat = tensor_to_f32(a_t)
+        let b_flat = tensor_to_f32(b_t)
+        let a_dims = a_info.dims
+        let b_dims = b_info.dims
+        if a_dims.len() < 2 || b_dims.len() < 2 { fail .Msg { msg: "lora: ${base}: rank or dimensions missing" } }
+        let in_dim = a_dims[0]
+        let rank = a_dims[1]
+        let n_expert = if a_dims.len() > 2 { a_dims[2] } else { 1 }
+        let out_dim = b_dims[1]
+        if rank == 0 || in_dim == 0 || out_dim == 0 || n_expert == 0 { fail .Msg { msg: "lora: ${base}: empty dimension" } }
+        if b_dims[0] != rank { fail .Msg { msg: "lora: ${base}: lora_b rank ${b_dims[0]} != lora_a rank ${rank}" } }
+        let b_expert = if b_dims.len() > 2 { b_dims[2] } else { 1 }
+        if b_expert != n_expert { fail .Msg { msg: "lora: ${base}: expert count differs between lora_a and lora_b" } }
+        if a_flat.len() < n_expert * rank * in_dim { fail .Msg { msg: "lora: ${base}: truncated lora_a" } }
+        if b_flat.len() < n_expert * out_dim * rank { fail .Msg { msg: "lora: ${base}: truncated lora_b" } }
+        let a_experts: Vec<Vec<f32>> = Vec.new()
+        let b_experts: Vec<Vec<f32>> = Vec.new()
+        for e in 0..n_expert {
+            let av: Vec<f32> = Vec.filled(rank * in_dim, 0.0)
+            let bv: Vec<f32> = Vec.filled(out_dim * rank, 0.0)
+            for r in 0..rank {
+                for i in 0..in_dim { av[r * in_dim + i] = a_flat[(r + e * rank) * in_dim + i] }
+                for o in 0..out_dim { bv[o * rank + r] = b_flat[(o + e * out_dim) * rank + r] }
+            }
+            a_experts.push(av)
+            b_experts.push(bv)
+        }
+        entries.insert(base.clone(), LoraEntry { rank: rank, in_dim: in_dim, out_dim: out_dim, n_expert: n_expert, a: a_experts, b: b_experts })
+    }
+    Lora { scale: scale, alpha: alpha, entries: entries }
+}
+
+priv fn lora_tensor(g: Gguf, info: TensorInfo) -> Tensor fails { ModelError } {
+    let ty = try {
+        ggml_from_u32(info.ty.to_u64())?
+    } catch {
+        QuantError.Msg { msg } => fail .Msg { msg: msg },
+    }
+    let rows: u64 = 1
+    for i in 1..info.dims.len() { rows = rows * info.dims[i] }
+    let data = try {
+        gguf_bytes(g, info)?
+    } catch {
+        GgufError.Msg { msg } => fail .Msg { msg: msg },
+        GgufError.Truncated => fail .Msg { msg: "GGUF truncated" },
+        GgufError.NotPorted { what } => fail .NotPorted { what: what },
+    }
+    Tensor { ty: ty, cols: info.dims[0], rows: rows, data: data, scale: 1.0 }
+}
+
+// NOT PORTED: load_lora(path) — opening the GGUF file is a declared
+// stub in gguf.emerald. Use load_lora_from_gguf over an opened Gguf.
+pub fn load_lora(path: str, scale: f32) -> Lora fails { ModelError } {
+    fail .NotPorted { what: "load_lora path form (GGUF file open unported)" }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers the forward uses.
+// ---------------------------------------------------------------------------
+
+// The (sin, cos) pairs of `profile` at `pos` (the oracle's
+// rope_cs_slice; this port returns an owned Vec instead of selecting
+// between the caller's stack array and heap Vec — same pairs).
+pub fn rope_cs_slice(profile: Option<RopeFreq>, pos: u64) -> Option<Vec<(f32, f32)>> {
+    let p = profile ?? return .None
+    return .Some(rope_freq_sin_cos(p, pos))
+}
+
+// Select with an optional ranking bias; the selected weights always use
+// the unbiased probabilities.
+pub fn select_experts(p: [f32], bias: Option<Vec<f32>>, k: u64, extra_scale: f32) -> Vec<(u64, f32)> {
+    let top = if bias is .Some(b) {
+        let selection: Vec<f32> = Vec.new()
+        for i in 0..p.len() { selection.push(p[i] + b[i]) }
+        top_k(selection, k)
+    } else {
+        top_k(p, k)
+    }
+    let sum0: f32 = 0.0
+    for e in top { sum0 = sum0 + p[e] }
+    let sum = std.f32.max(sum0, 0.00006103515625)
+    let scale0 = 1.0 / sum
+    let scale = if extra_scale != 0.0 { scale0 * extra_scale } else { scale0 }
+    let out: Vec<(u64, f32)> = Vec.new()
+    for e in top { out.push((e, p[e] * scale)) }
+    out
+}
+
+// Host memory the process owns outright (the oracle's
+// Model::ram_estimate arithmetic): built/synthesised tensor bytes plus
+// LoRA factors plus the draft model's estimate. The oracle sums its
+// built map and recurses; both values are supplied here.
+pub fn model_ram_estimate(built_sizes: [u64], loras: Vec<Lora>, draft_bytes: u64) -> u64 {
+    let total: u64 = 0
+    for n in built_sizes { total = total + n }
+    for l in loras {
+        for name in l.entries.keys_view() {
+            let e = l.entries.lookup(name) ?? continue
+            total = total + (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4
+        }
+    }
+    total + draft_bytes
+}
+
+// ---------------------------------------------------------------------------
+// PLE / QSA geometry.
+// ---------------------------------------------------------------------------
+
+// qwen4exp per-layer embedding (PLE): n-gram hash geometry, checked
+// against the GGUF at load: n-grams up to 3 tokens, a 4-tap causal conv
+// dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
+pub const PLE_NGRAM: u64 = 3
+pub const PLE_KERNEL: u64 = 4
+pub const PLE_HIST: u64 = 9
+// Tokens per ple_page_batches batch.
+pub const PLE_AHEAD_BATCH: u64 = 256
+// QSA: cells per pooled indexer key.
+pub const QSA_POOL: u64 = 4
+
+// A completed block never changes. Keep its normalized, rotated key for
+// later queries. The last partial block stays invisible to selection
+// until complete. `finish` receives the completed block and its index
+// and returns the finished block (the oracle mutates it in place
+// through an FnOnce closure).
+pub fn push_qsa_key(mut ik: Vec<f32>, raw: [f32], pos: u64, finish: (Vec<f32>, u64) -> Vec<f32>) {
+    let d = raw.len()
+    let start = pos / QSA_POOL * d
+    if pos % QSA_POOL == 0 {
+        if ik.len() < start + d { ik.reserve(start + d - ik.len()) }
+        while ik.len() < start + d { ik.push(0.0) }
+    }
+    for j in 0..d { ik[start + j] = ik[start + j] + raw[j] / QSA_POOL.to_f32() }
+    if (pos + 1) % QSA_POOL == 0 {
+        let block = finish(ik.slice(start, start + d), pos / QSA_POOL)
+        for j in 0..d { ik[start + j] = block[j] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer state.
+// ---------------------------------------------------------------------------
+
+// K/V cache precision (src/model/cpu_kv.rs's CpuKvPrecision; the KvBuf
+// storage internals are that module's port, next in spec order — see
+// the header).
+@derive(Copy, Eq, Show)
+pub enum CpuKvPrecision { F32, F16 }
+
+pub fn cpu_kv_precision_name(p: CpuKvPrecision) -> str {
+    match p { .F32 => "f32", .F16 => "f16" }
+}
+
+// The empty-buffer surface of cpu_kv::KvBuf that State construction
+// needs. A new KvBuf holds no rows: logical and allocated bytes are 0.
+@derive(Copy, Eq, Show)
+pub struct KvBuf {
+    pub precision: CpuKvPrecision,
+}
+
+pub fn kvbuf_new(precision: CpuKvPrecision) -> KvBuf {
+    KvBuf { precision: precision }
+}
+
+pub fn kvbuf_logical_bytes(b: KvBuf) -> u64 { 0 }
+
+pub fn kvbuf_allocated_bytes(b: KvBuf) -> u64 { 0 }
+
+@derive(Eq, Show)
+pub enum LayerState {
+    // conv: last (ssm_conv - 1) inputs per channel, oldest first;
+    // s: dt_rank x head_v x head_k.
+    Recurrent { conv: Vec<f32>, s: Vec<f32> },
+    // k, v: ring-buffered for local attention; ik: one rotated QSA key
+    // per full block followed by the running mean contribution of any
+    // incomplete block.
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32>, window: u64 },
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub layers: Vec<LayerState>,
+    pub pos: u64,
+    // M-RoPE positions for the next token: [t, y, x, z]. Text tokens
+    // use `pos` in all four slots.
+    pub rope_pos: Vec<i32>,
+    // Precision used by LayerState::Attn K/V storage in this state.
+    pub kv_precision: CpuKvPrecision,
+    // qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd
+    // each, oldest first), and the two previous tokens (newest first,
+    // -1 for none) for the n-gram hash.
+    pub ple_hist: Vec<f32>,
+    pub ple_prev: Vec<i64>,
+    // Rollback checkpoint / undo journal presence (src/model/
+    // rollback.rs, not ported — always false here, see the header).
+    pub saved_present: bool,
+    pub undo_present: bool,
+}
+
+// F32 reference CPU state (preserved for bit-exact reference checks and
+// existing unit tests).
+pub fn state_new(c: ModelConfig) -> State {
+    state_new_with_kv(c, .F32)
+}
+
+// CPU state with explicit K/V cache precision (F16 or F32).
+pub fn state_new_with_kv(c: ModelConfig, kv_precision: CpuKvPrecision) -> State {
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state
+    let layers: Vec<LayerState> = Vec.new()
+    for il in 0..c.layers.len() {
+        match c.layers[il] {
+            .Delta => layers.push(.Recurrent { conv: Vec.filled((c.ssm_conv - 1) * channels, 0.0), s: Vec.filled(c.ssm_dt_rank * config_ssm_dv(c) * c.ssm_d_state, 0.0) }),
+            .Attn => layers.push(.Attn {
+                k: kvbuf_new(kv_precision),
+                v: kvbuf_new(kv_precision),
+                ik: Vec.new(),
+                // QSA can select old cells independently of the
+                // sliding-window mask.
+                window: if c.idx_top_k == 0 && il < c.swa.len() && c.swa[il] { c.n_swa } else { 0 },
+            }),
+        }
+    }
+    let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 }
+    State {
+        layers: layers,
+        pos: 0,
+        rope_pos: [0, 0, 0, 0],
+        kv_precision: kv_precision,
+        ple_hist: Vec.filled(ple, 0.0),
+        ple_prev: [-1, -1],
+        saved_present: false,
+        undo_present: false,
+    }
+}
+
+// Reset all layer caches and positions while preserving the configured
+// KV precision.
+pub fn state_reset(move s: State, c: ModelConfig) -> State {
+    state_new_with_kv(c, s.kv_precision)
+}
+
+// Logical K/V payload bytes currently stored across all attention
+// layers.
+pub fn state_kv_logical_bytes(s: State) -> u64 {
+    let total: u64 = 0
+    for l in s.layers {
+        match l {
+            .Attn { k, v, .. } => total = total + kvbuf_logical_bytes(k) + kvbuf_logical_bytes(v),
+            .Recurrent { .. } => {},
+        }
+    }
+    total
+}
+
+// Retained allocated K/V buffer bytes across all attention layers.
+pub fn state_kv_allocated_bytes(s: State) -> u64 {
+    let total: u64 = 0
+    for l in s.layers {
+        match l {
+            .Attn { k, v, .. } => total = total + kvbuf_allocated_bytes(k) + kvbuf_allocated_bytes(v),
+            .Recurrent { .. } => {},
+        }
+    }
+    total
+}
+
+// The rollback byte counters: the undo journal and the save_state
+// checkpoint are src/model/rollback.rs (not ported), so both are
+// always absent here and the counters return 0 — the oracle's None
+// case, exactly.
+pub fn state_rollback_kv_bytes(s: State) -> u64 { 0 }
+pub fn state_rollback_kv_allocated_bytes(s: State) -> u64 { 0 }
+pub fn state_rollback_total_bytes(s: State) -> u64 { 0 }
+pub fn state_saved_state_bytes(s: State) -> u64 { 0 }
+
+// Explicitly accept the current verified state and release the
+// rollback undo journal (a no-op while no journal exists, as here).
+pub fn state_commit_rollback(move s: State) -> State { s }
+
+// NOT PORTED: save_state / restore_state / rollback —
+// src/model/rollback.rs is unported (see the header).
+pub fn state_save_state(s: State) -> State fails { ModelError } {
+    fail .NotPorted { what: "State::save_state (model/rollback.rs unported)" }
+}
+
+pub fn state_restore_state(s: State) -> State fails { ModelError } {
+    fail .NotPorted { what: "State::restore_state (model/rollback.rs unported)" }
+}
+
+pub fn state_rollback(s: State, start: u64, keep: u64) -> State fails { ModelError } {
+    fail .NotPorted { what: "State::rollback (model/rollback.rs unported)" }
+}
+
+// MTP draft state: the KV cache of the nextn block.
+@derive(Eq, Show)
+pub struct Mtp {
+    pub kv: LayerState,
+    pub pos: u64,
+}
+
+pub fn mtp_default() -> Mtp {
+    Mtp { kv: .Attn { k: kvbuf_new(.F32), v: kvbuf_new(.F32), ik: Vec.new(), window: 0 }, pos: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// NOT PORTED: the Model forward surface (see the header).
+// ---------------------------------------------------------------------------
+
+pub fn model_load(g: Gguf) -> u64 fails { ModelError } {
+    fail .NotPorted { what: "Model::load (forward implementation, cpu_moe kernels and mellum cpu unported)" }
+}
+
+pub fn model_load_with_aux(g: Gguf, aux: Option<Gguf>) -> u64 fails { ModelError } {
+    fail .NotPorted { what: "Model::load_with_aux (forward implementation, cpu_moe kernels and mellum cpu unported)" }
+}
+
+pub fn model_prefill(s: State, tokens: [u64]) -> Vec<f32> fails { ModelError } {
+    fail .NotPorted { what: "Model::prefill (forward implementation, cpu_moe kernels and mellum cpu unported)" }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's pure tests in src/model.rs —
+// qsa_pools_once_per_complete_block and
+// minicpm5_selection_bias_does_not_change_expert_weights (same cases and
+// expected values), the load_lora_adapter test in in-memory form, and a
+// construction test for State::new_with_kv whose expected sizes are the
+// oracle's own formulas. The remaining oracle tests need Model::load,
+// GGUF files on disk or STRATA_MODEL and stay with the unported
+// forward, as declared in the header.
+// ---------------------------------------------------------------------------
+
+priv fn qsa_finish(block: Vec<f32>, b: u64) -> Vec<f32> {
+    let out = block.clone()
+    out[0] = out[0] * (b + 1).to_f32()
+    out
+}
+
+test "qsa pools once per complete block" {
+    let raw: Vec<Vec<f32>> = Vec.new()
+    for i in 0..43 {
+        let row: Vec<f32> = Vec.new()
+        row.push(std.f32.sin(i.to_f32()))
+        row.push(-i.to_f32())
+        raw.push(row)
+    }
+    let keys: Vec<f32> = Vec.new()
+    for pos in 0..43 {
+        push_qsa_key(mut keys, raw[pos], pos, { (blk, b) -> Vec<f32> => qsa_finish(blk, b) })
+        let want_len = (pos + 1 + QSA_POOL - 1) / QSA_POOL * 2
+        assert keys.len() == want_len
+        let blocks = (pos + 1) / QSA_POOL
+        for b in 0..blocks {
+            let mean: Vec<f32> = [0.0, 0.0]
+            for r in 0..QSA_POOL {
+                for j in 0..2 { mean[j] = mean[j] + raw[b * QSA_POOL + r][j] / QSA_POOL.to_f32() }
+            }
+            mean[0] = mean[0] * (b + 1).to_f32()
+            assert keys[2 * b] == mean[0]
+            assert keys[2 * b + 1] == mean[1]
+        }
+    }
+}
+
+test "minicpm5 selection bias does not change expert weights" {
+    let route = select_experts([0.1, 0.8, 0.4], .Some([1.0, 0.0, -0.2]), 2, 3.66)
+    assert route.len() == 2
+    assert route[0].0 == 0 && route[1].0 == 1
+    assert std.f32.abs(route[0].1 - 3.66 * 0.1 / 0.9) < 0.000001
+    assert std.f32.abs(route[1].1 - 3.66 * 0.8 / 0.9) < 0.000001
+    let plain = select_experts([0.1, 0.8, 0.4], .None, 2, 0.0)
+    assert plain.len() == 2
+    assert plain[0].0 == 1 && plain[1].0 == 2
+}
+
+priv fn f32_bytes(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for v in vals {
+        let bits = std.f32.to_bits(v)
+        out.push((bits & 255).to_u8())
+        out.push(((bits >> 8) & 255).to_u8())
+        out.push(((bits >> 16) & 255).to_u8())
+        out.push(((bits >> 24) & 255).to_u8())
+    }
+    out
+}
+
+test "load lora adapter" {
+    // The oracle's tiny_adapter fixture, in memory: a [0..8] lora_a and
+    // a [10..16] lora_b for blk.0.ffn_down_exps.weight, alpha 2.0.
+    let a_vals: Vec<f32> = Vec.new()
+    for i in 0..8 { a_vals.push(i.to_f32()) }
+    let b_vals: Vec<f32> = Vec.new()
+    for i in 0..6 { b_vals.push(10.0 + i.to_f32()) }
+    let data = f32_bytes(a_vals)
+    for byte in f32_bytes(b_vals) { data.push(byte) }
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("adapter.lora.alpha", .F32(2.0))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("blk.0.ffn_down_exps.weight.lora_a", TensorInfo { name: "blk.0.ffn_down_exps.weight.lora_a", dims: [4, 2, 1], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.0.ffn_down_exps.weight.lora_b", TensorInfo { name: "blk.0.ffn_down_exps.weight.lora_b", dims: [2, 3, 1], ty: 0, offset: 32, file: 0 })
+    let g = Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: data, data_offset: 0 }
+    let l = load_lora_from_gguf(g, 0.5)?
+    assert l.scale == 0.5 && l.alpha == 2.0
+    let e = l.entries.lookup("blk.0.ffn_down_exps.weight") ?? fail ModelError.Msg { msg: "entry missing" }
+    assert e.rank == 2 && e.in_dim == 4 && e.out_dim == 3 && e.n_expert == 1
+    assert e.a[0] == a_vals
+    assert e.b[0] == b_vals
+}
+
+priv fn state_test_config() -> ModelConfig fails { ConfigError } {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("qwen3"))
+    meta.insert("qwen3.block_count", .U32(2))
+    meta.insert("qwen3.embedding_length", .U32(64))
+    meta.insert("qwen3.attention.head_count", .U32(4))
+    meta.insert("qwen3.attention.head_count_kv", .U32(2))
+    meta.insert("qwen3.attention.layer_norm_rms_epsilon", .F32(0.000001))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [64, 8], ty: 0, offset: 0, file: 0 })
+    tensors.insert("output_norm.weight", TensorInfo { name: "output_norm.weight", dims: [64], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.0.attn_norm.weight", TensorInfo { name: "blk.0.attn_norm.weight", dims: [64], ty: 0, offset: 0, file: 0 })
+    tensors.insert("blk.1.attn_norm.weight", TensorInfo { name: "blk.1.attn_norm.weight", dims: [64], ty: 0, offset: 0, file: 0 })
+    let g = Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+    let cfg = model_config_from_gguf(g)?
+    ModelConfig {
+        layers: [.Delta, .Attn],
+        swa: [false, true],
+        n_swa: 128,
+        ssm_d_inner: 32,
+        ssm_n_group: 2,
+        ssm_d_state: 16,
+        ssm_dt_rank: 4,
+        ssm_conv: 4,
+        hc_n: 2,
+        n_embd_ple: 8,
+        ..cfg
+    }
+}
+
+test "state construction sizes match the oracle formulas" {
+    let c = state_test_config()?
+    let st = state_new_with_kv(c, .F16)
+    assert st.pos == 0
+    assert st.rope_pos == [0, 0, 0, 0]
+    assert st.ple_prev == [-1, -1]
+    assert st.kv_precision == .F16
+    // PLE history: PLE_HIST * hc_n * n_embd = 9 * 2 * 64.
+    assert st.ple_hist.len() == 1152
+    assert st.layers.len() == 2
+    match st.layers[0] {
+        .Recurrent { conv, s } => {
+            // channels = 32 + 2 * 2 * 16 = 96; conv = (4 - 1) * 96;
+            // s = dt_rank 4 * dv (32 / 4 = 8) * d_state 16.
+            assert conv.len() == 288
+            assert s.len() == 512
+        },
+        .Attn { .. } => assert false,
+    }
+    match st.layers[1] {
+        .Attn { k, v, ik, window } => {
+            assert window == 128
+            assert ik.len() == 0
+            assert k.precision == .F16 && v.precision == .F16
+        },
+        .Recurrent { .. } => assert false,
+    }
+    assert state_kv_logical_bytes(st) == 0
+    assert state_kv_allocated_bytes(st) == 0
+    assert state_rollback_total_bytes(st) == 0
+    assert state_saved_state_bytes(st) == 0
+    // state_new is the F32 form; reset preserves the precision.
+    let st32 = state_new(c)
+    assert st32.kv_precision == .F32
+    let st2 = state_reset(move st, c)
+    assert st2.kv_precision == .F16 && st2.pos == 0
+    // Mtp default: an F32 attention layer with window 0.
+    let m = mtp_default()
+    assert m.pos == 0
+    match m.kv {
+        .Attn { k, window, .. } => assert window == 0 && k.precision == .F32,
+        .Recurrent { .. } => assert false,
+    }
+    assert cpu_kv_precision_name(.F32) == "f32"
+    assert cpu_kv_precision_name(.F16) == "f16"
+}
