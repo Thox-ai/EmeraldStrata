@@ -1,0 +1,407 @@
+// EmeraldStrata — emerald/src/hy4_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/hy4/mod.rs (127 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 17): the family's CONFIG is
+// ported completely. HY4_ARCH ("hy_v4_flash", read
+// from the oracle source), Hy4Config and
+// hy4_config_from_gguf in full:
+//   - block_count counts the MTP draft blocks at the
+//     end: n_layer = n_blocks - nextn_predict_layers
+//     (default 0), with the oracle's ensure that
+//     nextn is below block_count and its message;
+//   - the per-layer arrays (head_count,
+//     sliding_window_pattern, swiglu_clamp_exp) must
+//     cover every block, then truncate to n_layer;
+//   - the variant ensures: hyper_connection.count ==
+//     4, expert_gating_func == 2, expert_shared_count
+//     == 1, attention.head_count_kv == 1 ("unsupported
+//     Hy4 variant");
+//   - the Engram block when ple.layers exists, over
+//     the deepseek port's DsEngramConfig (the oracle
+//     likewise reuses crate::deepseek::EngramConfig):
+//     the length consistency ensure, the token_map
+//     read accepting u64 or i32 entries (the oracle's
+//     as_u64-then-I32 fallback, in that order), and
+//     the pad-token ensure (pad mapped and >= 0);
+//   - the sparse indexer: only with
+//     attention.indexer.top_k present; kpool >= 2 and
+//     top_k / kpool >= 2, only the tail-selecting
+//     indexer, and idx_top = top_k / kpool - 1 (one
+//     group of the budget is the open tail group);
+//   - n_ctx: the trained context_length through
+//     hy4_ctx_limit (crate::ctx_limit over a supplied
+//     global override), 32768 when the file does not
+//     say; n_vocab from token_embd.weight;
+//   - hy4_engram_index (the layer's position in the
+//     Engram layer list).
+// The oracle file has no Rust tests; the tests below
+// are the port's own over a synthetic GGUF.
+//
+// Declared differences: the oracle's n_ctx reads the
+// process-global CTX atomic; here the global override
+// is a caller-supplied parameter of
+// hy4_config_from_gguf_with_ctx. anyhow::Result
+// becomes fails { Hy4Error } with the oracle's
+// message text carried in Msg; a missing or mistyped
+// required key fails with the key name, as the
+// oracle's with_context does. The oracle's two
+// length ensures format their counts into the
+// message; those two messages are carried verbatim
+// as templates with the counts substituted.
+
+namespace emeraldstrata
+
+pub enum Hy4Error {
+    Msg { msg: str },
+}
+
+// GGUF architecture of Hy4-flash / Hy4.1-flash.
+pub const HY4_ARCH: str = "hy_v4_flash"
+
+@derive(Show)
+pub struct Hy4Config {
+    pub n_layer: u64,
+    pub n_ctx: u64,
+    pub n_embd: u64,
+    pub n_vocab: u64,
+    pub n_head: Vec<u64>,
+    pub swa: Vec<bool>,
+    pub n_swa: u64,
+    pub key_len: u64,
+    pub val_len: u64,
+    pub kv_rank: u64,
+    pub n_rot: u64,
+    pub rope_base: f32,
+    pub rope_base_swa: f32,
+    pub eps: f32,
+    pub hc_eps: f32,
+    pub hc_mag: f32,
+    pub n_expert: u64,
+    pub n_used: u64,
+    pub exp_scale: f32,
+    pub exp_norm: bool,
+    pub clamp_exp: Vec<f32>,
+    pub n_dense: u64,
+    pub engram: Option<DsEngramConfig>,
+    pub kpool: u64,
+    pub idx_top: u64,
+}
+
+priv fn hy4_key(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(HY4_ARCH.clone())
+    parts.push(".")
+    parts.push(s.clone())
+    std.text.join(parts, "")
+}
+
+priv fn hy4_u(g: Gguf, s: str) -> u64 fails { Hy4Error } {
+    let key = hy4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn hy4_f(g: Gguf, s: str) -> f32 fails { Hy4Error } {
+    let key = hy4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn hy4_u_or(g: Gguf, s: str, def: u64) -> u64 {
+    if g.meta.lookup(hy4_key(s)) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { def }
+    } else { def }
+}
+
+priv fn hy4_arr_u(g: Gguf, s: str) -> Vec<u64> fails { Hy4Error } {
+    let key = hy4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<u64> = Vec.new()
+            for x in a {
+                if x.as_u64() is .Some(n) { out.push(n) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn hy4_arr_f(g: Gguf, s: str) -> Vec<f32> fails { Hy4Error } {
+    let key = hy4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<f32> = Vec.new()
+            for x in a {
+                if x.as_f32() is .Some(n) { out.push(n) } else { fail .Msg { msg: "swiglu_clamp_exp" } }
+            }
+            out
+        } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+// crate::ctx_limit: the global override when set,
+// else the trained value.
+pub fn hy4_ctx_limit(global_override: u64, trained: u64) -> u64 {
+    if global_override != 0 { global_override } else { trained }
+}
+
+pub fn hy4_config_from_gguf(g: Gguf) -> Hy4Config fails { Hy4Error } {
+    hy4_config_from_gguf_with_ctx(g, 0)?
+}
+
+pub fn hy4_config_from_gguf_with_ctx(g: Gguf, ctx_global: u64) -> Hy4Config fails { Hy4Error } {
+    let n_blocks = hy4_u(g, "block_count")?
+    let n_nextn = hy4_u_or(g, "nextn_predict_layers", 0)
+    if !(n_nextn < n_blocks) {
+        fail .Msg { msg: "nextn_predict_layers ${std.text.show(n_nextn)} is not below block_count ${std.text.show(n_blocks)}" }
+    }
+    let n_layer = n_blocks - n_nextn
+    let n_head_all = hy4_arr_u(g, "attention.head_count")?
+    let swa_raw = hy4_arr_u(g, "attention.sliding_window_pattern")?
+    let clamp_all = hy4_arr_f(g, "swiglu_clamp_exp")?
+    if !(n_head_all.len() == n_blocks && swa_raw.len() == n_blocks && clamp_all.len() == n_blocks) {
+        fail .Msg { msg: "per-layer metadata does not cover ${std.text.show(n_blocks)} blocks" }
+    }
+    let n_head: Vec<u64> = Vec.new()
+    let swa: Vec<bool> = Vec.new()
+    let clamp_exp: Vec<f32> = Vec.new()
+    for i in 0..n_layer {
+        n_head.push(n_head_all[i])
+        swa.push(swa_raw[i] != 0)
+        clamp_exp.push(clamp_all[i])
+    }
+    if hy4_u(g, "hyper_connection.count")? != 4 {
+        fail .Msg { msg: "only 4 hyper-connection streams are supported" }
+    }
+    if !(hy4_u(g, "expert_gating_func")? == 2 && hy4_u(g, "expert_shared_count")? == 1 && hy4_u(g, "attention.head_count_kv")? == 1) {
+        fail .Msg { msg: "unsupported Hy4 variant" }
+    }
+    let engram: Option<DsEngramConfig> = if g.meta.contains(hy4_key("ple.layers")) {
+        let layers = hy4_arr_u(g, "ple.layers")?
+        let ngram = hy4_u(g, "ple.ngram_size")?
+        let hpn = hy4_u(g, "ple.heads_per_ngram")?
+        let n_cols = (ngram - 1) * hpn
+        let mult = hy4_arr_u(g, "ple.layer_multipliers")?
+        let offsets = hy4_arr_u(g, "ple.head_offsets")?
+        let primes = hy4_arr_u(g, "ple.head_vocab_sizes")?
+        if !(mult.len() == layers.len() * ngram && offsets.len() == layers.len() * n_cols && primes.len() == offsets.len()) {
+            fail .Msg { msg: "engram metadata is inconsistent" }
+        }
+        let tm_key = hy4_key("engram.token_map")
+        let token_map: Vec<i32> = Vec.new()
+        if g.meta.lookup(tm_key.clone()) is .Some(v) {
+            if v.as_arr() is .Some(a) {
+                for x in a {
+                    if x.as_u64() is .Some(n) { token_map.push(n.to_i32()) } else {
+                        match x {
+                            .I32(i) => token_map.push(i),
+                            _ => fail .Msg { msg: "token_map" },
+                        }
+                    }
+                }
+            } else { fail .Msg { msg: "engram.token_map" } }
+        } else { fail .Msg { msg: tm_key } }
+        let pad_id = hy4_u(g, "engram.pad_token_id")?
+        if !(pad_id < token_map.len() && token_map[pad_id] >= 0) {
+            fail .Msg { msg: "engram pad token is not mapped" }
+        }
+        .Some(DsEngramConfig { layers: layers, ngram: ngram, heads_per_ngram: hpn,
+            head_dim: hy4_u(g, "embedding_length_per_layer_input")?,
+            multipliers: mult, offsets: offsets, primes: primes, pad_id: pad_id, token_map: token_map })
+    } else { .None }
+    let kpool = 0u64
+    let idx_top = 0u64
+    if g.meta.contains(hy4_key("attention.indexer.top_k")) {
+        kpool = hy4_u(g, "attention.indexer.kpool")?
+        let top_k = hy4_u(g, "attention.indexer.top_k")?
+        if !(kpool >= 2 && top_k / kpool >= 2) {
+            fail .Msg { msg: "unsupported indexer pool size" }
+        }
+        let tail_ok = if g.meta.lookup(hy4_key("attention.indexer.kpool_select_tail")) is .Some(v) {
+            match v { .Bool(b) => b, _ => false }
+        } else { false }
+        if !tail_ok {
+            fail .Msg { msg: "only the tail-selecting indexer is supported" }
+        }
+        idx_top = top_k / kpool - 1
+    }
+    let trained = if g.meta.lookup(hy4_key("context_length")) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { 32768 }
+    } else { 32768 }
+    let n_vocab = if g.tensors.lookup("token_embd.weight") is .Some(t) {
+        if t.dims.len() >= 2 { t.dims[1] } else { fail .Msg { msg: "missing token_embd.weight" } }
+    } else {
+        fail .Msg { msg: "missing token_embd.weight" }
+    }
+    Hy4Config {
+        n_layer: n_layer,
+        n_ctx: hy4_ctx_limit(ctx_global, trained),
+        n_embd: hy4_u(g, "embedding_length")?,
+        n_vocab: n_vocab,
+        n_head: n_head,
+        swa: swa,
+        n_swa: hy4_u(g, "attention.sliding_window")?,
+        key_len: hy4_u(g, "attention.key_length_mla")?,
+        val_len: hy4_u(g, "attention.value_length_mla")?,
+        kv_rank: hy4_u(g, "attention.kv_lora_rank")?,
+        n_rot: hy4_u(g, "rope.dimension_count")?,
+        rope_base: hy4_f(g, "rope.freq_base")?,
+        rope_base_swa: hy4_f(g, "rope.freq_base_swa")?,
+        eps: hy4_f(g, "attention.layer_norm_rms_epsilon")?,
+        hc_eps: hy4_f(g, "hyper_connection.epsilon")?,
+        hc_mag: hy4_f(g, "hyper_connection.magnitude")?,
+        n_expert: hy4_u(g, "expert_count")?,
+        n_used: hy4_u(g, "expert_used_count")?,
+        exp_scale: hy4_f(g, "expert_weights_scale")?,
+        exp_norm: hy4_u(g, "expert_weights_norm")? != 0,
+        clamp_exp: clamp_exp,
+        n_dense: hy4_u(g, "leading_dense_block_count")?,
+        engram: engram,
+        kpool: kpool,
+        idx_top: idx_top,
+    }
+}
+
+// The layer's position in the Engram layer list.
+pub fn hy4_engram_index(c: Hy4Config, il: u64) -> Option<u64> {
+    if c.engram is .Some(e) {
+        for i in 0..e.layers.len() { if e.layers[i] == il { return .Some(i) } }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the port's own (the oracle file has none)
+// over a synthetic GGUF.
+// ---------------------------------------------------------------------------
+
+priv fn hy4_test_gguf(nextn: u64, with_engram: bool, with_indexer: bool) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str(HY4_ARCH))
+    meta.insert(hy4_key("block_count"), .U32(5))
+    if nextn > 0 { meta.insert(hy4_key("nextn_predict_layers"), .U32(nextn.to_u32())) }
+    meta.insert(hy4_key("embedding_length"), .U32(16))
+    meta.insert(hy4_key("context_length"), .U32(8192))
+    let heads: Vec<Value> = Vec.new()
+    for x in [32u64, 64, 32, 64, 32] { heads.push(.U32(x.to_u32())) }
+    meta.insert(hy4_key("attention.head_count"), .Arr(heads))
+    let pat: Vec<Value> = Vec.new()
+    for x in [0u64, 1, 0, 1, 0] { pat.push(.U32(x.to_u32())) }
+    meta.insert(hy4_key("attention.sliding_window_pattern"), .Arr(pat))
+    let clamp: Vec<Value> = Vec.new()
+    for _ in 0..5 { clamp.push(.F32(1.5)) }
+    meta.insert(hy4_key("swiglu_clamp_exp"), .Arr(clamp))
+    meta.insert(hy4_key("attention.sliding_window"), .U32(1024))
+    meta.insert(hy4_key("attention.key_length_mla"), .U32(192))
+    meta.insert(hy4_key("attention.value_length_mla"), .U32(128))
+    meta.insert(hy4_key("attention.kv_lora_rank"), .U32(512))
+    meta.insert(hy4_key("rope.dimension_count"), .U32(64))
+    meta.insert(hy4_key("rope.freq_base"), .F32(10000.0))
+    meta.insert(hy4_key("rope.freq_base_swa"), .F32(1000.0))
+    meta.insert(hy4_key("attention.layer_norm_rms_epsilon"), .F32(0.000001))
+    meta.insert(hy4_key("hyper_connection.count"), .U32(4))
+    meta.insert(hy4_key("hyper_connection.epsilon"), .F32(0.0001))
+    meta.insert(hy4_key("hyper_connection.magnitude"), .F32(1.0))
+    meta.insert(hy4_key("expert_count"), .U32(64))
+    meta.insert(hy4_key("expert_used_count"), .U32(6))
+    meta.insert(hy4_key("expert_weights_scale"), .F32(1.0))
+    meta.insert(hy4_key("expert_weights_norm"), .U32(1))
+    meta.insert(hy4_key("expert_gating_func"), .U32(2))
+    meta.insert(hy4_key("expert_shared_count"), .U32(1))
+    meta.insert(hy4_key("attention.head_count_kv"), .U32(1))
+    meta.insert(hy4_key("leading_dense_block_count"), .U32(1))
+    if with_engram {
+        let layers: Vec<Value> = Vec.new()
+        layers.push(.U32(1))
+        meta.insert(hy4_key("ple.layers"), .Arr(layers))
+        meta.insert(hy4_key("ple.ngram_size"), .U32(2))
+        meta.insert(hy4_key("ple.heads_per_ngram"), .U32(2))
+        let mult: Vec<Value> = Vec.new()
+        for x in [3u64, 5] { mult.push(.U32(x.to_u32())) }
+        meta.insert(hy4_key("ple.layer_multipliers"), .Arr(mult))
+        let off: Vec<Value> = Vec.new()
+        for x in [0u64, 7] { off.push(.U32(x.to_u32())) }
+        meta.insert(hy4_key("ple.head_offsets"), .Arr(off))
+        let pr: Vec<Value> = Vec.new()
+        for x in [101u64, 103] { pr.push(.U32(x.to_u32())) }
+        meta.insert(hy4_key("ple.head_vocab_sizes"), .Arr(pr))
+        let tm: Vec<Value> = Vec.new()
+        tm.push(.U32(0))
+        tm.push(.I32(-1))
+        tm.push(.U32(2))
+        meta.insert(hy4_key("engram.token_map"), .Arr(tm))
+        meta.insert(hy4_key("engram.pad_token_id"), .U32(0))
+        meta.insert(hy4_key("embedding_length_per_layer_input"), .U32(32))
+    }
+    if with_indexer {
+        meta.insert(hy4_key("attention.indexer.top_k"), .U32(16))
+        meta.insert(hy4_key("attention.indexer.kpool"), .U32(4))
+        meta.insert(hy4_key("attention.indexer.kpool_select_tail"), .Bool(true))
+    }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [16, 500], ty: 0, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+test "hy4 config derives blocks and layers" {
+    let c = hy4_config_from_gguf(hy4_test_gguf(1, false, false))?
+    // 5 blocks, 1 MTP block: 4 layers; arrays truncate.
+    assert c.n_layer == 4 && c.n_ctx == 8192 && c.n_vocab == 500
+    assert c.n_head == [32, 64, 32, 64]
+    assert c.swa == [false, true, false, true]
+    assert c.clamp_exp.len() == 4 && c.clamp_exp[0] == 1.5
+    assert c.key_len == 192 && c.val_len == 128 && c.kv_rank == 512 && c.n_rot == 64
+    assert c.n_expert == 64 && c.n_used == 6 && c.exp_norm && c.n_dense == 1
+    assert c.engram is .None && c.kpool == 0 && c.idx_top == 0
+    assert hy4_ctx_limit(0, 8192) == 8192 && hy4_ctx_limit(2048, 8192) == 2048
+    let c2 = hy4_config_from_gguf_with_ctx(hy4_test_gguf(0, false, false), 1024)?
+    assert c2.n_layer == 5 && c2.n_ctx == 1024
+}
+
+test "hy4 config engram and indexer" {
+    let c = hy4_config_from_gguf(hy4_test_gguf(1, true, true))?
+    assert c.kpool == 4 && c.idx_top == 3
+    if c.engram is .Some(e) {
+        assert e.layers == [1] && e.ngram == 2 && e.heads_per_ngram == 2 && e.head_dim == 32
+        assert e.multipliers == [3, 5] && e.offsets == [0, 7] && e.primes == [101, 103]
+        // The I32 entry rides through as -1.
+        assert e.token_map == [0, -1, 2] && e.pad_id == 0
+        assert hy4_engram_index(c, 1) == .Some(0)
+        assert hy4_engram_index(c, 2) is .None
+    } else { assert false }
+}
+
+test "hy4 config rejects bad files" {
+    // nextn not below block_count.
+    let bad = try { hy4_config_from_gguf(hy4_test_gguf(5, false, false))?; false } catch { _ => true }
+    assert bad
+    // Wrong hyper-connection count.
+    let g = hy4_test_gguf(0, false, false)
+    g.meta.insert(hy4_key("hyper_connection.count"), .U32(2))
+    let bad2 = try { hy4_config_from_gguf(g)?; false } catch { _ => true }
+    assert bad2
+    // Indexer without the tail-select flag.
+    let g2 = hy4_test_gguf(0, false, true)
+    g2.meta.insert(hy4_key("attention.indexer.kpool_select_tail"), .Bool(false))
+    let bad3 = try { hy4_config_from_gguf(g2)?; false } catch { _ => true }
+    assert bad3
+    // Pad token mapped to -1.
+    let g3 = hy4_test_gguf(0, true, false)
+    g3.meta.insert(hy4_key("engram.pad_token_id"), .U32(1))
+    let bad4 = try { hy4_config_from_gguf(g3)?; false } catch { _ => true }
+    assert bad4
+}
