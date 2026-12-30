@@ -1,0 +1,399 @@
+// EmeraldStrata — emerald/src/cascade_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/cascade/mod.rs (412 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 22): CONFIG + the pure cores are
+// ported —
+//   - CASCADE_ARCH ("nemotron_h_moe", read from the oracle
+//     source) and the fixed geometry constants.
+//   - cascade_config_from_gguf in full: the arch check,
+//     the sixteen-entry fixed-shape table with the
+//     oracle's per-key error string, the normalized-
+//     routing gate, the RMS epsilon / expert scale reads
+//     with their context messages, and the closing
+//     vocab/eps/scale validation. n_ctx goes through
+//     cascade_ctx_limit (crate::ctx_limit over a supplied
+//     --ctx global override).
+//   - cascade_scan: the Mamba recurrent scan (the decayed
+//     state update and the eight-lane partial sums, in the
+//     oracle's order), returning the updated state (the
+//     oracle mutates it in place).
+//   - cascade_route: the MoE router — sigmoid scores, the
+//     correction bias changes selection only, the mixture
+//     weights are the selected scores normalised and
+//     scaled (ops::top_k's rank: descending total order,
+//     ties to the lower index; the sum floored at 1e-4).
+//   - Cascade::new's pure decision surface:
+//     cascade_layer_arrays (the per-layer head_count_kv /
+//     feed_forward_length reads with their length checks)
+//     and cascade_block_kind (the (kv, ff) pair to mixer
+//     kind, with the oracle's bail message).
+//   The oracle's two tests are ported VERBATIM
+//   (router_bias_selects_without_changing_weights,
+//   recurrent_scan_keeps_the_decayed_state); the config
+//   and block-kind tests are the port's own over in-memory
+//   fixtures.
+//
+// Declared differences (honest, not silent):
+//   - anyhow::Result becomes `fails { CascadeError }` with
+//     the oracle's message text carried in Msg; a missing
+//     key fails with the key name (the config ports'
+//     convention), a mistyped integer with the oracle's
+//     "expected integer" context.
+//   - cascade_top_k full-sorts where ops::top_k uses
+//     select_nth + sort; the rank is a total order, so the
+//     result is identical (the ops port's own note).
+//   - eps / scale are private fields in the oracle's
+//     Config; the port carries them as plain fields.
+//
+// NOT PORTED (declared): Cascade::new's Mat construction
+// (deepseek::mat loading and its tensor shape checks run
+// with it), Mamba::step / Attention::step / Moe::step and
+// Cascade::prefill / step / reset (Mat matvecs, rayon,
+// expert prefetch and device residency), and relu2 (a
+// Mat-bound helper). No device execution is claimed.
+
+namespace emeraldstrata
+
+pub enum CascadeError {
+    Msg { msg: str },
+}
+
+// GGUF architecture of Nemotron Labs Cascade 3 30B-A3B.
+pub const CASCADE_ARCH: str = "nemotron_h_moe"
+pub const CASCADE_WIDTH: u64 = 2688
+pub const CASCADE_INNER: u64 = 4096
+pub const CASCADE_HEADS: u64 = 64
+pub const CASCADE_GROUPS: u64 = 8
+pub const CASCADE_STATE: u64 = 128
+pub const CASCADE_CHANNELS: u64 = 6144
+pub const CASCADE_EXPERTS: u64 = 128
+pub const CASCADE_USED: u64 = 6
+pub const CASCADE_HD: u64 = 128
+pub const CASCADE_KV: u64 = 256
+
+@derive(Show)
+pub struct CascadeConfig {
+    pub n_ctx: u64,
+    pub n_layer: u64,
+    pub n_expert: u64,
+    pub vocab: u64,
+    pub eps: f32,
+    pub scale: f32,
+}
+
+pub enum CascadeBlockKind {
+    Recurrent,
+    Attention,
+    Experts,
+}
+
+// crate::ctx_limit: the --ctx global when set, else the
+// trained context.
+pub fn cascade_ctx_limit(global_override: u64, trained: u64) -> u64 {
+    if global_override == 0 { trained } else { global_override }
+}
+
+priv fn cascade_key(s: str) -> str {
+    "${CASCADE_ARCH}.${s}"
+}
+
+priv fn cascade_u(g: Gguf, s: str) -> u64 fails { CascadeError } {
+    let key = cascade_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: "expected integer" } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+// A float read whose absence the oracle reports with a
+// context message ("missing RMS epsilon" / "missing
+// expert scale").
+priv fn cascade_f_ctx(g: Gguf, s: str, ctx: str) -> f32 fails { CascadeError } {
+    let key = cascade_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: ctx.clone() } }
+    } else {
+        fail .Msg { msg: ctx.clone() }
+    }
+}
+
+pub fn cascade_config_from_gguf(g: Gguf, ctx_global: u64) -> CascadeConfig fails { CascadeError } {
+    if g.meta.lookup("general.architecture") is .Some(v) {
+        if v.as_str() is .Some(a) {
+            if a != CASCADE_ARCH { fail .Msg { msg: "expected ${CASCADE_ARCH}" } }
+        } else { fail .Msg { msg: "general.architecture" } }
+    } else {
+        fail .Msg { msg: "general.architecture" }
+    }
+    let table: Vec<(str, u64)> = Vec.new()
+    table.push(("block_count", 52))
+    table.push(("embedding_length", CASCADE_WIDTH))
+    table.push(("attention.head_count", 32))
+    table.push(("attention.key_length", CASCADE_HD))
+    table.push(("attention.value_length", CASCADE_HD))
+    table.push(("ssm.conv_kernel", 4))
+    table.push(("ssm.state_size", CASCADE_STATE))
+    table.push(("ssm.group_count", CASCADE_GROUPS))
+    table.push(("ssm.inner_size", CASCADE_INNER))
+    table.push(("ssm.time_step_rank", CASCADE_HEADS))
+    table.push(("expert_count", CASCADE_EXPERTS))
+    table.push(("expert_used_count", CASCADE_USED))
+    table.push(("expert_shared_count", 1))
+    table.push(("expert_group_count", 1))
+    table.push(("expert_feed_forward_length", 1856))
+    table.push(("expert_shared_feed_forward_length", 3712))
+    for (k, n) in table {
+        if cascade_u(g, k)? != n {
+            fail .Msg { msg: "unsupported ${CASCADE_ARCH}.${k}, expected ${n} for Cascade 3 30B" }
+        }
+    }
+    let norm_key = cascade_key("expert_weights_norm")
+    let norm_ok = if g.meta.lookup(norm_key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n == 1 } else { false }
+    } else {
+        fail .Msg { msg: norm_key }
+    }
+    if !norm_ok { fail .Msg { msg: "expected normalized routing" } }
+    let eps = cascade_f_ctx(g, "attention.layer_norm_rms_epsilon", "missing RMS epsilon")?
+    let scale = cascade_f_ctx(g, "expert_weights_scale", "missing expert scale")?
+    let vocab = cascade_u(g, "vocab_size")?
+    if !(vocab == 131072 && eps > 0.0 && std.f32.is_finite(scale)) {
+        fail .Msg { msg: "invalid Cascade configuration" }
+    }
+    CascadeConfig {
+        n_ctx: cascade_ctx_limit(ctx_global, cascade_u(g, "context_length")?),
+        n_layer: cascade_u(g, "block_count")?,
+        n_expert: CASCADE_EXPERTS,
+        vocab: vocab,
+        eps: eps,
+        scale: scale,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cascade::new's pure decision surface.
+// ---------------------------------------------------------------------------
+
+// The per-layer arrays of Cascade::new: each element's
+// as_u64 as an Option, as the oracle's match reads them.
+pub fn cascade_layer_arrays(g: Gguf, n_layer: u64) -> (Vec<Option<u64>>, Vec<Option<u64>>) fails { CascadeError } {
+    (cascade_layer_array(g, "attention.head_count_kv", n_layer)?, cascade_layer_array(g, "feed_forward_length", n_layer)?)
+}
+
+priv fn cascade_layer_array(g: Gguf, s: str, n_layer: u64) -> Vec<Option<u64>> fails { CascadeError } {
+    let key = cascade_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            if a.len() != n_layer { fail .Msg { msg: "bad ${s} length" } }
+            let out: Vec<Option<u64>> = Vec.new()
+            for x in a { out.push(x.as_u64()) }
+            out
+        } else { fail .Msg { msg: "missing layer array" } }
+    } else {
+        fail .Msg { msg: "missing layer array" }
+    }
+}
+
+// The mixer kind of one block from its (head_count_kv,
+// feed_forward_length) pair.
+pub fn cascade_block_kind(kv: Option<u64>, ff: Option<u64>, layer: u64) -> CascadeBlockKind fails { CascadeError } {
+    let a = kv ?? std.u64.MAX
+    let b = ff ?? std.u64.MAX
+    if a == 0 && b == 0 { return .Recurrent }
+    if a == 2 && b == 0 { return .Attention }
+    if a == 0 && b == 1856 { return .Experts }
+    fail .Msg { msg: "unsupported Cascade block ${layer}" }
+}
+
+// ---------------------------------------------------------------------------
+// The pure cores: scan and route.
+// ---------------------------------------------------------------------------
+
+// The Mamba scan of one state row: state[i] decays and
+// takes b[i] * input; the result is the c-weighted sum,
+// accumulated in eight lanes in index order. Returns the
+// sum and the updated state.
+pub fn cascade_scan(state: Vec<f32>, b: Vec<f32>, c: Vec<f32>, decay: f32, input: f32) -> (f32, Vec<f32>) {
+    let st = state.clone()
+    let sum: Vec<f32> = Vec.filled(8, 0.0)
+    for i in 0..CASCADE_STATE {
+        st[i] = st[i] * decay + b[i] * input
+        let lane = i % 8
+        sum[lane] = sum[lane] + st[i] * c[i]
+    }
+    let total = 0.0
+    for x in sum { total = total + x }
+    (total, st)
+}
+
+pub fn cascade_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+// Rust f32::total_cmp as an order-preserving u64 key
+// (the ops port's construction).
+priv fn cascade_total_order_key(x: f32) -> u64 {
+    let bits = std.f32.to_bits(x)
+    if bits >= 2147483648 { (4294967295 - bits).to_u64() } else { (bits + 2147483648).to_u64() }
+}
+
+// ops::top_k: indices of the `k` largest values,
+// descending total order, ties to the lower index.
+pub fn cascade_top_k(p: Vec<f32>, k: u64) -> Vec<u64> {
+    if k == 0 { return Vec.new() }
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..p.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering =>
+        let ka = cascade_total_order_key(p[a])
+        let kb = cascade_total_order_key(p[b])
+        if kb != ka { if ka > kb { .Less } else { .Greater } } else if a != b { if a < b { .Less } else { .Greater } } else { .Equal } })
+    let take = if k < idx.len() { k } else { idx.len() }
+    idx.slice(0, take)
+}
+
+// The MoE router: correction bias changes selection
+// only, not the mixture weights.
+pub fn cascade_route(logits: Vec<f32>, bias: Vec<f32>, scale: f32) -> Vec<(u64, f32)> {
+    let scores: Vec<f32> = Vec.new()
+    for x in logits { scores.push(cascade_sigmoid(x)) }
+    let corrected: Vec<f32> = Vec.new()
+    for i in 0..logits.len() { corrected.push(scores[i] + bias[i]) }
+    let ids = cascade_top_k(corrected, CASCADE_USED)
+    let sum0 = 0.0
+    for i in ids { sum0 = sum0 + scores[i] }
+    let sum = std.f32.max(sum0, 0.0001)
+    let out: Vec<(u64, f32)> = Vec.new()
+    for i in ids { out.push((i, scores[i] / sum * scale)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's two tests VERBATIM, plus the
+// port's own config / block-kind tests.
+// ---------------------------------------------------------------------------
+
+test "cascade router bias selects without changing weights" {
+    let logits: Vec<f32> = Vec.filled(128, 0.0)
+    logits[7] = std.f32.ln(3.0)
+    let bias: Vec<f32> = Vec.filled(128, 0.0)
+    bias[8] = 1.0
+    let selected = cascade_route(logits, bias, 2.5)
+    let want: Vec<u64> = Vec.new()
+    want.push(8)
+    want.push(7)
+    want.push(0)
+    want.push(1)
+    want.push(2)
+    want.push(3)
+    assert selected.len() == want.len()
+    for i in 0..want.len() { assert selected[i].0 == want[i] }
+    assert std.f32.abs(selected[1].1 / selected[0].1 - 1.5) < 0.000001
+    let total = 0.0
+    for p in selected { total = total + p.1 }
+    assert std.f32.abs(total - 2.5) < 0.000001
+}
+
+test "cascade recurrent scan keeps the decayed state" {
+    let state0: Vec<f32> = Vec.filled(128, 0.0)
+    let b: Vec<f32> = Vec.filled(128, 0.0)
+    b[0] = 1.0
+    b[127] = -2.0
+    let c: Vec<f32> = Vec.filled(128, 0.0)
+    c[0] = 4.0
+    c[127] = 1.0
+    let (r1, state1) = cascade_scan(state0, b.clone(), c.clone(), 0.5, 3.0)
+    assert r1 == 6.0
+    let (r2, state2) = cascade_scan(state1, b, c, 0.5, 1.0)
+    assert r2 == 5.0
+    assert state2[127] == -5.0
+}
+
+priv fn cascade_test_gguf() -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("nemotron_h_moe"))
+    meta.insert(cascade_key("block_count"), .U32(52))
+    meta.insert(cascade_key("embedding_length"), .U32(2688))
+    meta.insert(cascade_key("attention.head_count"), .U32(32))
+    meta.insert(cascade_key("attention.key_length"), .U32(128))
+    meta.insert(cascade_key("attention.value_length"), .U32(128))
+    meta.insert(cascade_key("ssm.conv_kernel"), .U32(4))
+    meta.insert(cascade_key("ssm.state_size"), .U32(128))
+    meta.insert(cascade_key("ssm.group_count"), .U32(8))
+    meta.insert(cascade_key("ssm.inner_size"), .U32(4096))
+    meta.insert(cascade_key("ssm.time_step_rank"), .U32(64))
+    meta.insert(cascade_key("expert_count"), .U32(128))
+    meta.insert(cascade_key("expert_used_count"), .U32(6))
+    meta.insert(cascade_key("expert_shared_count"), .U32(1))
+    meta.insert(cascade_key("expert_group_count"), .U32(1))
+    meta.insert(cascade_key("expert_feed_forward_length"), .U32(1856))
+    meta.insert(cascade_key("expert_shared_feed_forward_length"), .U32(3712))
+    meta.insert(cascade_key("expert_weights_norm"), .U32(1))
+    meta.insert(cascade_key("attention.layer_norm_rms_epsilon"), .F32(0.000001))
+    meta.insert(cascade_key("expert_weights_scale"), .F32(1.0))
+    meta.insert(cascade_key("vocab_size"), .U32(131072))
+    meta.insert(cascade_key("context_length"), .U32(8192))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+priv fn cascade_err(g: Gguf) -> str {
+    try { cascade_config_from_gguf(g, 0)?; "" } catch { CascadeError.Msg { msg } => msg }
+}
+
+test "cascade config derives the fixed shape" {
+    let c = cascade_config_from_gguf(cascade_test_gguf(), 0)?
+    assert c.n_layer == 52 && c.n_expert == 128 && c.vocab == 131072
+    assert c.n_ctx == 8192
+    assert c.eps == 0.000001 && c.scale == 1.0
+    let c2 = cascade_config_from_gguf(cascade_test_gguf(), 2048)?
+    assert c2.n_ctx == 2048
+}
+
+test "cascade config rejects bad files" {
+    assert cascade_err(cascade_test_gguf()) == ""
+    let g = cascade_test_gguf()
+    g.meta.insert("general.architecture", .Str("other"))
+    assert cascade_err(g) == "expected nemotron_h_moe"
+    let g2 = cascade_test_gguf()
+    g2.meta.insert(cascade_key("block_count"), .U32(51))
+    assert cascade_err(g2) == "unsupported nemotron_h_moe.block_count, expected 52 for Cascade 3 30B"
+    let g3 = cascade_test_gguf()
+    g3.meta.insert(cascade_key("expert_weights_norm"), .U32(0))
+    assert cascade_err(g3) == "expected normalized routing"
+    let g4 = cascade_test_gguf()
+    g4.meta.insert(cascade_key("vocab_size"), .U32(100))
+    assert cascade_err(g4) == "invalid Cascade configuration"
+}
+
+test "cascade block kinds and layer arrays" {
+    let bk0 = cascade_block_kind(.Some(0), .Some(0), 0)?
+    assert bk0 is .Recurrent
+    let bk1 = cascade_block_kind(.Some(2), .Some(0), 1)?
+    assert bk1 is .Attention
+    let bk2 = cascade_block_kind(.Some(0), .Some(1856), 2)?
+    assert bk2 is .Experts
+    let bad = try { cascade_block_kind(.Some(1), .Some(0), 5)?; "" } catch { CascadeError.Msg { msg } => msg }
+    assert bad == "unsupported Cascade block 5"
+    let g = cascade_test_gguf()
+    let kv: Vec<Value> = Vec.new()
+    kv.push(.U32(0))
+    kv.push(.U32(2))
+    let ff: Vec<Value> = Vec.new()
+    ff.push(.U32(0))
+    ff.push(.U32(0))
+    g.meta.insert(cascade_key("attention.head_count_kv"), .Arr(kv))
+    g.meta.insert(cascade_key("feed_forward_length"), .Arr(ff))
+    let (kvs, ffs) = cascade_layer_arrays(g, 2)?
+    assert kvs.len() == 2
+    if kvs[0] is .Some(n) { assert n == 0 } else { assert false }
+    if kvs[1] is .Some(n) { assert n == 2 } else { assert false }
+    if ffs[0] is .Some(n) { assert n == 0 } else { assert false }
+    if ffs[1] is .Some(n) { assert n == 0 } else { assert false }
+    let bk3 = cascade_block_kind(kvs[0], ffs[0], 0)?
+    assert bk3 is .Recurrent
+    let bk4 = cascade_block_kind(kvs[1], ffs[1], 1)?
+    assert bk4 is .Attention
+}

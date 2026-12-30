@@ -1,0 +1,241 @@
+// EmeraldStrata — emerald/src/cascade_chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/cascade/chat.rs (208 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 22): the PURE SURFACE is ported —
+//   - cascade_template_source: the chat template text
+//     read from the GGUF (the Jinja construction itself
+//     is NOT PORTED, below).
+//   - cascade_begin: begin's decision — the too-long
+//     gate with serve::too_long's exact message, and the
+//     cache rule (a prompt that does not strictly extend
+//     the cached tokens resets; the keep count is the
+//     cached length when it extends, else 0).
+//   - cascade_serve_think: serve's think resolution
+//     (request flag, else the default; a "none"/"off"
+//     reasoning effort turns it off).
+//   - cascade_text_only: serve's text-only gate with its
+//     exact message.
+//   - cascade_finish: the finish-reason decision over
+//     supplied flags.
+//   - cascade_piece: decode's byte-assembly decision —
+//     the accumulated token bytes are Ready when they are
+//     valid UTF-8, Wait when they end in an incomplete
+//     sequence (std::str::from_utf8's error_len None
+//     case), and Lossy otherwise (the oracle emits
+//     from_utf8_lossy). The lossy text is std's
+//     from_utf8_lossy; the maximal-subsequence spelling
+//     of the replacement can differ from Rust's in edge
+//     cases, declared.
+//   The oracle file has no Rust tests; the tests below
+//   are the port's own, with expectations from the source
+//   text (the serve::too_long format string is transcribed
+//   from src/serve.rs).
+//
+// NOT PORTED (declared): template() (the chat::Jinja
+// engine is not ported — the mellum Template/Jinja
+// precedent), decode's loop and the generate / chat /
+// serve bodies (Cascade execution, the tokenizer, the
+// grammar Constraint — decode takes it as a limit; its
+// install point is recorded here), gpu_defaults
+// (re-exported from deepseek::chat in the oracle; the
+// device defaults are CUDA-bound), stdin/stdout and the
+// HTTP/SSE server runtime (serve::Own, sse_head,
+// alive_prompt, Hold). No server or device execution is
+// claimed.
+
+namespace emeraldstrata
+
+pub enum CascadeChatError {
+    Msg { msg: str },
+}
+
+// serve::too_long's message, transcribed from
+// src/serve.rs (too_long_for with "raise --ctx").
+pub fn cascade_too_long(prompt: u64, limit: u64) -> str {
+    "prompt is too long: ${prompt} tokens, the limit is ${limit} (the request exceeds the available context size; raise --ctx)"
+}
+
+// The GGUF's chat template source. The Jinja engine the
+// oracle builds from it is NOT PORTED (see the header).
+pub fn cascade_template_source(g: Gguf) -> str fails { CascadeChatError } {
+    if g.meta.lookup("tokenizer.chat_template") is .Some(v) {
+        if v.as_str() is .Some(s) { s.clone() } else { fail .Msg { msg: "missing Cascade chat template" } }
+    } else {
+        fail .Msg { msg: "tokenizer.chat_template" }
+    }
+}
+
+priv fn cascade_starts_with_u32(ids: Vec<u32>, prefix: Vec<u32>) -> bool {
+    if prefix.len() > ids.len() { return false }
+    for i in 0..prefix.len() {
+        if ids[i] != prefix[i] { return false }
+    }
+    true
+}
+
+// begin: (keep, reset). A prompt that is empty or does
+// not fit fails with serve::too_long's message; a prompt
+// that does not strictly extend the cached tokens
+// resets the conversation (keep 0).
+pub fn cascade_begin(toks: Vec<u32>, ids: Vec<u32>, n_ctx: u64) -> (u64, bool) fails { CascadeChatError } {
+    if ids.is_empty() || ids.len() >= n_ctx {
+        fail .Msg { msg: cascade_too_long(ids.len(), n_ctx) }
+    }
+    let reset = ids.len() <= toks.len() || !cascade_starts_with_u32(ids.clone(), toks.clone())
+    (if reset { 0 } else { toks.len() }, reset)
+}
+
+// serve's think flag: the request's, else the default;
+// a "none" / "off" reasoning effort turns it off.
+pub fn cascade_serve_think(think: Option<bool>, default_think: bool, effort: Option<str>) -> bool {
+    let t = think ?? default_think
+    let blocked = if effort is .Some(e) { e == "none" || e == "off" } else { false }
+    t && !blocked
+}
+
+// serve's gate: text only (no tools, no message images).
+pub fn cascade_text_only(tools_empty: bool, any_images: bool) -> bool fails { CascadeChatError } {
+    if tools_empty && !any_images { true } else { fail .Msg { msg: "Cascade currently supports text only" } }
+}
+
+// The finish reason of a served reply.
+pub fn cascade_finish(stopped: bool, held_stopped: bool) -> str {
+    if stopped || held_stopped { "stop" } else { "length" }
+}
+
+pub enum CascadePiece {
+    Ready(str),
+    Lossy(str),
+    Wait,
+}
+
+// decode's piece decision over the accumulated bytes
+// (see the header).
+pub fn cascade_piece(bytes: [u8]) -> CascadePiece {
+    let verdict = cascade_utf8_verdict(bytes)
+    if verdict == 1 { return .Wait }
+    if verdict == 2 { return .Lossy(std.text.from_utf8_lossy(bytes)) }
+    .Ready(std.text.from_utf8_lossy(bytes))
+}
+
+// 0 = valid UTF-8, 1 = ends in an incomplete sequence
+// (everything before it valid), 2 = invalid. Mirrors
+// std::str::from_utf8: overlong forms, surrogates and
+// values past U+10FFFF are invalid, with the second-byte
+// ranges of E0 / ED / F0 / F4 enforced.
+priv fn cascade_utf8_verdict(b: [u8]) -> u64 {
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 {
+            i = i + 1
+            continue
+        }
+        let need = if c >= 194 && c <= 223 { 1u64 } else if c >= 224 && c <= 239 { 2u64 } else if c >= 240 && c <= 244 { 3u64 } else { return 2 }
+        // The second byte's allowed range for this lead.
+        let lo = if c == 224 { 160u8 } else if c == 240 { 144u8 } else { 128u8 }
+        let hi = if c == 237 { 159u8 } else if c == 244 { 143u8 } else { 191u8 }
+        let have = b.len() - i - 1
+        let check = if have < need { have } else { need }
+        for k in 1..check + 1 {
+            let cc = b[i + k]
+            let ok = if k == 1 { cc >= lo && cc <= hi } else { cc >= 128 && cc <= 191 }
+            if !ok { return 2 }
+        }
+        if have < need { return 1 }
+        i = i + need + 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Tests (the port's own; the oracle file has no tests).
+// ---------------------------------------------------------------------------
+
+test "cascade begin keeps, resets and refuses" {
+    let toks: Vec<u32> = Vec.new()
+    toks.push(1)
+    toks.push(2)
+    let ids: Vec<u32> = Vec.new()
+    ids.push(1)
+    ids.push(2)
+    ids.push(3)
+    let (keep, reset) = cascade_begin(toks.clone(), ids, 10)?
+    assert keep == 2 && !reset
+    let other: Vec<u32> = Vec.new()
+    other.push(1)
+    other.push(9)
+    let (keep2, reset2) = cascade_begin(toks.clone(), other, 10)?
+    assert keep2 == 0 && reset2
+    let short: Vec<u32> = Vec.new()
+    short.push(1)
+    let (keep3, reset3) = cascade_begin(toks.clone(), short, 10)?
+    assert keep3 == 0 && reset3
+    let empty: Vec<u32> = Vec.new()
+    let e1 = try { cascade_begin(toks.clone(), empty, 10)?; "" } catch { CascadeChatError.Msg { msg } => msg }
+    assert e1 == "prompt is too long: 0 tokens, the limit is 10 (the request exceeds the available context size; raise --ctx)"
+    let full: Vec<u32> = Vec.new()
+    for i in 0..10u32 { full.push(i) }
+    let e2 = try { cascade_begin(toks, full, 10)?; "" } catch { CascadeChatError.Msg { msg } => msg }
+    assert e2 == "prompt is too long: 10 tokens, the limit is 10 (the request exceeds the available context size; raise --ctx)"
+}
+
+test "cascade serve decisions" {
+    assert cascade_serve_think(.None, true, .None)
+    assert !cascade_serve_think(.Some(false), true, .None)
+    assert cascade_serve_think(.Some(true), false, .None)
+    assert !cascade_serve_think(.None, false, .None)
+    assert !cascade_serve_think(.None, true, .Some("none"))
+    assert !cascade_serve_think(.Some(true), true, .Some("off"))
+    assert cascade_serve_think(.None, true, .Some("high"))
+    assert cascade_finish(true, false) == "stop"
+    assert cascade_finish(false, true) == "stop"
+    assert cascade_finish(false, false) == "length"
+    let only = cascade_text_only(true, false)?
+    assert only
+    let e = try { cascade_text_only(false, false)?; "" } catch { CascadeChatError.Msg { msg } => msg }
+    assert e == "Cascade currently supports text only"
+    let e2 = try { cascade_text_only(true, true)?; "" } catch { CascadeChatError.Msg { msg } => msg }
+    assert e2 == "Cascade currently supports text only"
+}
+
+test "cascade template source" {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("tokenizer.chat_template", .Str("TPL"))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    let g = Gguf { moe: moe_options_default(), meta: meta, tensors: tensors.clone(), data: [], data_offset: 0 }
+    assert cascade_template_source(g)? == "TPL"
+    let meta2: Map<str, Value> = Map.new()
+    let g2 = Gguf { moe: moe_options_default(), meta: meta2, tensors: tensors, data: [], data_offset: 0 }
+    let e = try { cascade_template_source(g2)?; "" } catch { CascadeChatError.Msg { msg } => msg }
+    assert e == "tokenizer.chat_template"
+}
+
+test "cascade piece assembly" {
+    let hello = std.bytes.of_str("héllo")
+    if cascade_piece(hello) is .Ready(s) { assert s == "héllo" } else { assert false }
+    // The first byte of the two-byte é alone: incomplete.
+    let first = std.bytes.of_str("h")
+    let inc: Vec<u8> = Vec.new()
+    for x in first { inc.push(x) }
+    inc.push(195)
+    assert cascade_piece(inc) is .Wait
+    // An invalid byte: lossy, with U+FFFD.
+    let bad: Vec<u8> = Vec.new()
+    bad.push(255)
+    if cascade_piece(bad) is .Lossy(s) { assert s == "�" } else { assert false }
+    // A truncated three-byte sequence at the end waits;
+    // the same lead followed by ASCII is invalid.
+    let t3: Vec<u8> = Vec.new()
+    t3.push(226)
+    t3.push(130)
+    assert cascade_piece(t3) is .Wait
+    let t4: Vec<u8> = Vec.new()
+    t4.push(226)
+    t4.push(65)
+    if cascade_piece(t4) is .Lossy(_) { } else { assert false }
+}
