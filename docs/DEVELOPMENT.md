@@ -38,6 +38,8 @@ tools/gate.sh build ./emeraldstrata
 tools/package.sh               # a release archive for this machine, in dist/
 ```
 
+A Mac archive for the public is signed and notarized: set `SIGN_ID` and `NOTARY_PROFILE`, as `tools/package.sh` describes.
+
 Source files end in `.emerald`, but the compiler reads `.blood`. `gate.sh` renames them in a temporary copy, so do not run `blood` in this folder. To use another compiler command, set `BLOOD`.
 
 ## Compare with the Rust engine

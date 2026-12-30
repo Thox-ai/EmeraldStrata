@@ -5,6 +5,10 @@
 #
 # Writes emeraldstrata-VERSION-PLATFORM.tar.gz: the command, the license and
 # notices it must travel with, and the user guide. BLOOD names the compiler.
+#
+# On a Mac, a public release is signed and notarized. Name the certificate and
+# the notarytool keychain profile; without them the build is for this Mac only:
+#   SIGN_ID="Developer ID Application: ..." NOTARY_PROFILE=name tools/package.sh
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 blood=${BLOOD:-blood}
@@ -30,6 +34,16 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 "$root/tools/gate.sh" build "$work/emeraldstrata"
+if [ "$platform" = macos-arm64 ] && [ -n "${SIGN_ID:-}" ]; then
+  codesign --force --options runtime --timestamp --identifier ai.thox.emeraldstrata --sign "$SIGN_ID" "$work/emeraldstrata"
+  codesign --verify --strict "$work/emeraldstrata"
+  if [ -n "${NOTARY_PROFILE:-}" ]; then
+    # Apple keeps the ticket for a bare command online; it cannot be stapled.
+    ditto -c -k "$work/emeraldstrata" "$work/notary.zip"
+    xcrun notarytool submit "$work/notary.zip" --keychain-profile "$NOTARY_PROFILE" --wait | tee "$work/notary.txt"
+    grep -q 'status: Accepted' "$work/notary.txt" || { echo "package: Apple did not accept the build" >&2; exit 1; }
+  fi
+fi
 version=$("$work/emeraldstrata" version | awk '{print $2}')
 name=emeraldstrata-$version-$platform
 mkdir -p "$out" "$work/$name/licenses/blood"
