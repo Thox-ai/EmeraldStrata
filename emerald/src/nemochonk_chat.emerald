@@ -1,0 +1,1149 @@
+// EmeraldStrata — emerald/src/nemochonk_chat.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/nemochonk/chat.rs (959 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 14): the module's PURE surface is ported —
+//   - the marker constants and EFFORTS, read from the oracle
+//     source;
+//   - nemo_effort COMPLETE (think=false gives low, the name
+//     mapping in any case, numbers in thirds over a hand-rolled
+//     decimal parser, anything else the default high);
+//   - the chat template COMPLETE: nemo_render over NemoMsg
+//     values (system block with its thinking block, the tools
+//     block, the settings line, per-role turns, the assistant-
+//     last continuation forms, the images refusal, and the
+//     oracle's error strings), nemo_msg_text (parts joined
+//     without a separator), nemo_continues_thinking;
+//   - nemo_parse_calls COMPLETE over a hand-rolled JSON
+//     validator (the args must parse as a JSON object);
+//   - the Parts reply splitter as a state machine over
+//     caller-supplied token ids and caller-decoded buffer text
+//     (nemo_parts_new / nemo_parts_push): the first-token think
+//     rule, the think-end and calls transitions, the whole-
+//     buffer decode rule with the replacement-char holdback,
+//     and the whitespace drop after [/THINK];
+//   - Steer's pure forcing logic (nemo_steer_next /
+//     nemo_steer_took / nemo_steer_for_request's decision):
+//     the calls ban, the first-token restriction, the EOS hold
+//     while a call is pending, the thinking-budget queue, and
+//     the forced-call queueing on think end / call start;
+//   - request_sampler's field application and seed resolution
+//     (nemo_request_sampler over supplied fields, DRY breakers
+//     and server seed);
+//   - serve's checkpoint policy COMPLETE: nemo_thin,
+//     nemo_ckpts_best, nemo_ckpts_add, nemo_ckpt_points, with
+//     CKPT_CAP 8 / CKPT_MIN_STEP 8192 / CKPT_MIN_PIECE 64 read
+//     from the oracle source.
+//
+// Declared differences (honest, not silent):
+//   - JSON enters as text. NemoCall.args is the call's
+//     arguments as JSON text; nemo_render emits it through
+//     the oracle dump's rule for an already-parsed value only
+//     insofar as the caller supplies the text dump would
+//     print (numbers as written — dump of a Num is its own
+//     text here; the tools of nemo_render likewise arrive as
+//     caller-supplied dump texts, one per tool_def). This is
+//     the inkling2 chat port's declared pattern. The oracle's
+//     dump itself (Json::dump with %g floats) rides on the
+//     unported crate::chat Json type.
+//   - parse_calls' tool check takes the tool names as a list
+//     (the oracle reads them out of the tools' Json).
+//   - Steer's grammar Constraint (smp.limit) is NOT PORTED
+//     (the grammar module is unported, as in the ops port):
+//     nemo_steer_took records grammar_armed -> grammar_ready
+//     where the oracle installs the constraint on the sampler.
+//     think_or_grammar is NOT PORTED with it.
+//   - effort's numeric parser is mantissa-and-divide with an
+//     exponent scale loop; Rust's f32 parse also accepts
+//     "inf"/"NaN" spellings, which land on high here too (the
+//     ranges exclude them), so the outcomes agree.
+//   - Parts' decode is caller-supplied per push (the
+//     tokenizer port's BPE decode is a declared boundary);
+//     the port's state machine consumes exactly the decoded
+//     text the oracle's tok.decode(buf) would give. The
+//     lead trim covers the Unicode Pattern_White_Space
+//     code points, as Rust's trim_start does.
+//   - request_sampler's clock seed is the ops port's declared
+//     NotPorted gap (seed(None) fails), and its grammar step
+//     (smp.limit = Constraint::new) is NOT PORTED as above;
+//     the DRY breaker table is caller-supplied (the ops
+//     port's dry_breakers is a declared stub).
+//
+// NOT PORTED (declared, IO / server / model runtime):
+//   gpu_defaults (re-exported from deepseek::chat; env/device),
+//   generate / chat / serve bodies (stdin, terminal, HTTP/SSE,
+//   the Done/timings assembly), decode / decode_steps / feed /
+//   decode_greedy (the NemoModel forward and its MTP draft
+//   machinery), read / open_model, and the tokenizer-bound
+//   tests (fixture_tokenizes_as_the_full_vocabulary,
+//   rendered_prompt_tokenizes_with_one_bos, and the token
+//   count half of parts_and_count stay Rust-side; the steer
+//   test's grammar-refusal assertions stay Rust-side with the
+//   grammar). The remaining oracle tests are ported below.
+
+namespace emeraldstrata
+
+pub enum NemoChatError {
+    Msg { msg: str },
+}
+
+pub const NEMO_THINK: str = "[THINK]"
+pub const NEMO_THINK_END: str = "[/THINK]"
+pub const NEMO_EOS_TEXT: str = "</s>"
+pub const NEMO_CALLS: str = "[TOOL_CALLS]"
+pub const NEMO_ARGS: str = "[ARGS]"
+
+// One chat message in the template's terms (crate::chat::Msg
+// reduced to what render reads). texts holds the text parts
+// one by one when the content was a list of parts.
+@derive(Show)
+pub struct NemoCall {
+    pub name: str,
+    // The call's arguments as JSON text (see the header).
+    pub args: str,
+}
+
+@derive(Show)
+pub struct NemoMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<NemoCall>,
+    pub images: Vec<str>,
+    pub texts: Option<Vec<str>>,
+}
+
+pub fn nemo_msg_new(role: str, content: str) -> NemoMsg {
+    NemoMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new(), images: Vec.new(), texts: .None }
+}
+
+// ---------------------------------------------------------------------------
+// effort
+// ---------------------------------------------------------------------------
+
+// A hand-rolled f32 parser for effort: optional sign, digits,
+// an optional fraction, an optional exponent. None for
+// anything else.
+priv fn nemo_parse_f32(s: str) -> Option<f32> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i: u64 = 0
+    let neg = if i < n && (b[i] == 45 || b[i] == 43) { let v = b[i] == 45; i = i + 1; v } else { false }
+    let mant: f64 = 0.0
+    let digits: u64 = 0
+    while i < n && b[i] >= 48 && b[i] <= 57 { mant = mant * 10.0 + (b[i] - 48).to_f64(); digits = digits + 1; i = i + 1 }
+    let frac: u64 = 0
+    if i < n && b[i] == 46 {
+        i = i + 1
+        while i < n && b[i] >= 48 && b[i] <= 57 { mant = mant * 10.0 + (b[i] - 48).to_f64(); digits = digits + 1; frac = frac + 1; i = i + 1 }
+    }
+    if digits == 0 { return .None }
+    let exp: i64 = 0
+    if i < n && (b[i] == 101 || b[i] == 69) {
+        i = i + 1
+        let eneg = if i < n && (b[i] == 45 || b[i] == 43) { let v = b[i] == 45; i = i + 1; v } else { false }
+        let edigits: u64 = 0
+        while i < n && b[i] >= 48 && b[i] <= 57 { exp = exp * 10 + (b[i] - 48).to_i64(); edigits = edigits + 1; i = i + 1 }
+        if edigits == 0 { return .None }
+        if eneg { exp = -exp }
+    }
+    if i != n { return .None }
+    let scale = exp - frac.to_i64()
+    let v = if scale >= 0 {
+        let m = mant
+        for _ in 0..scale { m = m * 10.0 }
+        m
+    } else {
+        let m = mant
+        for _ in 0..(0 - scale) { m = m / 10.0 }
+        m
+    }
+    .Some((if neg { -v } else { v }).to_f32())
+}
+
+pub fn nemo_effort(think: Option<bool>, requested: Option<str>) -> str {
+    if think is .Some(false) { return "low" }
+    if requested is .None { return "high" }
+    let r = requested ?? "high"
+    let lb = std.bytes.of_str(r)
+    let lbytes: Vec<u8> = Vec.new()
+    for c in lb { lbytes.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    let low = std.text.from_utf8_lossy(lbytes)
+    if low == "none" || low == "off" || low == "minimal" || low == "low" { return "low" }
+    if low == "medium" || low == "high" { return "high" }
+    if low == "xhigh" || low == "max" { return "max" }
+    if nemo_parse_f32(r) is .Some(f) {
+        if f >= 0.0 && f < 1.0 / 3.0 { return "low" }
+        if f >= 2.0 / 3.0 && f <= 1.0 { return "max" }
+    }
+    "high"
+}
+
+// ---------------------------------------------------------------------------
+// render
+// ---------------------------------------------------------------------------
+
+priv fn nemo_join2(a: str, b: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a.clone())
+    parts.push(b.clone())
+    std.text.join(parts, "")
+}
+
+priv fn nemo_settings(effort: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("[MODEL_SETTINGS]{\"reasoning_effort\": \"")
+    parts.push(effort.clone())
+    parts.push("\"}[/MODEL_SETTINGS]")
+    std.text.join(parts, "")
+}
+
+// A message's text as the template sees it: its text parts
+// joined without a separator, else its content.
+pub fn nemo_msg_text(m: NemoMsg) -> str {
+    if m.texts is .Some(t) { std.text.join(t, "") } else { m.content.clone() }
+}
+
+priv fn nemo_msg_think(m: NemoMsg) -> str {
+    if m.reasoning is .Some(r) {
+        if r.is_empty() { "" } else {
+            let parts: Vec<str> = Vec.new()
+            parts.push(NEMO_THINK.clone())
+            parts.push(r.clone())
+            parts.push(NEMO_THINK_END.clone())
+            std.text.join(parts, "")
+        }
+    } else { "" }
+}
+
+// The prompt ends inside a thinking block: the last message
+// is the assistant's, with reasoning and no text or calls.
+pub fn nemo_continues_thinking(msgs: [NemoMsg]) -> bool {
+    if msgs.is_empty() { return false }
+    let m = msgs[msgs.len() - 1]
+    m.role == "assistant" && m.calls.is_empty()
+        && (if m.reasoning is .Some(r) { !r.is_empty() } else { false })
+        && nemo_msg_text(m).is_empty()
+}
+
+pub fn nemo_render(msgs: [NemoMsg], tools_dumped: [str], effort: str) -> str fails { NemoChatError } {
+    if effort != "low" && effort != "high" && effort != "max" {
+        let parts: Vec<str> = Vec.new()
+        parts.push("reasoning_effort should be one of low, high, max, got \"")
+        parts.push(effort.clone())
+        parts.push("\"")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    for m in msgs {
+        if !m.images.is_empty() { fail .Msg { msg: "images are not supported for nemochonk" } }
+    }
+    let s = "<s>"
+    let has_sys = !msgs.is_empty() && msgs[0].role == "system"
+    if has_sys {
+        let m = msgs[0]
+        let parts: Vec<str> = Vec.new()
+        parts.push(s.clone())
+        parts.push("[SYSTEM_PROMPT]")
+        parts.push(nemo_msg_think(m))
+        parts.push(nemo_msg_text(m))
+        parts.push("[/SYSTEM_PROMPT]")
+        s = std.text.join(parts, "")
+    }
+    if !tools_dumped.is_empty() {
+        let joined = tools_dumped[0].clone()
+        for ti in 1..tools_dumped.len() {
+            joined = nemo_join2(joined, ", ")
+            joined = nemo_join2(joined, tools_dumped[ti])
+        }
+        let parts: Vec<str> = Vec.new()
+        parts.push(s.clone())
+        parts.push("[AVAILABLE_TOOLS][")
+        parts.push(joined.clone())
+        parts.push("][/AVAILABLE_TOOLS]")
+        s = std.text.join(parts, "")
+    }
+    s = nemo_join2(s, nemo_settings(effort))
+    let start = if has_sys { 1 } else { 0 }
+    let rest_len = msgs.len() - start
+    for i in 0..rest_len {
+        let m = msgs[start + i]
+        if m.role == "user" {
+            let parts: Vec<str> = Vec.new()
+            parts.push(s.clone())
+            parts.push("[INST]")
+            parts.push(nemo_msg_text(m))
+            parts.push("[/INST]")
+            s = std.text.join(parts, "")
+        } else if m.role == "assistant" && i + 1 == rest_len && m.calls.is_empty() {
+            let r = m.reasoning ?? ""
+            let parts: Vec<str> = Vec.new()
+            parts.push(s.clone())
+            parts.push(NEMO_THINK.clone())
+            parts.push(r.clone())
+            if !nemo_continues_thinking(msgs) {
+                parts.push(NEMO_THINK_END.clone())
+                parts.push(nemo_msg_text(m))
+            }
+            s = std.text.join(parts, "")
+        } else if m.role == "assistant" {
+            let text = nemo_msg_text(m)
+            let has_r = if m.reasoning is .Some(r) { !r.is_empty() } else { false }
+            if text.is_empty() && !has_r && m.calls.is_empty() {
+                fail .Msg { msg: "an assistant message needs content, reasoning or tool calls" }
+            }
+            let parts: Vec<str> = Vec.new()
+            parts.push(s.clone())
+            parts.push(nemo_msg_think(m))
+            parts.push(text.clone())
+            for c in m.calls {
+                parts.push(NEMO_CALLS.clone())
+                parts.push(c.name.clone())
+                parts.push(NEMO_ARGS.clone())
+                parts.push(c.args.clone())
+            }
+            parts.push(NEMO_EOS_TEXT.clone())
+            s = std.text.join(parts, "")
+        } else if m.role == "tool" {
+            let parts: Vec<str> = Vec.new()
+            parts.push(s.clone())
+            parts.push("[TOOL_RESULTS]")
+            parts.push(nemo_msg_text(m))
+            parts.push("[/TOOL_RESULTS]")
+            s = std.text.join(parts, "")
+        } else {
+            let parts: Vec<str> = Vec.new()
+            parts.push("expected user, assistant, tool or initial system messages, got \"")
+            parts.push(m.role.clone())
+            parts.push("\"")
+            fail .Msg { msg: std.text.join(parts, "") }
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// parse_calls, over a hand-rolled JSON validator
+// ---------------------------------------------------------------------------
+
+priv fn nemo_cp(c: u32) -> u32 { c }
+
+priv fn nemo_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for ch in s.chars() { out.push(nemo_cp(ch)) }
+    out
+}
+
+priv fn nemo_json_ws(cs: [u32], i: u64) -> u64 {
+    let j = i
+    while j < cs.len() && (cs[j] == 32 || cs[j] == 9 || cs[j] == 10 || cs[j] == 13) { j = j + 1 }
+    j
+}
+
+// Parses one JSON value at cs[i..]; the index just past it,
+// or None. Strings validate their escapes; numbers the JSON
+// grammar.
+priv fn nemo_json_value(cs: [u32], i0: u64) -> Option<u64> {
+    let i = nemo_json_ws(cs, i0)
+    if i >= cs.len() { return .None }
+    let c = cs[i]
+    if c == 123 {
+        let j = nemo_json_ws(cs, i + 1)
+        if j < cs.len() && cs[j] == 125 { return .Some(j + 1) }
+        let k = j
+        loop {
+            // a member: a string key, a colon, a value
+            let kk = nemo_json_ws(cs, k)
+            if kk >= cs.len() || cs[kk] != 34 { return .None }
+            let kend = nemo_json_value(cs, kk)?
+            let colon = nemo_json_ws(cs, kend)
+            if colon >= cs.len() || cs[colon] != 58 { return .None }
+            let v = nemo_json_value(cs, colon + 1)?
+            let m = nemo_json_ws(cs, v)
+            if m >= cs.len() { return .None }
+            if cs[m] == 44 { k = m + 1; continue }
+            if cs[m] == 125 { return .Some(m + 1) }
+            return .None
+        }
+    }
+    if c == 91 {
+        let j = nemo_json_ws(cs, i + 1)
+        if j < cs.len() && cs[j] == 93 { return .Some(j + 1) }
+        let k = j
+        loop {
+            let v = nemo_json_value(cs, k)?
+            let m = nemo_json_ws(cs, v)
+            if m >= cs.len() { return .None }
+            if cs[m] == 44 { k = m + 1; continue }
+            if cs[m] == 93 { return .Some(m + 1) }
+            return .None
+        }
+    }
+    if c == 34 {
+        let j = i + 1
+        while j < cs.len() {
+            let ch = cs[j]
+            if ch == 34 { return .Some(j + 1) }
+            if ch == 92 {
+                if j + 1 >= cs.len() { return .None }
+                let e = cs[j + 1]
+                if e == 117 {
+                    if j + 5 >= cs.len() { return .None }
+                    for h in 0..4 {
+                        let d = cs[j + 2 + h]
+                        if !((d >= 48 && d <= 57) || (d >= 97 && d <= 102) || (d >= 65 && d <= 70)) { return .None }
+                    }
+                    j = j + 6
+                } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                    j = j + 2
+                } else { return .None }
+            } else if ch < 32 { return .None } else { j = j + 1 }
+        }
+        return .None
+    }
+    if c == 116 { return if nemo_cps_match(cs, i, "true") { .Some(i + 4) } else { .None } }
+    if c == 102 { return if nemo_cps_match(cs, i, "false") { .Some(i + 5) } else { .None } }
+    if c == 110 { return if nemo_cps_match(cs, i, "null") { .Some(i + 4) } else { .None } }
+    // number
+    let j = i
+    if j < cs.len() && cs[j] == 45 { j = j + 1 }
+    if j >= cs.len() || cs[j] < 48 || cs[j] > 57 { return .None }
+    if cs[j] == 48 { j = j + 1 } else { while j < cs.len() && cs[j] >= 48 && cs[j] <= 57 { j = j + 1 } }
+    if j < cs.len() && cs[j] == 46 {
+        j = j + 1
+        if j >= cs.len() || cs[j] < 48 || cs[j] > 57 { return .None }
+        while j < cs.len() && cs[j] >= 48 && cs[j] <= 57 { j = j + 1 }
+    }
+    if j < cs.len() && (cs[j] == 101 || cs[j] == 69) {
+        j = j + 1
+        if j < cs.len() && (cs[j] == 45 || cs[j] == 43) { j = j + 1 }
+        if j >= cs.len() || cs[j] < 48 || cs[j] > 57 { return .None }
+        while j < cs.len() && cs[j] >= 48 && cs[j] <= 57 { j = j + 1 }
+    }
+    .Some(j)
+}
+
+priv fn nemo_cps_match(cs: [u32], i: u64, w: str) -> bool {
+    let wc = nemo_cps(w)
+    if i + wc.len() > cs.len() { return false }
+    for k in 0..wc.len() { if cs[i + k] != wc[k] { return false } }
+    true
+}
+
+// True when `s` is exactly one JSON object (serde_json's
+// from_str::<Value> + is_object, trailing text refused).
+pub fn nemo_json_is_object(s: str) -> bool {
+    let cs = nemo_cps(s)
+    let start = nemo_json_ws(cs.view_of(), 0)
+    if start >= cs.len() || cs[start] != 123 { return false }
+    if nemo_json_value(cs.view_of(), 0) is .Some(end) {
+        nemo_json_ws(cs.view_of(), end) == cs.len()
+    } else { false }
+}
+
+priv fn nemo_names_has(names: [str], want: str) -> bool {
+    for n in names { if n == want { return true } }
+    false
+}
+
+priv fn nemo_trim(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let lo: u64 = 0
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    s[lo..hi].clone()
+}
+
+priv fn nemo_split_args(b: str) -> Option<(str, str)> {
+    let i = try { b.find(NEMO_ARGS)? } catch { NotFound => return .None }
+    .Some((b[0..i].clone(), b[i + NEMO_ARGS.len()..b.len()].clone()))
+}
+
+// The calls of a reply, one name[ARGS]{json} body each:
+// (name, arguments) each. None when a body has no [ARGS],
+// names a tool outside `tool_names` (all names allowed when
+// empty), or its arguments are not a JSON object; only the
+// first call when `parallel` is false.
+pub fn nemo_parse_calls(bodies: [str], tool_names: [str], parallel: bool) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = Vec.new()
+    let take = if parallel { bodies.len() } else { if bodies.is_empty() { 0 } else { 1 } }
+    for bi in 0..take {
+        let (name, args) = nemo_split_args(bodies[bi])?
+        let name = nemo_trim(name)
+        let args = nemo_trim(args)
+        let known = tool_names.is_empty() || nemo_names_has(tool_names, name.clone())
+        if !known || !nemo_json_is_object(args.clone()) { return .None }
+        out.push((name, args))
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+// ---------------------------------------------------------------------------
+// Parts: the reply splitter's state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum NemoPart { Think, Text, Call }
+
+@derive(Show)
+pub struct NemoParts {
+    pub mark_think: Option<u64>,
+    pub mark_end: Option<u64>,
+    pub mark_calls: Option<u64>,
+    pub part: NemoPart,
+    pub buf: Vec<u64>,
+    // Bytes of the buffer's decoded text already shown.
+    pub shown: u64,
+    pub first: bool,
+    pub lead: bool,
+}
+
+pub fn nemo_parts_new(mark_think: Option<u64>, mark_end: Option<u64>, mark_calls: Option<u64>) -> NemoParts {
+    NemoParts { mark_think: mark_think, mark_end: mark_end, mark_calls: mark_calls, part: .Text, buf: Vec.new(), shown: 0, first: true, lead: false }
+}
+
+// The reply starts inside a think block (decode_steps with
+// steer.think_open).
+pub fn nemo_parts_think_open(move p: NemoParts) -> NemoParts {
+    p.part = .Think
+    p.first = false
+    p
+}
+
+priv fn nemo_is_boundary(s: str, at: u64) -> bool {
+    let b = std.bytes.of_str(s)
+    if at >= b.len() { return true }
+    (b[at] & 192) != 128
+}
+
+priv fn nemo_ws_cp(c: u32) -> bool {
+    c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+priv fn nemo_trim_start(s: str) -> str {
+    let cs = nemo_cps(s)
+    let i: u64 = 0
+    while i < cs.len() && nemo_ws_cp(cs[i]) { i = i + 1 }
+    if i == 0 { return s.clone() }
+    let bytes: Vec<u8> = Vec.new()
+    for k in i..cs.len() { bytes.push_bytes(utf8_encode(cs[k])) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+// Takes token `t`, whose buffer (after taking it) decodes to
+// `decoded` (the caller's tok.decode(buf)). Returns the new
+// state and the piece to show, if any: at a [TOOL_CALLS]
+// transition the piece is the empty call piece, as the
+// oracle's callback gets it. The caller stops when its own
+// callback would return false (the decode loop is NOT
+// PORTED; the state machine's contract is what is ported).
+pub fn nemo_parts_push(move p: NemoParts, t: u64, decoded: str) -> (NemoParts, Option<(NemoPart, str)>) {
+    let first = p.first
+    p.first = false
+    let to: Option<NemoPart> = if p.mark_think is .Some(m) && m == t && first { .Some(.Think) }
+        else if p.mark_end is .Some(m) && m == t && p.part == .Think { .Some(.Text) }
+        else if p.mark_calls is .Some(m) && m == t { .Some(.Call) }
+        else { .None }
+    if to is .Some(np) {
+        p.part = np
+        p.shown = 0
+        p.lead = np == .Text
+        p.buf = Vec.new()
+        if np == .Call { return (p, .Some((.Call, ""))) }
+        return (p, .None)
+    }
+    p.buf.push(t)
+    let s = decoded
+    if !s.ends_with("�") && s.len() > p.shown && nemo_is_boundary(s.clone(), p.shown) {
+        let piece = s[p.shown..s.len()].clone()
+        let piece = if p.lead {
+            let t2 = nemo_trim_start(piece)
+            p.lead = t2.is_empty()
+            t2
+        } else { piece }
+        p.shown = s.len()
+        let pp = p.part
+        if !piece.is_empty() { return (p, .Some((pp, piece))) }
+    }
+    (p, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Steer: decode's forcing, pure logic
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct NemoSteer {
+    pub budget: u64,
+    pub think_n: u64,
+    // The forced call's tokens ([TOOL_CALLS], name, [ARGS]).
+    pub call: Option<Vec<u64>>,
+    // The grammar for the call's arguments would be armed
+    // (see the header: the Constraint itself is NOT PORTED).
+    pub grammar_armed: bool,
+    pub grammar_ready: bool,
+    pub ban: Option<u64>,
+    pub queue: Vec<u64>,
+    pub id_think: Option<u64>,
+    pub id_end: Option<u64>,
+    pub id_args: Option<u64>,
+    pub eos: Vec<u64>,
+    pub think_open: bool,
+}
+
+pub fn nemo_steer_new(id_think: Option<u64>, id_end: Option<u64>, id_args: Option<u64>, eos: Vec<u64>, budget: u64) -> NemoSteer {
+    NemoSteer { budget: budget, think_n: 0, call: .None, grammar_armed: false, grammar_ready: false, ban: .None, queue: Vec.new(), id_think: id_think, id_end: id_end, id_args: id_args, eos: eos.clone(), think_open: false }
+}
+
+@derive(Show)
+pub struct NemoSteerReq {
+    pub thinking_budget: Option<u64>,
+    pub tool_calls: bool,
+    pub tools_empty: bool,
+    pub tool_required: bool,
+    pub tool_name: Option<str>,
+    // The request's tool names, in order.
+    pub tool_names: Vec<str>,
+    // tok.encode(tool_name) (tokenizer-supplied).
+    pub encoded_name: Vec<u64>,
+    pub calls_id: Option<u64>,
+}
+
+// Steer::for_request's decision (see the header on the
+// grammar): the ban, and the forced call when tool_choice
+// requires one.
+pub fn nemo_steer_for_request(id_think: Option<u64>, id_end: Option<u64>, id_args: Option<u64>, eos: Vec<u64>, q: NemoSteerReq, budget: u64) -> NemoSteer fails { NemoChatError } {
+    let s = nemo_steer_new(id_think, id_end, id_args, eos, q.thinking_budget ?? budget)
+    if !q.tool_calls || q.tools_empty { s.ban = q.calls_id }
+    if !q.tool_calls || !q.tool_required || q.tools_empty { return s }
+    let call: Vec<u64> = Vec.new()
+    if q.calls_id is .Some(c) { call.push(c) }
+    if q.tool_name is .Some(name) {
+        if !q.tool_names.contains(name.clone()) {
+            let parts: Vec<str> = Vec.new()
+            parts.push("tool_choice names \"")
+            parts.push(name.clone())
+            parts.push("\", which is not among the tools")
+            fail .Msg { msg: std.text.join(parts, "") }
+        }
+        for t in q.encoded_name { call.push(t) }
+        if id_args is .Some(a) { call.push(a) }
+    }
+    s.grammar_armed = true
+    s.call = .Some(call)
+    s
+}
+
+// The token to force at step `i` of the reply, now in `part`;
+// bans what may not come next in `logits` (mutated in place
+// and returned).
+pub fn nemo_steer_next(move s: NemoSteer, i: u64, part: NemoPart, move logits: Vec<f32>) -> (NemoSteer, Vec<f32>, Option<u64>) {
+    if s.ban is .Some(b) { logits[b] = std.f32.NEG_INFINITY }
+    if i == 0 && !s.think_open && s.call is .Some(c) && !c.is_empty() {
+        let first = c[0]
+        for t in 0..logits.len() {
+            let is_think = if s.id_think is .Some(x) { x == t } else { false }
+            if t != first && !is_think { logits[t] = std.f32.NEG_INFINITY }
+        }
+    }
+    if s.call is .Some(_) {
+        for e in s.eos { logits[e] = std.f32.NEG_INFINITY }
+    }
+    if s.budget > 0 && part == .Think && s.think_n >= s.budget && s.queue.is_empty() {
+        if s.id_end is .Some(e) { s.queue.push(e) }
+    }
+    if s.queue.is_empty() { (s, logits, .None) } else {
+        let t = s.queue[0]
+        s.queue = s.queue.slice(1, s.queue.len())
+        (s, logits, .Some(t))
+    }
+}
+
+// Token `t` moved the reply from part `was` to `now`.
+pub fn nemo_steer_took(move s: NemoSteer, t: u64, was: NemoPart, now: NemoPart) -> NemoSteer {
+    if was == .Think && now == .Think { s.think_n = s.think_n + 1 }
+    if was == .Think && now == .Text && s.call is .Some(c) {
+        for x in c { s.queue.push(x) }
+        s.call = .None
+    }
+    if was != .Call && now == .Call && s.call is .Some(c) {
+        for k in 1..c.len() { s.queue.push(c[k]) }
+        s.call = .None
+    }
+    if now == .Call { s.call = .None }
+    if now == .Call && s.id_args is .Some(a) && a == t && s.grammar_armed {
+        s.grammar_armed = false
+        s.grammar_ready = true
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// request_sampler
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct NemoRequestFields {
+    pub temperature: Option<f32>,
+    pub think_temperature: Option<f32>,
+    pub answer_temperature: Option<f32>,
+    pub top_k: Option<u64>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub penalty_last_n: Option<i32>,
+    pub dry_multiplier: Option<f32>,
+    pub dry_base: Option<f32>,
+    pub dry_allowed_length: Option<u64>,
+    pub seed: Option<u64>,
+}
+
+pub fn nemo_request_fields_none() -> NemoRequestFields {
+    NemoRequestFields { temperature: .None, think_temperature: .None, answer_temperature: .None, top_k: .None, top_p: .None, min_p: .None, presence_penalty: .None, frequency_penalty: .None, repeat_penalty: .None, penalty_last_n: .None, dry_multiplier: .None, dry_base: .None, dry_allowed_length: .None, seed: .None }
+}
+
+// The request's sampling fields over the server's sampler,
+// and its seed resolution (request, else server, else the
+// clock — the ops port's declared gap). `dry_breakers` is
+// the table for the request's model name, caller-supplied;
+// it is installed only when the request turns DRY on.
+pub fn nemo_request_sampler(base: Sampler, q: NemoRequestFields, dry_breakers: Vec<bool>, server_seed: Option<u64>) -> Sampler fails { OpsError } {
+    let smp = base.clone()
+    if q.temperature is .Some(t) { smp.temp = t }
+    if q.think_temperature is .Some(t) { smp.think_temp = .Some(t) }
+    if q.answer_temperature is .Some(t) { smp.answer_temp = .Some(t) }
+    if q.top_k is .Some(k) { smp.top_k = k }
+    if q.top_p is .Some(p) { smp.top_p = p }
+    if q.min_p is .Some(p) { smp.min_p = p }
+    if q.presence_penalty is .Some(p) { smp.presence = p }
+    if q.frequency_penalty is .Some(f) { smp.frequency = f }
+    if q.repeat_penalty is .Some(r) { smp.repeat = r }
+    if q.penalty_last_n is .Some(n) { smp.last_n = n }
+    if q.dry_multiplier is .Some(d) { smp.dry_mult = d }
+    if q.dry_base is .Some(d) { smp.dry_base = d }
+    if q.dry_allowed_length is .Some(d) { smp.dry_allowed = d }
+    if smp.dry_mult > 0.0 { smp.dry_breakers = dry_breakers.clone() }
+    let seed_in: Option<u64> = if q.seed is .Some(v) { .Some(v) } else { server_seed }
+    smp.rng = seed(seed_in)?
+    smp
+}
+
+// ---------------------------------------------------------------------------
+// serve checkpoints
+// ---------------------------------------------------------------------------
+
+pub const NEMO_CKPT_CAP: u64 = 8
+pub const NEMO_CKPT_MIN_STEP: u64 = 8192
+pub const NEMO_CKPT_MIN_PIECE: u64 = 64
+
+// Which of the checkpoints `have` (token count, request;
+// oldest first) stay when request `req` adds one at `n`.
+pub fn nemo_thin(have: [(u64, u64)], n: u64, req: u64) -> Vec<bool> {
+    let keep: Vec<bool> = Vec.new()
+    for _ in 0..have.len() { keep.push(true) }
+    let next = n
+    let idx: u64 = 0
+    while idx < have.len() {
+        let i = have.len() - 1 - idx
+        let (at, r) = have[i]
+        keep[i] = r == req || i == 0 || at + NEMO_CKPT_MIN_STEP >= n || at + NEMO_CKPT_MIN_STEP <= next
+        if keep[i] { next = at }
+        idx = idx + 1
+    }
+    keep
+}
+
+@derive(Show)
+pub struct NemoCkpt {
+    pub toks: Vec<u64>,
+    pub has_logits: bool,
+    pub req: u64,
+}
+
+// Ckpts::best: the checkpoints that are no longer a prefix
+// of `ids` go; the best is the newest remaining one that
+// leaves a token to read or kept its logits (its index in
+// the retained list).
+pub fn nemo_ckpts_best(ckpts: [NemoCkpt], ids: [u64]) -> (Vec<NemoCkpt>, Option<u64>) {
+    let kept: Vec<NemoCkpt> = Vec.new()
+    for c in ckpts {
+        let prefix = c.toks.len() <= ids.len()
+        if prefix {
+            for i in 0..c.toks.len() { if ids[i] != c.toks[i] { prefix = false } }
+        }
+        if prefix { kept.push(c.clone()) }
+    }
+    let best: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < kept.len() {
+        let i = kept.len() - 1 - idx
+        let c = kept[i]
+        if c.toks.len() < ids.len() || c.has_logits { best = .Some(i); break }
+        idx = idx + 1
+    }
+    (kept, best)
+}
+
+// Ckpts::add, over the checkpoint list as a value.
+pub fn nemo_ckpts_add(ckpts: [NemoCkpt], c: NemoCkpt, req: u64) -> Vec<NemoCkpt> {
+    let n = c.toks.len()
+    let have: Vec<(u64, u64)> = Vec.new()
+    for x in ckpts { have.push((x.toks.len(), x.req)) }
+    let keep = nemo_thin(have.view_of(), n, req)
+    let kept_all: Vec<NemoCkpt> = Vec.new()
+    for i in 0..ckpts.len() { if keep[i] { kept_all.push(ckpts[i].clone()) } }
+    // the oracle drops the oldest while at the cap, before pushing
+    let drop = if kept_all.len() >= NEMO_CKPT_CAP { kept_all.len() - NEMO_CKPT_CAP + 1 } else { 0 }
+    let out2: Vec<NemoCkpt> = Vec.new()
+    for i in drop..kept_all.len() { if kept_all[i].toks.len() != n { out2.push(kept_all[i].clone()) } }
+    out2.push(c.clone())
+    out2
+}
+
+// Where serve takes checkpoints in a prompt `ids` it reads
+// from `keep` on: at the start of the last user or tool
+// message (the [INST] / [TOOL_RESULTS] token ids supplied),
+// 4 tokens before the end, and at its end.
+pub fn nemo_ckpt_points(ids: [u64], keep: u64, mark_inst: Option<u64>, mark_tool: Option<u64>) -> Vec<u64> {
+    let at = keep
+    let p: Vec<u64> = Vec.new()
+    let last: Option<u64> = .None
+    for i in 0..ids.len() {
+        let is_mark = (if mark_inst is .Some(x) { x == ids[i] } else { false }) || (if mark_tool is .Some(y) { y == ids[i] } else { false })
+        if is_mark { last = .Some(i) }
+    }
+    if last is .Some(u) && u >= at + NEMO_CKPT_MIN_PIECE && u + NEMO_CKPT_MIN_PIECE <= ids.len() {
+        p.push(u)
+        at = u
+    }
+    if ids.len() >= 4 {
+        let e = ids.len() - 4
+        if e >= at + NEMO_CKPT_MIN_STEP { p.push(e) }
+    }
+    if ids.len() > keep { p.push(ids.len()) }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle module's tests, ported. The tokenizer-bound
+// ones stay Rust-side (see the header); the steer test's
+// grammar-refusal assertions stay Rust-side with the grammar.
+// Token ids in the Parts/Steer tests are supplied values
+// (think 9010, think-end 9011, calls 9003, args 9004, eos 2),
+// chosen with calls < think as in the tekken fixture, where
+// the forced first token is the argmax of the two allowed.
+// ---------------------------------------------------------------------------
+
+test "nemo effort levels" {
+    assert nemo_effort(.None, .None) == "high"
+    assert nemo_effort(.Some(false), .None) == "low"
+    assert nemo_effort(.Some(true), .None) == "high"
+    assert nemo_effort(.Some(true), .Some("max")) == "max"
+    assert nemo_effort(.Some(false), .Some("max")) == "low"
+    assert nemo_effort(.None, .Some("LOW")) == "low"
+    assert nemo_effort(.Some(true), .Some("medium")) == "high"
+    assert nemo_effort(.None, .Some("none")) == "low"
+    assert nemo_effort(.None, .Some("xhigh")) == "max"
+    assert nemo_effort(.None, .Some("0.1")) == "low"
+    assert nemo_effort(.None, .Some("0.5")) == "high"
+    assert nemo_effort(.None, .Some("0.9")) == "max"
+    assert nemo_effort(.None, .Some("foo")) == "high"
+}
+
+test "nemo template matches the gguf" {
+    assert nemo_render([nemo_msg_new("user", "hi")], [], "low")? == "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+    assert nemo_render([nemo_msg_new("system", "S"), nemo_msg_new("user", "hi")], [], "low")? == "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+    assert nemo_render([nemo_msg_new("system", "S"), nemo_msg_new("user", "q"), nemo_msg_new("assistant", "a"), nemo_msg_new("user", "q2")], [], "low")? == "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]q[/INST]a</s>[INST]q2[/INST]"
+    for e in ["low", "high", "max"] {
+        let want_parts: Vec<str> = Vec.new()
+        want_parts.push("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"")
+        want_parts.push(e.clone())
+        want_parts.push("\"}[/MODEL_SETTINGS][INST]hi[/INST]")
+        assert nemo_render([nemo_msg_new("user", "hi")], [], e)? == std.text.join(want_parts, "")
+    }
+    for e in ["medium", "none", "xhigh", ""] {
+        let bad = try { nemo_render([nemo_msg_new("user", "hi")], [], e)?; false } catch { _ => true }
+        assert bad
+    }
+    let bad2 = try { nemo_render([nemo_msg_new("user", "a"), nemo_msg_new("system", "b")], [], "low")?; false } catch { _ => true }
+    assert bad2
+    let img = nemo_msg_new("user", "a")
+    img.images.push("x")
+    let bad3 = try { nemo_render([img], [], "low")?; false } catch { _ => true }
+    assert bad3
+}
+
+priv fn nemo_tmsg(role: str, content: str, reasoning: Option<str>, calls: Vec<NemoCall>) -> NemoMsg {
+    let m = nemo_msg_new(role, content)
+    m.reasoning = reasoning.clone()
+    m.calls = calls.clone()
+    m
+}
+
+test "nemo template matches llama cpp" {
+    assert nemo_render([nemo_msg_new("user", "Hallo, wie geht's?")], [], "high")? == "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hallo, wie geht's?[/INST]"
+    let m1: Vec<NemoMsg> = Vec.new()
+    m1.push(nemo_msg_new("system", "S"))
+    m1.push(nemo_msg_new("user", "q1"))
+    m1.push(nemo_tmsg("assistant", "a1", .Some("r1"), Vec.new()))
+    m1.push(nemo_msg_new("user", "q2"))
+    m1.push(nemo_msg_new("assistant", "a2"))
+    m1.push(nemo_msg_new("user", "q3"))
+    assert nemo_render(m1.view_of(), [], "max")? == "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]q1[/INST][THINK]r1[/THINK]a1</s>[INST]q2[/INST]a2</s>[INST]q3[/INST]"
+    // The tools arrive as dump texts (see the header); the
+    // strings below are the oracle test's own expected dumps.
+    let t1: Vec<str> = Vec.new()
+    t1.push("{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather <now> & 'later' für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1}}, \"required\": [\"city\"]}}}")
+    t1.push("{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}")
+    let call1: Vec<NemoCall> = Vec.new()
+    call1.push(NemoCall { name: "get_weather", args: "{\"city\": \"Berlin\", \"days\": 2}" })
+    let m2: Vec<NemoMsg> = Vec.new()
+    m2.push(nemo_msg_new("user", "Wetter in Berlin?"))
+    m2.push(nemo_tmsg("assistant", "", .Some("need tool"), call1))
+    m2.push(nemo_msg_new("tool", "sonnig, 5 Grad"))
+    m2.push(nemo_msg_new("assistant", "Sonnig, 5 Grad."))
+    m2.push(nemo_msg_new("user", "und morgen?"))
+    assert nemo_render(m2.view_of(), t1.view_of(), "high")? == "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather <now> & 'later' für Städte\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Wetter in Berlin?[/INST][THINK]need tool[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Berlin\", \"days\": 2}</s>[TOOL_RESULTS]sonnig, 5 Grad[/TOOL_RESULTS]Sonnig, 5 Grad.</s>[INST]und morgen?[/INST]"
+    let t2: Vec<str> = Vec.new()
+    t2.push("{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"F\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"number\"}}}}}")
+    t2.push("{\"type\": \"function\", \"function\": {\"name\": \"g\", \"description\": \"G\", \"parameters\": {}}}")
+    let call2: Vec<NemoCall> = Vec.new()
+    call2.push(NemoCall { name: "f", args: "{\"x\": 1, \"y\": [1.5, \"z\"]}" })
+    call2.push(NemoCall { name: "g", args: "{}" })
+    let m3: Vec<NemoMsg> = Vec.new()
+    m3.push(nemo_msg_new("user", "a"))
+    m3.push(nemo_tmsg("assistant", "", .None, call2))
+    m3.push(nemo_msg_new("tool", "r1"))
+    m3.push(nemo_msg_new("tool", "r2"))
+    assert nemo_render(m3.view_of(), t2.view_of(), "high")? == "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"F\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"number\"}}}}}, {\"type\": \"function\", \"function\": {\"name\": \"g\", \"description\": \"G\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]a[/INST][TOOL_CALLS]f[ARGS]{\"x\": 1, \"y\": [1.5, \"z\"]}[TOOL_CALLS]g[ARGS]{}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]"
+    // an empty reasoning_content adds no thinking block
+    let m4: Vec<NemoMsg> = Vec.new()
+    m4.push(nemo_msg_new("system", "Ä <x> & \"q\""))
+    m4.push(nemo_msg_new("user", "hi"))
+    m4.push(nemo_tmsg("assistant", "ok", .Some(""), Vec.new()))
+    m4.push(nemo_msg_new("user", "again"))
+    assert nemo_render(m4.view_of(), [], "high")? == "<s>[SYSTEM_PROMPT]Ä <x> & \"q\"[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]ok</s>[INST]again[/INST]"
+    // an earlier answer with reasoning and no text keeps its thinking block
+    let m5: Vec<NemoMsg> = Vec.new()
+    m5.push(nemo_msg_new("user", "q"))
+    m5.push(nemo_tmsg("assistant", "", .Some("r"), Vec.new()))
+    m5.push(nemo_msg_new("user", "q2"))
+    assert nemo_render(m5.view_of(), [], "high")?.ends_with("[INST]q[/INST][THINK]r[/THINK]</s>[INST]q2[/INST]")
+    let bad = try { nemo_render([nemo_msg_new("user", "q"), nemo_msg_new("assistant", ""), nemo_msg_new("user", "q2")], [], "high")?; false } catch { _ => true }
+    assert bad
+    // an assistant message last is continued
+    let m6: Vec<NemoMsg> = Vec.new()
+    m6.push(nemo_msg_new("user", "q"))
+    m6.push(nemo_tmsg("assistant", "", .Some("r"), Vec.new()))
+    assert nemo_render(m6.view_of(), [], "high")?.ends_with("[INST]q[/INST][THINK]r") && nemo_continues_thinking(m6.view_of())
+    let m7: Vec<NemoMsg> = Vec.new()
+    m7.push(nemo_msg_new("user", "q"))
+    m7.push(nemo_tmsg("assistant", "a", .Some("r"), Vec.new()))
+    assert nemo_render(m7.view_of(), [], "high")?.ends_with("[INST]q[/INST][THINK]r[/THINK]a") && !nemo_continues_thinking(m7.view_of())
+    assert nemo_render([nemo_msg_new("user", "q"), nemo_msg_new("assistant", "a")], [], "high")?.ends_with("[INST]q[/INST][THINK][/THINK]a")
+    // the calls of a Msg built in code
+    let call3: Vec<NemoCall> = Vec.new()
+    call3.push(NemoCall { name: "f", args: "{}" })
+    let a = nemo_tmsg("assistant", "", .None, call3)
+    assert nemo_render([nemo_msg_new("user", "u"), a], [], "high")?.ends_with("[INST]u[/INST][TOOL_CALLS]f[ARGS]{}</s>")
+}
+
+test "nemo parts render" {
+    let sys = nemo_msg_new("system", "")
+    sys.texts = .Some(["Sei kurz.", " Antworte auf Deutsch."])
+    let usr = nemo_msg_new("user", "")
+    usr.texts = .Some(["Wie spät", " ist es?"])
+    let tools: Vec<str> = Vec.new()
+    tools.push("{\"type\": \"function\", \"function\": {\"name\": \"clock\", \"description\": \"Uhrzeit\", \"parameters\": {\"type\": \"object\", \"properties\": {\"tz\": {\"type\": \"string\"}}}}}")
+    assert nemo_render([sys, usr], tools.view_of(), "high")? == "<s>[SYSTEM_PROMPT]Sei kurz. Antworte auf Deutsch.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"clock\", \"description\": \"Uhrzeit\", \"parameters\": {\"type\": \"object\", \"properties\": {\"tz\": {\"type\": \"string\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Wie spät ist es?[/INST]"
+    let a = nemo_msg_new("assistant", "")
+    a.texts = .Some(["x", "y"])
+    assert nemo_render([nemo_msg_new("user", "a"), a, nemo_msg_new("user", "q")], [], "high")?.ends_with("[INST]a[/INST]xy</s>[INST]q[/INST]")
+}
+
+test "nemo checkpoints thin out as llama cpp" {
+    let s = NEMO_CKPT_MIN_STEP
+    assert nemo_thin([(100, 1), (200, 1), (300, 1), (s + 400, 1), (3 * s, 2)], 3 * s + 10, 2) == [true, false, true, true, true]
+    assert nemo_thin([(100, 1), (s + 50, 1), (s + 60, 1)], 3 * s, 3) == [true, false, true]
+    assert nemo_thin([(5, 1), (6, 1)], 7, 2) == [true, true]
+    assert nemo_thin([], 7, 2).is_empty()
+}
+
+test "nemo tool calls parse" {
+    let names: Vec<str> = Vec.new()
+    names.push("get_weather")
+    names.push("g")
+    assert nemo_parse_calls(["get_weather[ARGS]{\"city\": \"Berlin\"}"], names.view_of(), true) == .Some([("get_weather", "{\"city\": \"Berlin\"}")])
+    assert nemo_parse_calls(["get_weather[ARGS]{\"city\": \"[TOOL_CALLS]x\"} ", "g[ARGS]{}"], names.view_of(), true) == .Some([("get_weather", "{\"city\": \"[TOOL_CALLS]x\"}"), ("g", "{}")])
+    assert nemo_parse_calls(["get_weather[ARGS]{}", "g[ARGS]{}"], names.view_of(), false) == .Some([("get_weather", "{}")])
+    assert nemo_parse_calls(["get_weather[ARGS]{\"x\": "], names.view_of(), true) is .None
+    assert nemo_parse_calls(["get_weather[ARGS][1, 2]"], names.view_of(), true) is .None
+    assert nemo_parse_calls(["unknown[ARGS]{}"], names.view_of(), true) is .None
+    assert nemo_parse_calls(["[ARGS]{}"], names.view_of(), true) is .None
+    assert nemo_parse_calls(["get_weather{}"], names.view_of(), true) is .None
+    assert nemo_parse_calls([], names.view_of(), true) is .None
+}
+
+// The oracle split() collector over supplied tokens: each
+// token's piece text is given; the buffer's decoded text is
+// the join of its tokens' pieces (the tokenizer's decode is
+// the caller's, see the header).
+priv fn nemo_test_split(toks: [(u64, str)]) -> Vec<(NemoPart, str)> {
+    let got: Vec<(NemoPart, str)> = Vec.new()
+    let parts = nemo_parts_new(.Some(9010), .Some(9011), .Some(9003))
+    let buf: Vec<str> = Vec.new()
+    for (t, piece) in toks {
+        buf.push(piece.clone())
+        let decoded = std.text.join(buf.clone(), "")
+        let (parts2, emit) = nemo_parts_push(parts, t, decoded)
+        parts = parts2
+        if parts.buf.is_empty() { buf = Vec.new() }
+        if emit is .Some((p, s)) {
+            if !got.is_empty() && got[got.len() - 1].0 == p && !s.is_empty() {
+                let last = got[got.len() - 1]
+                got[got.len() - 1] = (p, nemo_join2(last.1, s))
+            } else {
+                got.push((p, s.clone()))
+            }
+        }
+    }
+    got
+}
+
+test "nemo reasoning is split from the answer" {
+    assert nemo_test_split([(9010, "[THINK]"), (101, "Der Nutzer fragt: 2+2 😀"), (9011, "[/THINK]"), (102, "\nDas ist 4.")]) == [(.Think, "Der Nutzer fragt: 2+2 😀"), (.Text, "Das ist 4.")]
+    assert nemo_test_split([(101, "plain answer")]) == [(.Text, "plain answer")]
+    assert nemo_test_split([(101, "a "), (9010, "[THINK]"), (102, "b")]) == [(.Text, "a [THINK]b")]
+}
+
+test "nemo tool call parts" {
+    let r = nemo_test_split([(9010, "[THINK]"), (101, "need weather"), (9011, "[/THINK]"), (9003, "[TOOL_CALLS]"), (102, "get_weather[ARGS]{\"city\": \"München\"}"), (9003, "[TOOL_CALLS]"), (103, "ping[ARGS]{}")])
+    assert r == [(.Think, "need weather"), (.Call, "get_weather[ARGS]{\"city\": \"München\"}"), (.Call, "ping[ARGS]{}")]
+    let bodies: Vec<str> = Vec.new()
+    for i in 1..r.len() { bodies.push(r[i].1.clone()) }
+    assert nemo_parse_calls(bodies.view_of(), [], true) == .Some([("get_weather", "{\"city\": \"München\"}"), ("ping", "{}")])
+    assert nemo_test_split([(9010, "[THINK]"), (101, "r"), (9003, "[TOOL_CALLS]"), (102, "f[ARGS]{}")]) == [(.Think, "r"), (.Call, "f[ARGS]{}")]
+}
+
+// decode's forcing without a model, over supplied tokens:
+// the "model" prefers script[i] at step i (logit 10, the rest
+// 0); the pick is the ported greedy argmax.
+priv fn nemo_test_steered(move steer: NemoSteer, script: [u64], pieces: [(u64, str)]) -> (Vec<u64>, NemoSteer) {
+    let parts = nemo_parts_new(steer.id_think, steer.id_end, steer.id_args)
+    if steer.think_open { parts = nemo_parts_think_open(parts) }
+    let out: Vec<u64> = Vec.new()
+    let buf: Vec<str> = Vec.new()
+    for i in 0..script.len() {
+        let want = script[i]
+        let logits: Vec<f32> = Vec.filled(10000, 0.0)
+        logits[want] = 10.0
+        let (steer2, logits2, forced) = nemo_steer_next(steer, i, parts.part, logits)
+        steer = steer2
+        let t = if forced is .Some(f) { f } else { argmax(logits2.view_of()) }
+        out.push(t)
+        let piece = ""
+        for (id, tx) in pieces { if id == t { piece = tx.clone() } }
+        buf.push(piece.clone())
+        let decoded = std.text.join(buf.clone(), "")
+        let was = parts.part
+        let (parts2, _) = nemo_parts_push(parts, t, decoded)
+        parts = parts2
+        if parts.buf.is_empty() { buf = Vec.new() }
+        steer = nemo_steer_took(steer, t, was, parts.part)
+    }
+    (out, steer)
+}
+
+priv fn nemo_test_req(tool_calls: bool, required: bool, name: Option<str>) -> NemoSteerReq {
+    let names: Vec<str> = Vec.new()
+    names.push("get_weather")
+    names.push("ping")
+    NemoSteerReq { thinking_budget: .None, tool_calls: tool_calls, tools_empty: false, tool_required: required, tool_name: name.clone(), tool_names: names, encoded_name: [201, 202], calls_id: .Some(9003) }
+}
+
+test "nemo budget and tool choice" {
+    let words: Vec<u64> = Vec.new()
+    for w in 0..7 { words.push(101 + w) }
+    let pieces: Vec<(u64, str)> = Vec.new()
+    pieces.push((9010, "[THINK]"))
+    pieces.push((9011, "[/THINK]"))
+    pieces.push((9003, "[TOOL_CALLS]"))
+    pieces.push((9004, "[ARGS]"))
+    for w in 0..7 { pieces.push((101 + w, " x")) }
+    // the budget: three reasoning tokens, then [/THINK] forced
+    let script: Vec<u64> = Vec.new()
+    script.push(9010)
+    for w in words { script.push(w) }
+    let (out, _) = nemo_test_steered(nemo_steer_new(.Some(9010), .Some(9011), .Some(9004), [2], 3), script.view_of(), pieces.view_of())
+    assert out[0] == 9010 && out[1] == 101 && out[2] == 102 && out[3] == 103 && out[4] == 9011
+    assert out.slice(5, out.len()) == script.slice(5, script.len())
+    // a named function: after the think block its call starts,
+    // EOS held off before it; the grammar flag lands on [ARGS]
+    let q = nemo_test_req(true, true, .Some("get_weather"))
+    let st = nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], q, 0)?
+    let script2: Vec<u64> = Vec.new()
+    script2.push(9010)
+    script2.push(101)
+    script2.push(2)
+    script2.push(9011)
+    for _ in 0..8 { script2.push(102) }
+    let (out2, st2) = nemo_test_steered(st, script2.view_of(), pieces.view_of())
+    assert out2[0] == 9010 && out2[1] == 101
+    assert out2[2] != 2
+    let at: u64 = 0
+    for i in 0..out2.len() { if out2[i] == 9003 { at = i } }
+    assert out2[at] == 9003 && out2[at + 1] == 201 && out2[at + 2] == 202 && out2[at + 3] == 9004
+    assert st2.grammar_ready
+    // no think block: the call starts at once
+    let st3 = nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], nemo_test_req(true, true, .Some("get_weather")), 0)?
+    let script3: Vec<u64> = Vec.new()
+    script3.push(101)
+    for _ in 0..5 { script3.push(102) }
+    let (out3, _) = nemo_test_steered(st3, script3.view_of(), pieces.view_of())
+    assert out3[0] == 9003
+    // "required": [TOOL_CALLS] forced, the name is the model's
+    let st4 = nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], nemo_test_req(true, true, .None), 0)?
+    let (out4, _) = nemo_test_steered(st4, [101, 102], pieces.view_of())
+    assert out4 == [9003, 102]
+    // "none": the model cannot start a call; "auto": it may
+    let st5 = nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], nemo_test_req(false, false, .None), 0)?
+    let (out5, _) = nemo_test_steered(st5, [9003], pieces.view_of())
+    assert out5[0] != 9003
+    let st6 = nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], nemo_test_req(true, false, .None), 0)?
+    let (out6, _) = nemo_test_steered(st6, [9003], pieces.view_of())
+    assert out6[0] == 9003
+    // a continued reasoning: no call before the think block ends
+    let st7 = nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], nemo_test_req(true, true, .Some("get_weather")), 0)?
+    st7.think_open = true
+    let (out7, _) = nemo_test_steered(st7, [101, 102], pieces.view_of())
+    assert out7 == [101, 102]
+    // a name outside the tools is an error
+    let bad = try { nemo_steer_for_request(.Some(9010), .Some(9011), .Some(9004), [2], nemo_test_req(true, true, .Some("nope")), 0)?; false } catch { _ => true }
+    assert bad
+}
+
+test "nemo request sampler fields and seeds" {
+    let base = sampler_greedy()
+    let f = nemo_request_fields_none()
+    f.temperature = .Some(0.7)
+    f.dry_multiplier = .Some(0.8)
+    let brk: Vec<bool> = Vec.filled(10, false)
+    brk[3] = true
+    let s = nemo_request_sampler(base, f, brk, .Some(5))?
+    assert s.temp == 0.7 && s.dry_mult == 0.8 && s.dry_breakers.len() == 10 && s.dry_breakers[3]
+    assert s.rng == seed(.Some(5))?
+    let f2 = nemo_request_fields_none()
+    let s2 = nemo_request_sampler(base, f2, Vec.new(), .Some(5))?
+    assert s2.dry_breakers.is_empty()
+    let f3 = nemo_request_fields_none()
+    f3.seed = .Some(7)
+    let s3 = nemo_request_sampler(base, f3, Vec.new(), .Some(5))?
+    assert s3.rng == seed(.Some(7))?
+    assert nemo_request_sampler(base, nemo_request_fields_none(), Vec.new(), .Some(5))?.rng == s2.rng
+}
