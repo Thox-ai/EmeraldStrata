@@ -1,0 +1,950 @@
+// Port of src/vision/image.rs (663 lines) - image geometry, preprocessing
+// math and header parsing, pure over supplied pixel data and bytes.
+//
+// Ported completely: Rgb -> PreprocessedImage normalisation (from_u8),
+// smart_resize (the llama.cpp mtmd size calc, beta form), the Muse
+// Glimmer target size, resize_bilinear (align corners), the two ggml
+// interpolate forms over interleaved [pixel][channel] planes
+// (resize_bilinear_f32, resize_bilinear_antialias_f32), the Pillow
+// fixed-point Lanczos-3 resize (PRECISION_BITS 22, same weight
+// quantisation and rounding offset), stream_dimensions over supplied
+// bytes for PNG / JPEG / WebP (returns the consumed byte count as a
+// third value, the oracle test's CountingReader position), data URL
+// payload split and base64 decode, the data-URL header read (the
+// oracle decodes base64 lazily and stops at the header; the port
+// decodes one 4-character group at a time and retries the header
+// parse, so bytes after the header are likewise never decoded), URL
+// host extraction, the public-address policy (is_public_ip incl. the
+// NAT64 and 6to4 recursion and the deliberate 198.18.0.0/15 allowance)
+// and the check_public_url decision over a supplied resolution.
+//
+// NOT PORTED, declared: decode_bytes / decode_path (the image crate's
+// codecs), dimensions_from_bytes (the image crate's header fallback),
+// the TIFF branch of stream_dimensions (the oracle hands TIFF to the
+// image crate), fetch and the guarded HTTP agent (network IO; the two
+// network oracle tests stay Rust-side), the file and HTTP transports
+// of load_bytes / load_image / image_dimensions (their routing and
+// limit decisions are ported; the bytes arrive supplied), and full
+// URL parsing (the url crate; host extraction here covers well-formed
+// http(s) URLs and does not case-fold the host). Base64 failures
+// collapse to the oracle's context string "decode data URL base64"
+// (the base64 crate's detail text is not reproduced). IP literals in
+// tests are parsed by the port's own literal parser (img_parse_ip);
+// DNS resolution itself arrives supplied to img_check_public_url.
+
+namespace emeraldstrata
+
+pub enum ImgError {
+    Msg { msg: str },
+    Truncated,
+    TruncatedSeg,
+}
+
+pub fn img_err_text(e: ImgError) -> str {
+    if e is .Msg { msg } { return msg.clone() }
+    if e is .TruncatedSeg { return "truncated JPEG segment" }
+    "failed to fill whole buffer"
+}
+
+pub struct VisRgb {
+    width: u64,
+    height: u64,
+    px: Vec<u8>,
+}
+
+pub struct PreprocessedImage {
+    width: u64,
+    height: u64,
+    rgb: Vec<f32>,
+}
+
+priv fn img_max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn img_max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn img_min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn img_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+priv fn img_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if b > std.u64.MAX / a { return std.u64.MAX }
+    a * b
+}
+
+// PreprocessedImage::from_u8: v / 255 then (v - mean[c]) / std[c] with
+// c = i % 3 over the RGB triples.
+pub fn img_from_u8(width: u64, height: u64, bytes: [u8], mean: Vec<f32>, stdv: Vec<f32>) -> PreprocessedImage fails { ImgError } {
+    if bytes.len() != width * height * 3 {
+        fail .Msg { msg: "image buffer has ${bytes.len()} bytes for ${width}x${height}" }
+    }
+    let rgb: Vec<f32> = Vec.new()
+    for i in 0..bytes.len() {
+        let v = bytes[i].to_f32() / 255.0
+        rgb.push((v - mean[i % 3]) / stdv[i % 3])
+    }
+    PreprocessedImage { width: width, height: height, rgb: rgb }
+}
+
+priv fn img_round_by(x: f64, a: u64) -> u64 { img_max_u64((x / a.to_f64()).round().to_u64(), 1) * a }
+priv fn img_ceil_by(x: f64, a: u64) -> u64 { img_max_u64((x / a.to_f64()).ceil().to_u64(), 1) * a }
+priv fn img_floor_by(x: f64, a: u64) -> u64 { img_max_u64((x / a.to_f64()).floor().to_u64(), 1) * a }
+
+// llama.cpp mtmd calc_size_preserved_ratio (via image.rs smart_resize).
+pub fn img_smart_resize(w: u64, h: u64, align_in: u64, min_pixels: u64, max_pixels: u64) -> (u64, u64) {
+    if w == 0 || h == 0 { let a = img_max_u64(align_in, 1); return (a, a) }
+    let a = img_max_u64(align_in, 1)
+    let h_bar = img_max_u64(img_round_by(h.to_f64(), a), a)
+    let w_bar = img_max_u64(img_round_by(w.to_f64(), a), a)
+    if img_sat_mul(h_bar, w_bar) > max_pixels {
+        let beta = std.f64.sqrt((h.to_f64() * w.to_f64()) / max_pixels.to_f64())
+        return (img_max_u64(img_floor_by(w.to_f64() / beta, a), a), img_max_u64(img_floor_by(h.to_f64() / beta, a), a))
+    }
+    if img_sat_mul(h_bar, w_bar) < min_pixels {
+        let beta = std.f64.sqrt(min_pixels.to_f64() / (h.to_f64() * w.to_f64()))
+        return (img_ceil_by(w.to_f64() * beta, a), img_ceil_by(h.to_f64() * beta, a))
+    }
+    (w_bar, h_bar)
+}
+
+// The Muse Glimmer patch grid: floor/ceil candidates scored by
+// |nph / npw - img_h / img_w|, exact ties keep more tokens.
+pub fn img_muse_glimmer_target_size(img_w: u64, img_h: u64, patch_hw_in: u64, max_tokens: u64) -> (u64, u64) {
+    let p = img_max_u64(patch_hw_in, 1)
+    let i_nph = img_h.to_f64() / p.to_f64()
+    let i_npw = img_w.to_f64() / p.to_f64()
+    let ratio = if i_nph > 0.0 { i_npw / i_nph } else { 1.0 }
+    if i_nph * i_npw > max_tokens.to_f64() {
+        i_nph = std.f64.sqrt(max_tokens.to_f64() / ratio)
+        i_npw = i_nph * ratio
+    }
+    let hs: Vec<i64> = Vec.new()
+    hs.push(i_nph.floor().to_i64())
+    hs.push(i_nph.ceil().to_i64())
+    let ws: Vec<i64> = Vec.new()
+    ws.push(i_npw.floor().to_i64())
+    ws.push(i_npw.ceil().to_i64())
+    let target_ar = img_h.to_f64() / img_w.to_f64()
+    let best_nph: i64 = -1
+    let best_npw: i64 = -1
+    let best_d: f64 = 0.0
+    for nph in hs {
+        for npw in ws {
+            if nph < 1 || npw < 1 || nph * npw > max_tokens.to_i64() { continue }
+            let d = std.f64.abs(nph.to_f64() / npw.to_f64() - target_ar)
+            let n_tokens = nph * npw
+            let best_n_tokens = best_nph * best_npw
+            if best_nph < 0 || d < best_d || (d == best_d && n_tokens > best_n_tokens) {
+                best_nph = nph
+                best_npw = npw
+                best_d = d
+            }
+        }
+    }
+    if best_nph < 0 {
+        best_nph = img_max_i64(i_nph.round().to_i64(), 1)
+        best_npw = img_max_i64(i_npw.round().to_i64(), 1)
+    }
+    (best_npw.to_u64() * p, best_nph.to_u64() * p)
+}
+
+// resize_bilinear: align-corners over the u8 triples.
+pub fn img_resize_bilinear(move src: VisRgb, width: u64, height: u64) -> VisRgb {
+    let sw = src.width
+    let sh = src.height
+    if sw == width && sh == height { return src }
+    let out: Vec<u8> = Vec.new()
+    if width == 0 || height == 0 { return VisRgb { width: width, height: height, px: out } }
+    let x_ratio = if width > 1 { (sw - 1).to_f32() / (width - 1).to_f32() } else { 0.0 }
+    let y_ratio = if height > 1 { (sh - 1).to_f32() / (height - 1).to_f32() } else { 0.0 }
+    let s = src.px.view_of()
+    for y in 0..height {
+        let py = y.to_f32() * y_ratio
+        let y0 = img_min_i64(py.to_i64(), sh.to_i64() - 1).to_u64()
+        let y1 = img_min_i64(y0.to_i64() + 1, sh.to_i64() - 1).to_u64()
+        let yf = py - y0.to_f32()
+        for x in 0..width {
+            let px = x.to_f32() * x_ratio
+            let x0 = img_min_i64(px.to_i64(), sw.to_i64() - 1).to_u64()
+            let x1 = img_min_i64(x0.to_i64() + 1, sw.to_i64() - 1).to_u64()
+            let xf = px - x0.to_f32()
+            for c in 0..3 {
+                let i00 = (y0 * sw + x0) * 3 + c
+                let i10 = (y0 * sw + x1) * 3 + c
+                let i01 = (y1 * sw + x0) * 3 + c
+                let i11 = (y1 * sw + x1) * 3 + c
+                let top = s[i00].to_f32() * (1.0 - xf) + s[i10].to_f32() * xf
+                let bot = s[i01].to_f32() * (1.0 - xf) + s[i11].to_f32() * xf
+                let v = top * (1.0 - yf) + bot * yf
+                out.push(std.f32.clamp(std.f32.round(v), 0.0, 255.0).to_u8())
+            }
+        }
+    }
+    VisRgb { width: width, height: height, px: out }
+}
+
+// resize_bilinear_f32: the ggml_interpolate bilinear form over
+// interleaved planes (pixel-major, n_embd channels per pixel).
+pub fn img_resize_bilinear_f32(src: [f32], n_embd: u64, sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(n_embd * dw * dh, 0.0)
+    if sw == dw && sh == dh {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return dst
+    }
+    let sf0 = dw.to_f32() / sw.to_f32()
+    let sf1 = dh.to_f32() / sh.to_f32()
+    let pixel_offset: f32 = 0.5
+    for y in 0..dh {
+        let yf = (y.to_f32() + pixel_offset) / sf1 - pixel_offset
+        let y0_i = yf.floor().to_i64()
+        let y1_i = y0_i + 1
+        let y0 = img_clamp_i64(y0_i, 0, sh.to_i64() - 1).to_u64()
+        let y1 = img_clamp_i64(y1_i, 0, sh.to_i64() - 1).to_u64()
+        let dy = std.f32.clamp(yf - y0_i.to_f32(), 0.0, 1.0)
+        for x in 0..dw {
+            let xf = (x.to_f32() + pixel_offset) / sf0 - pixel_offset
+            let x0_i = xf.floor().to_i64()
+            let x1_i = x0_i + 1
+            let x0 = img_clamp_i64(x0_i, 0, sw.to_i64() - 1).to_u64()
+            let x1 = img_clamp_i64(x1_i, 0, sw.to_i64() - 1).to_u64()
+            let dx = std.f32.clamp(xf - x0_i.to_f32(), 0.0, 1.0)
+            let i00 = (x0 + sw * y0) * n_embd
+            let i10 = (x1 + sw * y0) * n_embd
+            let i01 = (x0 + sw * y1) * n_embd
+            let i11 = (x1 + sw * y1) * n_embd
+            let w00 = (1.0 - dx) * (1.0 - dy)
+            let w10 = dx * (1.0 - dy)
+            let w01 = (1.0 - dx) * dy
+            let w11 = dx * dy
+            let dst_off = (x + dw * y) * n_embd
+            for c in 0..n_embd {
+                dst[dst_off + c] = src[i00 + c] * w00 + src[i10 + c] * w10 + src[i01 + c] * w01 + src[i11 + c] * w11
+            }
+        }
+    }
+    dst
+}
+
+// resize_bilinear_antialias_f32: the ggml triangle-kernel form.
+pub fn img_resize_bilinear_antialias_f32(src: [f32], n_embd: u64, sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(n_embd * dw * dh, 0.0)
+    if sw == dw && sh == dh {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return dst
+    }
+    let sf0 = dw.to_f32() / sw.to_f32()
+    let sf1 = dh.to_f32() / sh.to_f32()
+    let pixel_offset: f32 = 0.5
+    let support0 = std.f32.max(1.0, 1.0 / sf0)
+    let invscale0 = 1.0 / support0
+    let support1 = std.f32.max(1.0, 1.0 / sf1)
+    let invscale1 = 1.0 / support1
+    for y in 0..dh {
+        let yf = (y.to_f32() + pixel_offset) / sf1
+        let y_min = img_max_i64((yf - support1 + pixel_offset).to_i64(), 0).to_u64()
+        let y_max = img_min_i64((yf + support1 + pixel_offset).to_i64(), sh.to_i64()).to_u64()
+        for x in 0..dw {
+            let xf = (x.to_f32() + pixel_offset) / sf0
+            let x_min = img_max_i64((xf - support0 + pixel_offset).to_i64(), 0).to_u64()
+            let x_max = img_min_i64((xf + support0 + pixel_offset).to_i64(), sw.to_i64()).to_u64()
+            let wsum: f32 = 0.0
+            let pixels: Vec<(u64, f32)> = Vec.new()
+            for sy in y_min..y_max {
+                let wy = std.f32.max(1.0 - std.f32.abs((sy.to_f32() - yf + pixel_offset) * invscale1), 0.0)
+                for sx in x_min..x_max {
+                    let wx = std.f32.max(1.0 - std.f32.abs((sx.to_f32() - xf + pixel_offset) * invscale0), 0.0)
+                    let w = wx * wy
+                    if w > 0.0 { pixels.push((sx + sw * sy, w)); wsum = wsum + w }
+                }
+            }
+            let dst_off = x + dw * y
+            if wsum <= 0.0 { continue }
+            for c in 0..n_embd {
+                let val: f32 = 0.0
+                for (idx, w) in pixels { val = val + src[c + n_embd * idx] * w }
+                dst[c + n_embd * dst_off] = val / wsum
+            }
+        }
+    }
+    dst
+}
+
+// ---- Lanczos-3 (Pillow fixed point, PRECISION_BITS 22) ----
+
+priv fn img_lanczos_sinc(v: f64) -> f64 {
+    if v == 0.0 { return 1.0 }
+    let p = v * 3.141592653589793
+    let (s, _) = std.f64.sin_cos(p)
+    s / p
+}
+
+priv fn img_lanczos(x: f64) -> f64 {
+    if x > -3.0 && x < 3.0 { img_lanczos_sinc(x) * img_lanczos_sinc(x / 3.0) } else { 0.0 }
+}
+
+priv fn img_lanczos_precompute(in_size: u64, out_size: u64) -> (Vec<i32>, Vec<i32>, u64) {
+    let scale = in_size.to_f64() / out_size.to_f64()
+    let filterscale = std.f64.max(scale, 1.0)
+    let support = 3.0 * filterscale
+    let ksize = support.ceil().to_u64() * 2 + 1
+    let pre: Vec<f64> = Vec.filled(out_size * ksize, 0.0)
+    let bounds: Vec<i32> = Vec.filled(out_size * 2, 0)
+    let ss = 1.0 / filterscale
+    for xx in 0..out_size {
+        let center = (xx.to_f64() + 0.5) * scale
+        let xmin = img_max_i64((center - support + 0.5).to_i64(), 0)
+        let xmax = img_min_i64((center + support + 0.5).to_i64(), in_size.to_i64())
+        let cnt = img_max_i64(xmax - xmin, 0).to_u64()
+        let ww: f64 = 0.0
+        for x in 0..cnt {
+            let w = img_lanczos((x.to_f64() + xmin.to_f64() - center + 0.5) * ss)
+            pre[xx * ksize + x] = w
+            ww = ww + w
+        }
+        if ww != 0.0 {
+            for x in 0..cnt { pre[xx * ksize + x] = pre[xx * ksize + x] / ww }
+        }
+        bounds[xx * 2] = xmin.to_i32()
+        bounds[xx * 2 + 1] = cnt.to_i32()
+    }
+    let weights: Vec<i32> = Vec.new()
+    for w in pre {
+        let rounded = w * 4194304.0 + (if w < 0.0 { -0.5 } else { 0.5 })
+        weights.push(rounded.to_i32())
+    }
+    (bounds, weights, ksize)
+}
+
+priv fn img_clip8(v: i32) -> u8 { img_clamp_i64(v.to_i64(), 0, 255).to_u8() }
+
+priv fn img_resample_h(src: [u8], in_nx: u64, in_ny: u64, out_nx: u64, ksize: u64, bounds: [i32], weights: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for yy in 0..in_ny {
+        for xx in 0..out_nx {
+            let xmin = bounds[xx * 2].to_u64()
+            let xcnt = bounds[xx * 2 + 1].to_u64()
+            let s0: i32 = 1i32 << 21
+            let s1: i32 = 1i32 << 21
+            let s2: i32 = 1i32 << 21
+            for x in 0..xcnt {
+                let base = (yy * in_nx + xmin + x) * 3
+                let kw = weights[xx * ksize + x]
+                s0 = s0 + src[base].to_i32() * kw
+                s1 = s1 + src[base + 1].to_i32() * kw
+                s2 = s2 + src[base + 2].to_i32() * kw
+            }
+            out.push(img_clip8(s0 >> 22))
+            out.push(img_clip8(s1 >> 22))
+            out.push(img_clip8(s2 >> 22))
+        }
+    }
+    out
+}
+
+priv fn img_resample_v(src: [u8], in_nx: u64, out_ny: u64, ksize: u64, bounds: [i32], weights: [i32]) -> Vec<u8> {
+    let row_elems = in_nx * 3
+    let out: Vec<u8> = Vec.new()
+    for yy in 0..out_ny {
+        let ymin = bounds[yy * 2].to_u64()
+        let ycnt = bounds[yy * 2 + 1].to_u64()
+        let acc: Vec<i32> = Vec.filled(row_elems, 1i32 << 21)
+        for y in 0..ycnt {
+            let w = weights[yy * ksize + y]
+            let base = (ymin + y) * row_elems
+            for i in 0..row_elems { acc[i] = acc[i] + src[base + i].to_i32() * w }
+        }
+        for i in 0..row_elems { out.push(img_clip8(acc[i] >> 22)) }
+    }
+    out
+}
+
+pub fn img_resize_lanczos(move src: VisRgb, width: u64, height: u64) -> VisRgb fails { ImgError } {
+    if width == 0 || height == 0 || width > 65536 || height > 65536 {
+        fail .Msg { msg: "resize target ${width}x${height} is out of range" }
+    }
+    let sw = src.width
+    let sh = src.height
+    if sw == width && sh == height { return src }
+    let raw = src.px.view_of()
+    let bytes: Vec<u8> = if sw != width && sh != height {
+        let (bh, wh, kh) = img_lanczos_precompute(sw, width)
+        let (bv, wv, kv) = img_lanczos_precompute(sh, height)
+        let tmp = img_resample_h(raw, sw, sh, width, kh, bh.view_of(), wh.view_of())
+        img_resample_v(tmp.view_of(), width, height, kv, bv.view_of(), wv.view_of())
+    } else if sw != width {
+        let (bh, wh, kh) = img_lanczos_precompute(sw, width)
+        img_resample_h(raw, sw, sh, width, kh, bh.view_of(), wh.view_of())
+    } else {
+        let (bv, wv, kv) = img_lanczos_precompute(sh, height)
+        img_resample_v(raw, sw, height, kv, bv.view_of(), wv.view_of())
+    }
+    VisRgb { width: width, height: height, px: bytes }
+}
+
+// ---- stream_dimensions over supplied bytes ----
+
+priv fn img_rd(b: Vec<u8>, p: u64, n: u64) -> (Vec<u8>, u64) fails { ImgError } {
+    if p + n > b.len() { fail .Truncated }
+    (b.slice(p, p + n), p + n)
+}
+
+priv fn img_sub4(o: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..4 { out.push(o[at + i]) }
+    out
+}
+
+priv fn img_be16(b: [u8]) -> u64 { b[0].to_u64() * 256 + b[1].to_u64() }
+priv fn img_be32(b: [u8]) -> u64 { b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64() }
+priv fn img_le16(a: u8, c: u8) -> u64 { a.to_u64() + c.to_u64() * 256 }
+priv fn img_le24(b: [u8], i: u64) -> u64 { b[i].to_u64() + b[i + 1].to_u64() * 256 + b[i + 2].to_u64() * 65536 }
+priv fn img_le32(b: [u8]) -> u64 { b[0].to_u64() + b[1].to_u64() * 256 + b[2].to_u64() * 65536 + b[3].to_u64() * 16777216 }
+
+priv fn img_is_sof(m: u8) -> bool {
+    (m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb) || (m >= 0xcd && m <= 0xcf)
+}
+
+// Returns (width, height, consumed). The TIFF branch is the image
+// crate's in the oracle and is declared not ported (see header).
+pub fn img_stream_dimensions(bytes: Vec<u8>) -> (u64, u64, u64) fails { ImgError } {
+    let b = bytes
+    let (first, p0) = img_rd(b, 0, 2)?
+    if first[0] == 0x89 && first[1] == 0x50 {
+        let (sig, p1) = img_rd(b, p0, 14)?
+        let want: Vec<u8> = Vec.new()
+        want.push(0x4e); want.push(0x47); want.push(13); want.push(10); want.push(26); want.push(10)
+        want.push(0); want.push(0); want.push(0); want.push(13)
+        want.push(0x49); want.push(0x48); want.push(0x44); want.push(0x52)
+        if sig != want { fail .Msg { msg: "invalid PNG header" } }
+        let (wb, p2) = img_rd(b, p1, 4)?
+        let (hb, p3) = img_rd(b, p2, 4)?
+        let w = img_be32(wb.view_of())
+        let h = img_be32(hb.view_of())
+        if w == 0 || h == 0 { fail .Msg { msg: "empty image dimensions" } }
+        return (w, h, p3)
+    }
+    if first[0] == 0xff && first[1] == 0xd8 {
+        let p = p0
+        let jw: u64 = 0
+        let jh: u64 = 0
+        let done = false
+        while !done {
+            let (m, p1) = img_rd(b, p, 1)?
+            if m[0] != 0xff { fail .Msg { msg: "invalid JPEG marker" } }
+            let (mb, p2) = img_rd(b, p1, 1)?
+            let marker = mb[0]
+            p = p2
+            while marker == 0xff {
+                let (nb, np) = img_rd(b, p, 1)?
+                marker = nb[0]
+                p = np
+            }
+            if marker == 0xda || marker == 0xd9 { fail .Msg { msg: "JPEG frame header missing" } }
+            if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+            let (lb, p3) = img_rd(b, p, 2)?
+            let len = img_be16(lb.view_of())
+            if len < 2 { fail .Msg { msg: "invalid JPEG segment length" } }
+            if img_is_sof(marker) {
+                if len < 8 { fail .Msg { msg: "invalid JPEG frame length" } }
+                let (_, p4) = img_rd(b, p3, 1)?
+                let (hb, p5) = img_rd(b, p4, 2)?
+                let (wb, p6) = img_rd(b, p5, 2)?
+                jh = img_be16(hb.view_of())
+                jw = img_be16(wb.view_of())
+                p = p6
+                done = true
+            } else {
+                let skip = len - 2
+                if p3 + skip > b.len() { fail .TruncatedSeg }
+                p = p3 + skip
+            }
+        }
+        if jw == 0 || jh == 0 { fail .Msg { msg: "empty image dimensions" } }
+        return (jw, jh, p)
+    }
+    if first[0] == 0x52 && first[1] == 0x49 {
+        let (header, p1) = img_rd(b, p0, 18)?
+        let webp = header[6] == 0x57 && header[7] == 0x45 && header[8] == 0x42 && header[9] == 0x50
+        if !(header[0] == 0x46 && header[1] == 0x46 && webp) { fail .Msg { msg: "invalid WebP header" } }
+        if header[10] == 0x56 && header[11] == 0x50 && header[12] == 0x38 && header[13] == 0x20 {
+            // lossy VP8
+            let (frame, p2) = img_rd(b, p1, 10)?
+            if !(frame[3] == 0x9d && frame[4] == 1 && frame[5] == 0x2a) { fail .Msg { msg: "invalid VP8 frame" } }
+            let w = img_le16(frame[6], frame[7]) & 0x3fff
+            let h = img_le16(frame[8], frame[9]) & 0x3fff
+            if w == 0 || h == 0 { fail .Msg { msg: "empty image dimensions" } }
+            return (w, h, p2)
+        }
+        if header[10] == 0x56 && header[11] == 0x50 && header[12] == 0x38 && header[13] == 0x4c {
+            let (s, p2) = img_rd(b, p1, 1)?
+            if s[0] != 0x2f { fail .Msg { msg: "invalid VP8L signature" } }
+            let (bb, p3) = img_rd(b, p2, 4)?
+            let bits = img_le32(bb.view_of())
+            let w = (bits & 0x3fff) + 1
+            let h = ((bits >> 14) & 0x3fff) + 1
+            return (w, h, p3)
+        }
+        if header[10] == 0x56 && header[11] == 0x50 && header[12] == 0x38 && header[13] == 0x58 {
+            let (canvas, p2) = img_rd(b, p1, 10)?
+            let w = img_le24(canvas.view_of(), 4) + 1
+            let h = img_le24(canvas.view_of(), 7) + 1
+            return (w, h, p2)
+        }
+        fail .Msg { msg: "unsupported WebP header" }
+    }
+    if (first[0] == 0x49 && first[1] == 0x49) || (first[0] == 0x4d && first[1] == 0x4d) {
+        fail .Msg { msg: "TIFF dimensions come from the image crate in the oracle; not ported" }
+    }
+    fail .Msg { msg: "unrecognized image format" }
+}
+
+// ---- data URLs and base64 ----
+
+pub fn img_data_payload(rest: str) -> str fails { ImgError } {
+    let at = try { rest.find(",")? } catch { _ => fail .Msg { msg: "data URL without a comma" } }
+    let meta = rest[0..at]
+    if !meta.contains(";base64") { fail .Msg { msg: "only base64 data URLs are supported" } }
+    rest[at + 1..rest.len()]
+}
+
+priv fn img_b64_val(c: u8) -> Option<u8> {
+    if c >= 65 && c <= 90 { return .Some(c - 65) }
+    if c >= 97 && c <= 122 { return .Some(c - 97 + 26) }
+    if c >= 48 && c <= 57 { return .Some(c - 48 + 52) }
+    if c == 43 { return .Some(62) }
+    if c == 47 { return .Some(63) }
+    .None
+}
+
+// Strict STANDARD-alphabet decode (length a multiple of 4, '=' only as
+// the final group's tail). Failures carry the oracle's context string.
+pub fn img_base64_decode(s: str) -> Vec<u8> fails { ImgError } {
+    let b = std.bytes.of_str(s.clone())
+    if b.len() % 4 != 0 { fail .Msg { msg: "decode data URL base64" } }
+    let out: Vec<u8> = Vec.new()
+    let groups = b.len() / 4
+    for g in 0..groups {
+        let i = g * 4
+        let last = g == groups - 1
+        let v: Vec<i64> = Vec.new()
+        for j in 0..4 {
+            let c = b[i + j]
+            if c == 61 { v.push(-1) }
+            else if img_b64_val(c) is .Some(x) { v.push(x.to_i64()) }
+            else { fail .Msg { msg: "decode data URL base64" } }
+        }
+        let pads: u64 = 0
+        for j in 0..4 { if v[j] < 0 { pads = pads + 1 } }
+        if pads > 0 {
+            if !last || pads > 2 { fail .Msg { msg: "decode data URL base64" } }
+            if pads == 1 && !(v[0] >= 0 && v[1] >= 0 && v[2] >= 0 && v[3] < 0) { fail .Msg { msg: "decode data URL base64" } }
+            if pads == 2 && !(v[0] >= 0 && v[1] >= 0 && v[2] < 0 && v[3] < 0) { fail .Msg { msg: "decode data URL base64" } }
+        }
+        let n = (v[0] << 18) | (v[1] << 12) | (img_max_i64(v[2], 0) << 6) | img_max_i64(v[3], 0)
+        out.push((n >> 16).to_u8())
+        if pads < 2 { out.push((n >> 8).to_u8()) }
+        if pads < 1 { out.push(n.to_u8()) }
+    }
+    out
+}
+
+pub fn img_decode_data_url(rest: str) -> Vec<u8> fails { ImgError } {
+    img_base64_decode(img_data_payload(rest)?)?
+}
+
+// image_dimensions for a data: URL: base64 is decoded one group at a
+// time and the header parse retried, mirroring the oracle's lazy
+// decoder (content past the header is never decoded).
+pub fn img_dimensions_data_url(rest: str) -> (u64, u64) fails { ImgError } {
+    let payload = img_data_payload(rest)?
+    let pb = std.bytes.of_str(payload.clone())
+    let decoded: Vec<u8> = Vec.new()
+    let pos: u64 = 0
+    let last_err: ImgError = .Truncated
+    loop {
+        let got: Option<(u64, u64, u64)> = try { .Some(img_stream_dimensions(decoded.clone())?) } catch { e => if e is .Truncated || e is .TruncatedSeg { last_err = e; .None } else { fail e } }
+        if got is .Some((w, h, _)) { return (w, h) }
+        if pos >= pb.len() { fail last_err }
+        let take = img_min_i64((pb.len() - pos).to_i64(), 4).to_u64()
+        let chunk = std.text.from_utf8_lossy(pb.slice(pos, pos + take))
+        let part = img_base64_decode(chunk)?
+        for byte in part { decoded.push(byte) }
+        pos = pos + take
+    }
+}
+
+// ---- source routing and the remote-fetch decisions ----
+
+pub enum ImgRoute { Data, Http, File }
+
+pub fn img_route(src: str) -> ImgRoute {
+    if src.starts_with("data:") { return .Data }
+    if src.starts_with("http://") || src.starts_with("https://") { return .Http }
+    .File
+}
+
+// load_remote_bytes' checks: the source must be data:/http(s) and the
+// (supplied) body must fit the limit.
+pub fn img_remote_check(src: str, n: u64, max: u64) -> () fails { ImgError } {
+    if img_route(src.clone()) is .File { fail .Msg { msg: "source is not a data: or http(s) URL" } }
+    if n > max { fail .Msg { msg: "${n} bytes exceed the limit of ${max}" } }
+}
+
+// ---- URL host and the public-address policy ----
+
+pub fn img_url_host(url: str) -> Option<str> {
+    let rest: str = if url.starts_with("http://") { url[7..url.len()] }
+        else if url.starts_with("https://") { url[8..url.len()] }
+        else { return .None }
+    let b = std.bytes.of_str(rest.clone())
+    let end = rest.len()
+    for i in 0..b.len() {
+        if b[i] == 47 || b[i] == 63 || b[i] == 35 { end = i; break }
+    }
+    let authority = rest[0..end]
+    let ab = std.bytes.of_str(authority.clone())
+    let at: i64 = -1
+    for i in 0..ab.len() { if ab[i] == 64 { at = i.to_i64() } }
+    let hostport = if at >= 0 { authority[(at.to_u64() + 1)..authority.len()] } else { authority }
+    if hostport.starts_with("[") {
+        let hb = std.bytes.of_str(hostport.clone())
+        for i in 0..hb.len() {
+            if hb[i] == 93 {
+                let h = hostport[1..i]
+                if h.is_empty() { return .None }
+                return .Some(h.clone())
+            }
+        }
+        return .None
+    }
+    let hb = std.bytes.of_str(hostport.clone())
+    let hend = hostport.len()
+    for i in 0..hb.len() { if hb[i] == 58 { hend = i; break } }
+    let h = hostport[0..hend]
+    if h.is_empty() { return .None }
+    .Some(h.clone())
+}
+
+pub fn img_parse_ipv4(s: str) -> Option<Vec<u8>> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let out: Vec<u8> = Vec.new()
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return .None }
+        if p.len() > 1 && p.byte(0) == 48 { return .None }
+        let n: u64 = 0
+        for c in std.bytes.of_str(p.clone()) {
+            if c < 48 || c > 57 { return .None }
+            n = n * 10 + (c - 48).to_u64()
+            if n > 255 { return .None }
+        }
+        out.push(n.to_u8())
+    }
+    .Some(out)
+}
+
+priv fn img_hex_val(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 97 + 10).to_u64()) }
+    if c >= 65 && c <= 70 { return .Some((c - 65 + 10).to_u64()) }
+    .None
+}
+
+priv fn img_parse_v6_groups(part: str, mut out: Vec<u8>) -> Option<u64> {
+    if part.is_empty() { return .Some(0) }
+    let groups = part.split(":")
+    let n: u64 = 0
+    for g in groups {
+        if g.contains(".") {
+            if img_parse_ipv4(g.clone()) is .Some(v4) {
+                out.push(v4[0]); out.push(v4[1]); out.push(v4[2]); out.push(v4[3])
+                n = n + 2
+                continue
+            }
+            return .None
+        }
+        if g.is_empty() || g.len() > 4 { return .None }
+        let v: u64 = 0
+        for c in std.bytes.of_str(g.clone()) {
+            if img_hex_val(c) is .Some(d) { v = v * 16 + d } else { return .None }
+        }
+        out.push((v >> 8).to_u8())
+        out.push(v.to_u8())
+        n = n + 1
+    }
+    .Some(n)
+}
+
+pub fn img_parse_ipv6(s: str) -> Option<Vec<u8>> {
+    let halves = s.split("::")
+    if halves.len() > 2 { return .None }
+    let out: Vec<u8> = Vec.new()
+    if halves.len() == 1 {
+        if img_parse_v6_groups(halves[0].clone(), mut out) is .Some(n) {
+            if n == 8 { return .Some(out) }
+        }
+        return .None
+    }
+    let left: Vec<u8> = Vec.new()
+    let right: Vec<u8> = Vec.new()
+    let ln = img_parse_v6_groups(halves[0].clone(), mut left) ?? 99
+    let rn = img_parse_v6_groups(halves[1].clone(), mut right) ?? 99
+    if ln + rn >= 8 { return .None }
+    for byte in left { out.push(byte) }
+    for _ in 0..(8 - ln - rn) { out.push(0); out.push(0) }
+    for byte in right { out.push(byte) }
+    .Some(out)
+}
+
+pub fn img_parse_ip(s: str) -> Option<Vec<u8>> {
+    if s.contains(":") { img_parse_ipv6(s.clone()) } else { img_parse_ipv4(s.clone()) }
+}
+
+priv fn img_v4_public(o: [u8]) -> bool {
+    let a = o[0]
+    let b = o[1]
+    let c = o[2]
+    let d = o[3]
+    if a == 127 { return false }
+    if a == 10 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 255 && b == 255 && c == 255 && d == 255 { return false }
+    if a == 0 && b == 0 && c == 0 && d == 0 { return false }
+    if a >= 224 && a <= 239 { return false }
+    if a == 0 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    if a == 192 && b == 0 && c == 0 { return false }
+    if a >= 240 { return false }
+    true
+}
+
+priv fn img_v6_public(o: [u8]) -> bool {
+    let nat64 = o[0] == 0 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b
+    if nat64 {
+        let inner = true
+        for i in 4..12 { if o[i] != 0 { inner = false } }
+        if inner { return img_v4_public(img_sub4(o, 12).view_of()) }
+    }
+    if o[0] == 0x20 && o[1] == 0x02 { return img_v4_public(img_sub4(o, 2).view_of()) }
+    let zero = true
+    for i in 0..16 { if o[i] != 0 { zero = false } }
+    if zero { return false }
+    let loopback = o[15] == 1
+    if loopback {
+        let rest_zero = true
+        for i in 0..15 { if o[i] != 0 { rest_zero = false } }
+        if rest_zero { return false }
+    }
+    if o[0] == 0xff { return false }
+    if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 { return false }
+    if (o[0] & 0xfe) == 0xfc { return false }
+    true
+}
+
+pub fn img_ip_canonical(move o: Vec<u8>) -> Vec<u8> {
+    if o.len() == 16 {
+        let mapped = o[10] == 0xff && o[11] == 0xff
+        let rest_zero = true
+        for i in 0..10 { if o[i] != 0 { rest_zero = false } }
+        if mapped && rest_zero { return o.slice(12, 16) }
+    }
+    o
+}
+
+pub fn img_is_public_ip(o: Vec<u8>) -> bool {
+    let c = img_ip_canonical(o.clone())
+    if c.len() == 4 { img_v4_public(c.view_of()) } else { img_v6_public(c.view_of()) }
+}
+
+// check_public_url over a supplied resolution: .None is a resolver
+// error ("resolve {host}"), an empty list is "{host} did not resolve".
+pub fn img_check_public_url(url: str, allow_private: bool, resolved: Option<Vec<Vec<u8>>>) -> () fails { ImgError } {
+    if allow_private { return }
+    let host = if img_url_host(url.clone()) is .Some(h) { h } else { fail .Msg { msg: "image URL has no host" } }
+    if resolved is .None { fail .Msg { msg: "resolve ${host}" } }
+    let addrs = resolved ?? Vec.new()
+    if addrs.is_empty() { fail .Msg { msg: "${host} did not resolve" } }
+    for a in addrs {
+        if !img_is_public_ip(a) {
+            fail .Msg { msg: "image URL ${url} resolves to a private or loopback address" }
+        }
+    }
+}
+
+// ---- tests ----
+
+priv fn img_f32_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.000001 }
+
+test "img smart resize matches llama" {
+    // Ported from the oracle's smart_resize_matches_llama.
+    assert img_smart_resize(1000, 500, 32, 8192, 4194304) == (992, 512)
+    let (w, h) = img_smart_resize(10, 10, 32, 8192, 4194304)
+    assert w >= 32 && h >= 32 && w * h >= 8192
+}
+
+test "img muse glimmer target size keeps the patch grid in budget" {
+    assert img_muse_glimmer_target_size(100, 100, 10, 25) == (50, 50)
+    assert img_muse_glimmer_target_size(30, 10, 10, 100) == (30, 10)
+}
+
+test "img from u8 normalises per channel" {
+    let px: Vec<u8> = Vec.new()
+    px.push(255); px.push(0); px.push(128)
+    let mean: Vec<f32> = Vec.new()
+    mean.push(0.5); mean.push(0.0); mean.push(0.0)
+    let stdv: Vec<f32> = Vec.new()
+    stdv.push(0.5); stdv.push(1.0); stdv.push(2.0)
+    let img = img_from_u8(1, 1, px.view_of(), mean, stdv)?
+    assert img_f32_near(img.rgb[0], 1.0)
+    assert img_f32_near(img.rgb[1], 0.0)
+    assert img_f32_near(img.rgb[2], (128.0 / 255.0) / 2.0)
+    let bad = try { img_from_u8(2, 2, px.view_of(), mean, stdv)?; false } catch { e => img_err_text(e).contains("image buffer has 3 bytes for 2x2") }
+    assert bad
+}
+
+test "img bilinear identity" {
+    // Ported from the oracle's bilinear_identity.
+    let px: Vec<u8> = Vec.new()
+    let vals = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+    for v in vals { px.push(v) }
+    let img = VisRgb { width: 2, height: 2, px: px.clone() }
+    let out = img_resize_bilinear(img, 2, 2)
+    assert out.px == px
+}
+
+test "img lanczos averages a two pixel row and keeps identity" {
+    let px: Vec<u8> = Vec.new()
+    px.push(100); px.push(150); px.push(200)
+    px.push(200); px.push(100); px.push(50)
+    let img = VisRgb { width: 2, height: 1, px: px }
+    let out = img_resize_lanczos(img, 1, 1)?
+    assert out.px.len() == 3
+    assert out.px[0] == 150 && out.px[1] == 125 && out.px[2] == 125
+    let px2: Vec<u8> = Vec.new()
+    for v in [9u8, 8, 7, 6, 5, 4] { px2.push(v) }
+    let img2 = VisRgb { width: 2, height: 1, px: px2.clone() }
+    let same = img_resize_lanczos(img2, 2, 1)?
+    assert same.px == px2
+    let bad = try { img_resize_lanczos(VisRgb { width: 1, height: 1, px: px2 }, 0, 1)?; false } catch { e => img_err_text(e) == "resize target 0x1 is out of range" }
+    assert bad
+}
+
+test "img f32 resizes keep identity" {
+    let src: Vec<f32> = Vec.new()
+    for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] { src.push(v) }
+    assert img_resize_bilinear_f32(src.view_of(), 2, 2, 2, 2, 2) == src
+    assert img_resize_bilinear_antialias_f32(src.view_of(), 2, 2, 2, 2, 2) == src
+}
+
+priv fn img_test_png_header(w: u64, h: u64, total: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    for v in [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52] { b.push(v) }
+    b.push((w >> 24).to_u8()); b.push((w >> 16).to_u8()); b.push((w >> 8).to_u8()); b.push(w.to_u8())
+    b.push((h >> 24).to_u8()); b.push((h >> 16).to_u8()); b.push((h >> 8).to_u8()); b.push(h.to_u8())
+    while b.len() < total { b.push(0) }
+    b
+}
+
+test "img dimensions stop before the pixel payload" {
+    // Ported from the oracle's dimensions_stop_before_the_pixel_payload
+    // with hand-built headers in the layouts the parser reads (the
+    // oracle encodes its fixtures with the image crate; those stay
+    // Rust-side).
+    let png = img_test_png_header(37, 19, 70000)
+    let (w, h, used) = img_stream_dimensions(png)?
+    assert (w, h) == (37, 19) && used <= 8192
+    let jpg: Vec<u8> = Vec.new()
+    for v in [0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x13, 0x00, 0x25] { jpg.push(v) }
+    while jpg.len() < 70000 { jpg.push(0) }
+    let (w2, h2, used2) = img_stream_dimensions(jpg)?
+    assert (w2, h2) == (37, 19) && used2 <= 8192
+    let webp: Vec<u8> = Vec.new()
+    for v in std.bytes.of_str("RIFF") { webp.push(v) }
+    for v in [0x24u8, 0x10, 0, 0] { webp.push(v) }
+    for v in std.bytes.of_str("WEBP") { webp.push(v) }
+    for v in std.bytes.of_str("VP8L") { webp.push(v) }
+    for v in [0x05u8, 0, 0, 0, 0x2f, 0x24, 0x80, 0x04, 0x00] { webp.push(v) }
+    while webp.len() < 70000 { webp.push(0) }
+    let (w3, h3, used3) = img_stream_dimensions(webp)?
+    assert (w3, h3) == (37, 19) && used3 <= 8192
+    let lossy: Vec<u8> = Vec.new()
+    for v in std.bytes.of_str("RIFF") { lossy.push(v) }
+    for v in [0x24u8, 0x10, 0, 0] { lossy.push(v) }
+    for v in std.bytes.of_str("WEBP") { lossy.push(v) }
+    for v in std.bytes.of_str("VP8 ") { lossy.push(v) }
+    for v in [0x10u8, 0, 0, 0, 0, 0, 0, 0x9d, 0x01, 0x2a, 37, 0, 19, 0] { lossy.push(v) }
+    let (w4, h4, _) = img_stream_dimensions(lossy)?
+    assert (w4, h4) == (37, 19)
+}
+
+priv fn img_test_b64(data: [u8]) -> str {
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        let n = data[i].to_u64() * 65536 + data[i + 1].to_u64() * 256 + data[i + 2].to_u64()
+        out.push(alpha[((n >> 18) & 63)])
+        out.push(alpha[((n >> 12) & 63)])
+        out.push(alpha[((n >> 6) & 63)])
+        out.push(alpha[(n & 63)])
+        i = i + 3
+    }
+    let rem = data.len() - i
+    if rem == 1 {
+        let n = data[i].to_u64() * 65536
+        out.push(alpha[((n >> 18) & 63)])
+        out.push(alpha[((n >> 12) & 63)])
+        out.push(61)
+        out.push(61)
+    } else if rem == 2 {
+        let n = data[i].to_u64() * 65536 + data[i + 1].to_u64() * 256
+        out.push(alpha[((n >> 18) & 63)])
+        out.push(alpha[((n >> 12) & 63)])
+        out.push(alpha[((n >> 6) & 63)])
+        out.push(61)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "img data url header read never decodes past the header" {
+    // Ported from the oracle's image_dimensions_reads_data_url_header:
+    // the payload after the header is invalid base64 and must not be
+    // reached.
+    let png = img_test_png_header(37, 19, 4096)
+    let rest = "image/png;base64,${img_test_b64(png.view_of())}!"
+    let (w, h) = img_dimensions_data_url(rest)?
+    assert (w, h) == (37, 19)
+    let roundtrip = img_decode_data_url("image/png;base64,${img_test_b64(png.view_of())}")?
+    assert roundtrip == png
+    let no_comma = try { img_data_payload("image/png;base64")?; false } catch { e => img_err_text(e) == "data URL without a comma" }
+    assert no_comma
+    let not_b64 = try { img_data_payload("image/png,AAAA")?; false } catch { e => img_err_text(e) == "only base64 data URLs are supported" }
+    assert not_b64
+}
+
+test "img guard refuses non public hosts" {
+    // Ported from the oracle's guard_refuses_non_public_hosts; the
+    // literal hosts resolve to themselves, supplied as parsed octets.
+    let refused = ["127.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:169.254.169.254]", "100.100.100.100", "240.0.0.1", "192.0.0.1", "[64:ff9b::a9fe:a9fe]", "[64:ff9b::7f00:1]", "[2002:7f00:1::]", "0.1.2.3"]
+    for host in refused {
+        let url = "http://${host}/x"
+        let name = img_url_host(url.clone()) ?? ""
+        let addr = img_parse_ip(name.clone()) ?? Vec.new()
+        let addrs: Vec<Vec<u8>> = Vec.new()
+        addrs.push(addr)
+        let blocked = try { img_check_public_url(url.clone(), false, .Some(addrs))?; false } catch { _ => true }
+        assert blocked
+    }
+    let allowed = ["8.8.8.8", "[64:ff9b::808:808]", "198.18.0.1"]
+    for host in allowed {
+        let url = "http://${host}/x"
+        let name = img_url_host(url.clone()) ?? ""
+        let addr = img_parse_ip(name.clone()) ?? Vec.new()
+        let addrs: Vec<Vec<u8>> = Vec.new()
+        addrs.push(addr)
+        img_check_public_url(url.clone(), false, .Some(addrs))?
+    }
+    let no_host = try { img_check_public_url("http:///x", false, .None)?; false } catch { e => img_err_text(e) == "image URL has no host" }
+    assert no_host
+    let unresolved = try { img_check_public_url("http://example.com/x", false, .Some(Vec.new()))?; false } catch { e => img_err_text(e) == "example.com did not resolve" }
+    assert unresolved
+}
