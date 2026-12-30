@@ -1,0 +1,371 @@
+// EmeraldStrata — emerald/src/deepseek_host_prefill.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/deepseek/host_prefill.rs (282 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 12): the module's host-side pure surface is
+// ported completely — coefficients (the per-token RoPE (cos, sin)
+// table), rotate (the per-head rotation over a supplied table),
+// pad (the scaled, widened, one-hot-marked projection input),
+// transpose (the [outer][inner][width] swap), the Slab buffer
+// policy (grow-on-demand, pinned-or-ordinary, exact prefix reuse)
+// and the Workspace pair with is_empty / finish, plus
+// ds_prefill_project_guard: the pure validation and batch
+// arithmetic at the head of Workspace::project, over supplied
+// group shapes. All four oracle tests are ported with the
+// oracle's own cases and expected values, bit-exact where the
+// oracle is bit-exact.
+//
+// Declared differences (honest, not silent):
+//   - Rayon parallelism (par_chunks) is NOT PORTED: the loops are
+//     sequential. Every element is computed by the same scalar
+//     expression in the same order, so results are identical.
+//   - Workspace::project itself is NOT PORTED: it locks the
+//     device and runs rows_with / mla_with / rows_many over GPU
+//     buffers (device runtime). Its pure guard is ported (above);
+//     read_into (an unsafe dtoh reinterpretation) and complete
+//     (the sync_freed drain) are device-bound with it.
+//   - enabled() is NOT PORTED: it reads an environment variable,
+//     and Blood 0.0.26 has no env getter in this rewrite's std
+//     surface (same declaration as route's STRATA_DS_MARGIN print
+//     in deepseek_ops). Its one use here, the STRATA_DS_PROF
+//     eprintln in Slab::get_with, is a diagnostic and is not
+//     ported either. Slab::get (the backend alloc_shared_host
+//     form) is backend-bound; get_with, which the oracle's tests
+//     drive with a mock, is the ported entry.
+//   - The oracle's tests assert pointer identity for slab reuse;
+//     Blood values have no pointers to assert. The ported tests
+//     assert the observable contract instead: capacity does not
+//     regrow, the pinned flag and contents survive, and a
+//     re-allocation would be visible (the reuse calls pass a
+//     marker buffer a wrongful re-allocation would surface).
+//     Contents and logical sizes are exact; Blood Vec capacity is
+//     not the Rust allocator's, so the workspace state tuple in
+//     the finish test reads capacity fields this port maintains
+//     itself, not Vec capacities.
+
+namespace emeraldstrata
+
+// The per-token RoPE coefficient table: nt rows of n_dims, each
+// pair the (cos, sin) of rope.cs at (pos + t). Zero-width rope
+// gives an empty table, as the oracle's vec![0.; nt * 0] is.
+pub fn ds_prefill_coefficients(rope: DsRope, pos: u64, nt: u64) -> Vec<f32> {
+    let table: Vec<f32> = Vec.new()
+    for t in 0..nt {
+        for i in 0..rope.n_dims / 2 {
+            let (c, s) = ds_rope_cs(rope, (pos + t).to_f32(), i)
+            table.push(c)
+            table.push(s)
+        }
+    }
+    table
+}
+
+// Rotates the last nr values of every head of every token by the
+// table's pairs for that token (inverse de-ropes). Returns the
+// rotated data (the oracle writes in place).
+pub fn ds_prefill_rotate(data: [f32], nh: u64, hd: u64, nr: u64, cs: [f32], inverse: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in data { out.push(v) }
+    let sign = if inverse { -1.0f32 } else { 1.0f32 }
+    let nt = data.len() / (nh * hd)
+    for t in 0..nt {
+        for head in 0..nh {
+            let base = (t * nh + head) * hd + (hd - nr)
+            for p in 0..nr / 2 {
+                let a = out[base + 2 * p]
+                let b = out[base + 2 * p + 1]
+                let c = cs[t * nr + 2 * p]
+                let s = cs[t * nr + 2 * p + 1]
+                out[base + 2 * p] = a * c - sign * b * s
+                out[base + 2 * p + 1] = a * s * sign + b * c
+            }
+        }
+    }
+    out
+}
+
+// Pads q (nt x nh x hd) into the projection input (nt x nh x w):
+// each head row is scaled by 1/sqrt(hd), zero-padded to w, and
+// marked 1.0 at [vd + h] (the MLA latent one-hot the oracle's pad
+// writes). Returns the fresh buffer (the oracle writes into dst).
+pub fn ds_prefill_pad(q: [f32], nh: u64, hd: u64, w: u64, vd: u64) -> Vec<f32> {
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let nt = q.len() / (nh * hd)
+    let dst: Vec<f32> = Vec.new()
+    for _ in 0..nt * nh * w { dst.push(0.0) }
+    for t in 0..nt {
+        for h in 0..nh {
+            let d = (t * nh + h) * w
+            let x = (t * nh + h) * hd
+            for j in 0..hd { dst[d + j] = q[x + j] * scale }
+            dst[d + vd + h] = 1.0
+        }
+    }
+    dst
+}
+
+// [outer][inner][width] -> [inner][outer][width], no scalar
+// gathers. Swap outer and inner for the return trip, using the
+// projection's output width.
+pub fn ds_prefill_transpose(src: [f32], outer: u64, inner: u64, width: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.new()
+    for _ in 0..src.len() { dst.push(0.0) }
+    let n = outer * inner
+    for i in 0..n {
+        let start = (i % outer * inner + i / outer) * width
+        for j in 0..width { dst[i * width + j] = src[start + j] }
+    }
+    dst
+}
+
+// One workspace slab: a pinned shared-host buffer when the
+// backend supplied one, else an ordinary Vec, grown on demand.
+// `pinned_data` / `ordinary` hold the buffer contents (Blood
+// values); `capacity` is the oracle's capacity field, in floats.
+@derive(Show)
+pub struct DsSlab {
+    pub pinned: bool,
+    pub pinned_data: Vec<f32>,
+    pub ordinary: Vec<f32>,
+    pub capacity: u64,
+}
+
+pub fn ds_slab_new() -> DsSlab {
+    DsSlab { pinned: false, pinned_data: Vec.new(), ordinary: Vec.new(), capacity: 0 }
+}
+
+// Slab::get_with: when the slab is too small, `alloc` is the
+// caller's one allocation attempt (Some(buffer) = a pinned
+// shared-host buffer of at least n floats, None = the backend
+// gave none, so the ordinary Vec grows, keeping its prefix).
+// Returns (slab, the first n floats of the active buffer).
+pub fn ds_slab_get_with(s_in: DsSlab, n: u64, alloc: Option<Vec<f32>>) -> (DsSlab, Vec<f32>) {
+    let s = s_in.clone()
+    if s.capacity < n {
+        if alloc is .Some(buf) {
+            s.pinned = true
+            s.pinned_data = buf.clone()
+            s.ordinary = Vec.new()
+        } else {
+            s.pinned = false
+            s.pinned_data = Vec.new()
+            let grown: Vec<f32> = Vec.new()
+            for i in 0..n { grown.push(if i < s.ordinary.len() { s.ordinary[i] } else { 0.0 }) }
+            s.ordinary = grown
+        }
+        s.capacity = n
+    }
+    let data: Vec<f32> = Vec.new()
+    if s.pinned {
+        for i in 0..n { data.push(s.pinned_data[i]) }
+    } else {
+        for i in 0..n { data.push(s.ordinary[i]) }
+    }
+    (s, data)
+}
+
+// Writes `data` back over the active buffer's prefix (the value
+// form of a caller mutating the slice get_with returned).
+pub fn ds_slab_store(s_in: DsSlab, data: [f32]) -> DsSlab {
+    let s = s_in.clone()
+    let cur = if s.pinned { s.pinned_data.clone() } else { s.ordinary.clone() }
+    let out: Vec<f32> = Vec.new()
+    let m = if cur.len() > data.len() { cur.len() } else { data.len() }
+    for i in 0..m { out.push(if i < data.len() { data[i] } else { cur[i] }) }
+    if s.pinned { s.pinned_data = out } else { s.ordinary = out }
+    s
+}
+
+// The two readbacks share a slab. The two uploads share the
+// other one.
+@derive(Show)
+pub struct DsWorkspace {
+    pub result: DsSlab,
+    pub input: DsSlab,
+}
+
+pub fn ds_workspace_new() -> DsWorkspace {
+    DsWorkspace { result: ds_slab_new(), input: ds_slab_new() }
+}
+
+pub fn ds_workspace_is_empty(ws: DsWorkspace) -> bool {
+    ws.result.capacity == 0 && ws.input.capacity == 0
+}
+
+// Successful readbacks and the failure drain in complete() fence
+// both slabs; finish drops them when either was ever grown.
+pub fn ds_workspace_finish(ws_in: DsWorkspace) -> DsWorkspace {
+    if !ds_workspace_is_empty(ws_in) { return ds_workspace_new() }
+    ws_in.clone()
+}
+
+// The pure head of Workspace::project: one projection group as
+// (rows, cols, gpu) with gpu -1 = no upload, -2 = STAGED, else
+// the card index (the oracle's gpu_of). Returns the batch size,
+// or None where the oracle returns None: shape disagreement, a
+// group not resident on card `d`, or a zero batch.
+pub fn ds_prefill_project_guard(d: u64, nt: u64, vd: u64, hd: u64, q_rows: u64, q_cols: u64, qr_len: u64, groups: [(u64, u64, i64)], nh: u64) -> Option<u64> {
+    let og = groups.len()
+    if vd != hd || q_rows != nh * hd || q_cols * nt != qr_len || og == 0 || (nh * hd) % og != 0 { return .None }
+    let width = nh * hd / og
+    let r = groups[0].0
+    for m in groups {
+        if m.1 != width || m.0 != r || m.2 < 0 || m.2.to_u64() != d { return .None }
+    }
+    let mx = if width > r { width } else { r }
+    let batch = DS_SCRATCH / (nt * mx)
+    if batch == 0 { return .None }
+    .Some(batch)
+}
+
+// Bit-exact comparison, the oracle test's `same`.
+priv fn ds_same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+// The oracle's deterministic test data: a wrapping u32 hash as a
+// signed fraction over 2^31.
+priv fn ds_prefill_test_data(n: u64) -> Vec<f32> {
+    let data: Vec<f32> = Vec.new()
+    for i in 0..n {
+        let h = (i * 2654435761) % 4294967296
+        let v = if h < 2147483648 { h.to_f32() / 2147483648.0 } else { 0.0 - (4294967296 - h).to_f32() / 2147483648.0 }
+        data.push(v)
+    }
+    data[0] = -0.0
+    data[1] = std.f32.from_bits(1)
+    data
+}
+
+test "ds prefill attention host matches scalar bits" {
+    // (nt, nh, hd, vd, og, rot, pos), the oracle's three shapes.
+    let cases: [(u64, u64, u64, u64, u64, u64, u64)] = [(3, 4, 16, 32, 2, 8, 13), (7, 8, 32, 32, 4, 32, 0), (512, 64, 512, 512, 8, 64, 3584)]
+    for ci in 0..3 {
+        let (nt, nh, hd, vd, og, rot, pos) = cases[ci]
+        let w = vd + nh
+        let rope = if pos == 0 { ds_rope_new(10000.0, 1.0, 0.0, rot, 0, 32.0, 1.0) } else { ds_rope_new(160000.0, 1.0 / 16.0, 1.0, rot, 65536, 32.0, 1.0) }
+        let cs = ds_prefill_coefficients(rope, pos, nt)
+        let data0 = ds_prefill_test_data(nt * nh * hd)
+        let data = data0.clone()
+        let reference = data0.clone()
+        for inv in 0..2 {
+            let inverse = inv == 1
+            // Reference: the oracle's per-head rope.apply.
+            let ref2: Vec<f32> = Vec.new()
+            let heads = reference.len() / hd
+            for hi in 0..heads {
+                let head: Vec<f32> = Vec.new()
+                for j in 0..hd { head.push(reference[hi * hd + j]) }
+                let rot_head = ds_rope_apply(rope, head, pos + hi / nh, inverse)
+                for v in rot_head { ref2.push(v) }
+            }
+            reference = ref2
+            data = ds_prefill_rotate(data.view_of(), nh, hd, rot, cs.view_of(), inverse)
+            assert ds_same_bits(reference.view_of(), data.view_of())
+            let padded = ds_prefill_pad(data.view_of(), nh, hd, w, vd)
+            let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+            let want: Vec<f32> = Vec.new()
+            for _ in 0..nt * nh * w { want.push(0.0) }
+            for i in 0..nt * nh {
+                for j in 0..hd { want[i * w + j] = reference[i * hd + j] * scale }
+                want[i * w + vd + i % nh] = 1.0
+            }
+            assert ds_same_bits(want.view_of(), padded.view_of())
+        }
+        let width = nh * hd / og
+        data[2] = std.f32.from_bits(0x7fc12345)
+        let packed: Vec<f32> = Vec.new()
+        for g in 0..og {
+            for t in 0..nt {
+                let o = t * nh * hd + g * width
+                for j in 0..width { packed.push(data[o + j]) }
+            }
+        }
+        let got = ds_prefill_transpose(data.view_of(), nt, og, width)
+        assert ds_same_bits(packed.view_of(), got.view_of())
+        let r = width / 4
+        let want2: Vec<f32> = Vec.new()
+        for t in 0..nt {
+            for g in 0..og {
+                let o = (g * nt + t) * r
+                for j in 0..r { want2.push(packed[o + j]) }
+            }
+        }
+        let back = ds_prefill_transpose(got.view_of()[0..want2.len()], og, nt, r)
+        assert ds_same_bits(want2.view_of(), back.view_of())
+    }
+}
+
+test "ds prefill shared workspace reuses both slabs" {
+    // The oracle asserts pointer identity across get_with calls;
+    // here a marker buffer (9.0) stands in for the oracle's
+    // panic-on-reallocation closure: a wrongful re-allocation
+    // would surface the marker in the returned data.
+    let ws = ds_workspace_new()
+    let ns: [u64] = [1024, 1152]
+    for which in 0..2 {
+        let n = ns[which]
+        let slab = if which == 0 { ws.result.clone() } else { ws.input.clone() }
+        let alloc: Vec<f32> = Vec.new()
+        for _ in 0..n { alloc.push(1.0) }
+        let (s1, a) = ds_slab_get_with(slab, n, .Some(alloc))
+        assert a.len() == n && a[0] == 1.0
+        let marker: Vec<f32> = Vec.new()
+        for _ in 0..n { marker.push(9.0) }
+        let cur = s1
+        for len in [n, n / 2, n] {
+            let (nxt, b) = ds_slab_get_with(cur, len, .Some(marker.clone()))
+            cur = nxt
+            assert b.len() == len && b[0] == 1.0
+            assert cur.capacity == n && cur.pinned && cur.ordinary.is_empty()
+        }
+    }
+}
+
+test "ds prefill decode workspace matches flag off after each prefill" {
+    // The oracle's state tuple is (live pins, is_empty, result
+    // ordinary capacity, input ordinary capacity); the port reads
+    // its own maintained capacity fields (see header) and asserts
+    // the same off state after every finish, twice.
+    let ws = ds_workspace_new()
+    let rounds: [bool] = [true, false, true]
+    for round in 0..3 {
+        let p = rounds[round]
+        let alloc: Vec<f32> = Vec.new()
+        for _ in 0..1024 { alloc.push(0.0) }
+        let (r1, ra) = ds_slab_get_with(ws.result, 1024, if p { .Some(alloc.clone()) } else { .None })
+        let (i1, ia) = ds_slab_get_with(ws.input, 1024, if p { .Some(alloc) } else { .None })
+        assert ra.len() == 1024 && ia.len() == 1024
+        ws = DsWorkspace { result: r1, input: i1 }
+        let pins = (if ws.result.pinned { 1u64 } else { 0 }) + (if ws.input.pinned { 1 } else { 0 })
+        assert pins == (if p { 2 } else { 0 })
+        assert !ds_workspace_is_empty(ws)
+        ws = ds_workspace_finish(ws)
+        assert ds_workspace_is_empty(ws) && ws.result.capacity == 0 && ws.input.capacity == 0 && !ws.result.pinned && !ws.input.pinned
+        ws = ds_workspace_finish(ws)
+        assert ds_workspace_is_empty(ws) && ws.result.capacity == 0 && ws.input.capacity == 0 && !ws.result.pinned && !ws.input.pinned
+    }
+}
+
+test "ds prefill unpinned workspace reuses capacity and exact prefix" {
+    // The oracle's copy_stub backend gives no shared host buffer:
+    // alloc is .None throughout.
+    let s = ds_slab_new()
+    let (s1, a) = ds_slab_get_with(s, 1024, .None)
+    let a3: Vec<f32> = Vec.new()
+    for _ in 0..a.len() { a3.push(3.0) }
+    let s2 = ds_slab_store(s1, a3.view_of())
+    let (s3, b) = ds_slab_get_with(s2, 32, .None)
+    assert b.len() == 32
+    for v in b { assert v == 3.0 }
+    let (s4, c) = ds_slab_get_with(s3, 2048, .None)
+    assert c.len() == 2048
+    assert !s4.pinned
+}

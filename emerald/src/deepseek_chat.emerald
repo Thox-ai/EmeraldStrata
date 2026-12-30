@@ -1,0 +1,139 @@
+// EmeraldStrata — emerald/src/deepseek_chat.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/deepseek/chat.rs (293 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 12): the module's pure surface is ported —
+// default_devices (the STRATA_DS_DEVICES list for n CUDA devices,
+// with the oracle's own test), with_images (image-mark placement
+// over the chat module's IMAGE_MARK, U+FFFC), the follow-up turn
+// template (the exact string chat builds for later turns),
+// ctx_limit's arithmetic over supplied values (env value, trained
+// context, the --ctx global), and begin_sse's decision (whether
+// the SSE head goes out and head_out is marked).
+//
+// Declared differences (honest, not silent):
+//   - gpu_defaults / ds_defaults are NOT PORTED: they mutate
+//     process environment variables and count CUDA devices
+//     (device enumeration + env writes; Blood 0.0.26 has no env
+//     surface in this rewrite). default_devices, the pure string
+//     they compute, is ported.
+//   - prompt() is NOT PORTED: it tokenizes and runs the vision
+//     projector (both declared boundaries in their own ports).
+//     Its placeholder-count validation rides on those.
+//   - generate / generate_images / chat / chat_images are NOT
+//     PORTED: stdin, terminal output and the DsModel forward are
+//     IO / device runtime. The one pure string they build for
+//     later turns is ported (ds_chat_followup_turn).
+//   - serve / serve_images are NOT PORTED: the HTTP/SSE server
+//     runtime, the grammar constraint and the DsModel forward
+//     (Phase 6 contract work in the spec's family inventory).
+//     begin_sse's decision is ported; the socket write and
+//     serve::sse_head / error_reply live in serve.rs, unported.
+//     The oracle's second chat test is a loopback-socket test of
+//     exactly that serve machinery: its DeepSeek-local content
+//     (begin_sse marks head_out) is ported as a decision test
+//     below, and the socket half stays Rust-side only.
+//   - Strings are built by clone+push joins (std.text.join): the
+//     recorded Blood gap makes str-view interpolation of computed
+//     values yield empty strings.
+
+namespace emeraldstrata
+
+// crate::chat::IMAGE_MARK (U+FFFC, the object replacement
+// character), written as the literal char.
+pub const DS_IMAGE_MARK: str = "￼"
+
+// STRATA_DS_DEVICES for `n` CUDA devices: all of them, or None
+// (the default device 0) for fewer than two.
+pub fn ds_chat_default_devices(n: u64) -> Option<str> {
+    if n <= 1 { return .None }
+    let parts: Vec<str> = Vec.new()
+    for d in 0..n { parts.push(std.text.show(d)) }
+    .Some(std.text.join(parts, ","))
+}
+
+// The prompt text with image marks placed: an existing <image>
+// placeholder is replaced by the mark; otherwise one mark (plus a
+// blank line) per image goes in front.
+pub fn ds_chat_with_images(text: str, count: u64) -> str {
+    if count == 0 { return text.clone() }
+    if text.contains("<image>") { return text.replace("<image>", DS_IMAGE_MARK) }
+    let parts: Vec<str> = Vec.new()
+    for _ in 0..count {
+        parts.push(DS_IMAGE_MARK.clone())
+        parts.push("\n\n")
+    }
+    parts.push(text.clone())
+    std.text.join(parts, "")
+}
+
+// The text of a later chat turn: the cache already holds
+// everything up to the previous reply, so only the
+// end-of-sentence token and the next user turn are appended
+// (earlier think blocks stay in the cache).
+pub fn ds_chat_followup_turn(line: str, think: bool) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("<｜end▁of▁sentence｜><｜User｜>")
+    parts.push(line.clone())
+    parts.push("<｜Assistant｜>")
+    parts.push(if think { "<think>" } else { "</think>" })
+    std.text.join(parts, "")
+}
+
+// ctx_limit's arithmetic: the trained value is the STRATA_DS_CTX
+// env value when it parses, else the model's context_length
+// metadata, else usize::MAX; crate::ctx_limit then applies the
+// --ctx global (0 = unset). All three inputs are supplied here:
+// the env read and the metadata read are the caller's.
+pub fn ds_chat_ctx_limit(global_override: u64, env_ctx: Option<u64>, arch_ctx: Option<u64>) -> u64 {
+    let trained = if env_ctx is .Some(v) { v } else if arch_ctx is .Some(v) { v } else { std.u64.MAX }
+    if global_override != 0 { global_override } else { trained }
+}
+
+// begin_sse's decision: when the request streams and its head
+// has not been sent, the SSE head goes out and head_out is
+// marked (so a later error is an SSE data frame, not a second
+// HTTP status). Returns (write_head, head_out).
+pub fn ds_chat_begin_sse(stream: bool, head_sent: bool, head_out: bool) -> (bool, bool) {
+    let write = stream && !head_sent
+    (write, head_out || write)
+}
+
+test "ds chat every cuda device by default" {
+    assert ds_chat_default_devices(0) is .None
+    assert ds_chat_default_devices(1) is .None
+    assert ds_chat_default_devices(2) == .Some("0,1")
+    assert ds_chat_default_devices(4) == .Some("0,1,2,3")
+}
+
+test "ds chat begin sse marks head out" {
+    // The decision half of the oracle's loopback test
+    // (sse_error_after_head_writes_data_frame_not_second_http_status);
+    // the socket half is serve machinery, Rust-side only.
+    let (w1, o1) = ds_chat_begin_sse(true, false, false)
+    assert w1 && o1
+    let (w2, o2) = ds_chat_begin_sse(true, true, false)
+    assert !w2 && !o2
+    let (w3, o3) = ds_chat_begin_sse(false, false, false)
+    assert !w3 && !o3
+    let (w4, o4) = ds_chat_begin_sse(true, false, true)
+    assert w4 && o4
+}
+
+test "ds chat with images places the mark" {
+    assert ds_chat_with_images("hello", 0) == "hello"
+    assert ds_chat_with_images("a<image>b", 1) == "a￼b"
+    assert ds_chat_with_images("hi", 2) == "￼\n\n￼\n\nhi"
+}
+
+test "ds chat followup turn and ctx limit" {
+    assert ds_chat_followup_turn("next", true) == "<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜><think>"
+    assert ds_chat_followup_turn("next", false) == "<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>"
+    assert ds_chat_ctx_limit(0, .Some(100), .Some(200)) == 100
+    assert ds_chat_ctx_limit(0, .None, .Some(200)) == 200
+    assert ds_chat_ctx_limit(7, .Some(100), .Some(200)) == 7
+    assert ds_chat_ctx_limit(0, .None, .None) == std.u64.MAX
+}

@@ -1,0 +1,329 @@
+// EmeraldStrata — emerald/src/deepseek_host_pins.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/deepseek/host_pins.rs (220 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 12): the module's host-side logic is ported
+// completely over supplied state — ds_pin_ranges (the page-range
+// coalescing, exact: neighbouring tensors share a page, ranges that
+// only touch stay apart, per-tensor mode for cold-only backends),
+// the PinTable pin/release policy (containment reuse, stop at the
+// first refusal, a first-range refusal is no error, release only
+// when the last holder goes, a sync before the first unpin), and
+// ds_pins_bytes. All six oracle tests are ported with the oracle's
+// own cases and expected values; the oracle tests drive the table
+// through expert_cache's StubPin test backend, and so does this
+// port (DsPinStub below models that stub: a refusal address or a
+// refuse-everything mode, the pinned list and the unpin counter,
+// left_pinned = pinned - unpinned, exactly the stub's arithmetic).
+//
+// Declared differences (honest, not silent):
+//   - Arc identity is modelled by (generation, id) pairs: a
+//     PinTable carries a generation, every entry an id, and a held
+//     registration carries both. Release on a table of another
+//     generation finds nothing, which is the oracle's ptr_eq
+//     behaviour for a holder from a closed device (its test).
+//     Arc strong counts are the entry's holder count plus the
+//     table's own reference.
+//   - The oracle's tests allocate real memory and use its
+//     addresses; this port uses a synthetic page-aligned base
+//     address (0x100000). Every offset, length and expected range
+//     is the oracle's own; page_range is the gguf port's.
+//   - HostPins::register, its Drop and is_registered are NOT
+//     PORTED: they open and lock the device (dev::get /
+//     dev::lock_as_is) and call the first GPU's backend, which is
+//     device runtime, declared here and in the spec. The unsafe
+//     pin_host_at call itself is the backend's; the table policy
+//     around it is what is ported, over the supplied stub.
+
+namespace emeraldstrata
+
+// One registration range: (start address, length in bytes).
+// The oracle's `Range` type alias over usize pairs.
+
+// The oracle test backend (expert_cache::tests::StubPin) reduced to
+// the pin surface: pin_cold_only, a refusal rule, and the record of
+// what is pinned. Refusal modes mirror the oracle test closures:
+// refuse one address (Ok(false) or Err), or refuse every address.
+@derive(Show)
+pub struct DsPinStub {
+    pub cold_only: bool,
+    pub refuse_all: bool,
+    pub refuse_at: u64,
+    pub refuse_on: bool,
+    pub refuse_err: bool,
+    pub err_msg: str,
+    pub pinned: Vec<(u64, u64)>,
+    pub unpinned: u64,
+    pub syncs: u64,
+}
+
+pub fn ds_pin_stub_new(cold_only: bool) -> DsPinStub {
+    DsPinStub { cold_only: cold_only, refuse_all: false, refuse_at: 0, refuse_on: false, refuse_err: false, err_msg: "", pinned: Vec.new(), unpinned: 0, syncs: 0 }
+}
+
+// pinned registrations minus unpins (the stub's left_pinned).
+pub fn ds_pin_stub_left(stub: DsPinStub) -> u64 {
+    stub.pinned.len() - stub.unpinned
+}
+
+// pin_host_at over the stub: (stub, code, msg) with code 0 =
+// Ok(true), 1 = Ok(false), 2 = Err(msg). A successful pin records
+// the range, as the stub's pinned list does.
+priv fn ds_pin_stub_pin(stub_in: DsPinStub, start: u64, len: u64) -> (DsPinStub, u64, str) {
+    let stub = stub_in.clone()
+    if stub.refuse_all || (stub.refuse_on && start == stub.refuse_at) {
+        if stub.refuse_err { let m = stub.err_msg.clone(); return (stub, 2, m) }
+        return (stub, 1, "")
+    }
+    stub.pinned.push((start, len))
+    (stub, 0, "")
+}
+
+// One table entry: a registered range and how many HostPins hold
+// it (the table's own Arc reference is the +1 in release's count).
+@derive(Copy, Show)
+pub struct DsPinEntry {
+    pub id: u64,
+    pub start: u64,
+    pub len: u64,
+    pub holders: u64,
+}
+
+// The registrations of one open device. `gen` distinguishes this
+// table from a closed device's table (Arc identity, see header).
+@derive(Show)
+pub struct DsPinTable {
+    pub gen: u64,
+    pub next_id: u64,
+    pub entries: Vec<DsPinEntry>,
+}
+
+pub fn ds_pin_table_new(gen: u64) -> DsPinTable {
+    DsPinTable { gen: gen, next_id: 0, entries: Vec.new() }
+}
+
+// One held registration, as a HostPins holds it.
+@derive(Copy, Show)
+pub struct DsPinHeld {
+    pub gen: u64,
+    pub id: u64,
+    pub start: u64,
+    pub len: u64,
+}
+
+// What to register for `tensors`, given as (address, length)
+// pairs. Neighbouring tensors share a page, and HIP rounds a range
+// outward and may refuse one that overlaps another, so ranges with
+// a common page become one. With `per_tensor` (CUDA,
+// Backend::pin_cold_only) each tensor stays a range of its own:
+// the backend rounds inward, and its fallback copies a whole range
+// at once.
+pub fn ds_pin_ranges(tensors: [(u64, u64)], per_tensor: bool) -> Vec<(u64, u64)> {
+    let raw: Vec<(u64, u64)> = Vec.new()
+    for t in tensors {
+        if t.1 > 0 { raw.push(t) }
+    }
+    if per_tensor { return raw }
+    let pages: Vec<(u64, u64)> = Vec.new()
+    for t in raw { pages.push(page_range(t.0, t.1)) }
+    pages.sort()
+    let out: Vec<(u64, u64)> = Vec.new()
+    for p in pages {
+        let s = p.0
+        let e = p.1
+        let merged = false
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            // Ranges that only touch stay apart: they may be two
+            // files mapped side by side.
+            if s < last.1 {
+                let ne = if e > last.1 { e } else { last.1 }
+                out[out.len() - 1] = (last.0, ne)
+                merged = true
+            }
+        }
+        if !merged { out.push((s, e)) }
+    }
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    for p in out { ranges.push((p.0, p.1 - p.0)) }
+    ranges
+}
+
+// Registers the pages of `tensors`, up to the first range the
+// backend refuses; the error says why it stopped. A backend that
+// takes not even the first range registers no host memory
+// (Vulkan), which is no error. Returns (table, stub, held, ok,
+// err): on a refusal ok is false and err is the oracle's message
+// (the backend's own error, or "the backend did not register the
+// pages" for a mid-way Ok(false)).
+pub fn ds_pin_table_pin(t_in: DsPinTable, stub_in: DsPinStub, tensors: [(u64, u64)]) -> (DsPinTable, DsPinStub, Vec<DsPinHeld>, bool, str) {
+    let t = t_in.clone()
+    let stub = stub_in.clone()
+    let held: Vec<DsPinHeld> = Vec.new()
+    for r in ds_pin_ranges(tensors, stub.cold_only) {
+        let start = r.0
+        let len = r.1
+        let found = -1i64
+        for i in 0..t.entries.len() {
+            let e = t.entries[i]
+            if e.start <= start && start + len <= e.start + e.len { found = i.to_i64(); break }
+        }
+        if found >= 0 {
+            let e = t.entries[found.to_u64()]
+            let already = false
+            for h in held {
+                if h.gen == t.gen && h.id == e.id { already = true; break }
+            }
+            if !already {
+                held.push(DsPinHeld { gen: t.gen, id: e.id, start: e.start, len: e.len })
+                t.entries[found.to_u64()] = DsPinEntry { id: e.id, start: e.start, len: e.len, holders: e.holders + 1 }
+            }
+            continue
+        }
+        let (stub2, code, msg) = ds_pin_stub_pin(stub, start, len)
+        stub = stub2
+        if code == 0 {
+            let e = DsPinEntry { id: t.next_id, start: start, len: len, holders: 1 }
+            t.next_id = t.next_id + 1
+            t.entries.push(e)
+            held.push(DsPinHeld { gen: t.gen, id: e.id, start: start, len: len })
+        } else if code == 1 {
+            if held.is_empty() { return (t, stub, held, true, "") }
+            return (t, stub, held, false, "the backend did not register the pages")
+        } else {
+            return (t, stub, held, false, msg)
+        }
+    }
+    (t, stub, held, true, "")
+}
+
+// Gives `held` back and unregisters what no other holder uses.
+// Ranges of a device closed since are not in the table (another
+// generation), and nothing is done for them. A queued copy may
+// still read the pages, so the first actual unpin syncs first.
+pub fn ds_pin_table_release(t_in: DsPinTable, stub_in: DsPinStub, held: [DsPinHeld]) -> (DsPinTable, DsPinStub) {
+    let t = t_in.clone()
+    let stub = stub_in.clone()
+    let synced = false
+    for h in held {
+        if h.gen != t.gen { continue }
+        let at = -1i64
+        for i in 0..t.entries.len() {
+            if t.entries[i].id == h.id { at = i.to_i64(); break }
+        }
+        if at < 0 { continue }
+        let i = at.to_u64()
+        let e = t.entries[i]
+        // The table's reference and this one: strong_count > 2
+        // means another holder still copies from these pages.
+        // This held reference drops either way.
+        if e.holders + 1 > 2 {
+            t.entries[i] = DsPinEntry { id: e.id, start: e.start, len: e.len, holders: e.holders - 1 }
+            continue
+        }
+        if !synced { stub.syncs = stub.syncs + 1; synced = true }
+        stub.unpinned = stub.unpinned + 1
+        // swap_remove(i): the last entry fills the hole (rebuilt
+        // by hand, as in the gpu_arena port).
+        let last = t.entries[t.entries.len() - 1]
+        let nb: Vec<DsPinEntry> = Vec.new()
+        for j in 0..t.entries.len() - 1 {
+            nb.push(if j == i { last } else { t.entries[j] })
+        }
+        t.entries = nb
+    }
+    (t, stub)
+}
+
+// Bytes registered, in whole pages where the backend takes whole
+// pages (HostPins::bytes).
+pub fn ds_pins_bytes(held: [DsPinHeld]) -> u64 {
+    let n = 0u64
+    for h in held { n = n + h.len }
+    n
+}
+
+test "ds pin ranges share a page and keep touching ranges apart" {
+    let page = 4096u64
+    let base = 1048576u64
+    // The oracle's tensors over one allocation, by (offset, len):
+    // the first two share page 1; the third starts where their
+    // pages end; the fourth is empty.
+    let ts: [(u64, u64)] = [(base + page + 100, page), (base + 10, page + 50), (base + 3 * page, page), (base + 6 * page, 0)]
+    assert ds_pin_ranges(ts, false) == [(base, 3 * page), (base + 3 * page, page)]
+    assert ds_pin_ranges(ts, true) == [(base + page + 100, page), (base + 10, page + 50), (base + 3 * page, page)]
+}
+
+test "ds pin pages stay registered until the last holder goes" {
+    let page = 4096u64
+    let base = 1048576u64
+    let stub = ds_pin_stub_new(false)
+    let t = ds_pin_table_new(1)
+    let (t1, s1, a, ok_a, e_a) = ds_pin_table_pin(t, stub, [(base, 3 * page)])
+    assert ok_a
+    let (t2, s2, b, ok_b, e_b) = ds_pin_table_pin(t1, s1, [(base + page, page)])
+    assert ok_b
+    assert s2.pinned.len() == 1
+    assert ds_pins_bytes(a.view_of()) == 3 * page
+    let (t3, s3) = ds_pin_table_release(t2, s2, a.view_of())
+    assert ds_pin_stub_left(s3) == 1
+    let (t4, s4) = ds_pin_table_release(t3, s3, b.view_of())
+    assert ds_pin_stub_left(s4) == 0
+    assert t4.entries.is_empty()
+}
+
+test "ds pin tensor ending within a page registers the whole page" {
+    let page = 4096u64
+    let base = 1048576u64
+    let stub = ds_pin_stub_new(false)
+    let t = ds_pin_table_new(1)
+    let (t1, s1, held, ok, e_1) = ds_pin_table_pin(t, stub, [(base, page + 100)])
+    assert ok
+    assert s1.pinned == [(base, 2 * page)]
+    let (_, s2) = ds_pin_table_release(t1, s1, held.view_of())
+    assert ds_pin_stub_left(s2) == 0
+}
+
+test "ds pin refusal partway keeps and releases what was registered" {
+    let page = 4096u64
+    let base = 1048576u64
+    let ts: [(u64, u64)] = [(base, page), (base + 2 * page, page), (base + 4 * page, page)]
+    for err in [false, true] {
+        let stub0 = ds_pin_stub_new(false)
+        let stub = DsPinStub { cold_only: false, refuse_all: false, refuse_at: base + 2 * page, refuse_on: true, refuse_err: err, err_msg: "out of resources", pinned: stub0.pinned, unpinned: 0, syncs: 0 }
+        let t = ds_pin_table_new(1)
+        let (t1, s1, held, ok, msg) = ds_pin_table_pin(t, stub, ts)
+        assert !ok
+        assert msg == (if err { "out of resources" } else { "the backend did not register the pages" })
+        assert held.len() == 1 && ds_pin_stub_left(s1) == 1
+        let (_, s2) = ds_pin_table_release(t1, s1, held.view_of())
+        assert ds_pin_stub_left(s2) == 0
+    }
+}
+
+test "ds pin backend without registration is no error" {
+    let page = 4096u64
+    let base = 1048576u64
+    let stub0 = ds_pin_stub_new(false)
+    let stub = DsPinStub { cold_only: false, refuse_all: true, refuse_at: 0, refuse_on: false, refuse_err: false, err_msg: "", pinned: stub0.pinned, unpinned: 0, syncs: 0 }
+    let (t9, s9, held, ok, e_9) = ds_pin_table_pin(ds_pin_table_new(1), stub, [(base, page)])
+    assert ok && held.is_empty()
+}
+
+test "ds pin holder from a closed device releases nothing" {
+    let page = 4096u64
+    let base = 1048576u64
+    let ts: [(u64, u64)] = [(base, page)]
+    let (t8, s8, a, ok_a, e_8) = ds_pin_table_pin(ds_pin_table_new(1), ds_pin_stub_new(false), ts)
+    assert ok_a
+    let t = ds_pin_table_new(2)
+    let (t1, s1, b, ok_b, e_b) = ds_pin_table_pin(t, ds_pin_stub_new(false), ts)
+    assert ok_b
+    let (t2, s2) = ds_pin_table_release(t1, s1, a.view_of())
+    assert ds_pin_stub_left(s2) == 1
+    let (_, s3) = ds_pin_table_release(t2, s2, b.view_of())
+    assert ds_pin_stub_left(s3) == 0
+}

@@ -27,10 +27,12 @@
 //   - The submodule declarations (chat, forward, host_pins,
 //     host_prefill, mat, ops) are family wiring, not values: the
 //     ported family modules live flat in emerald/src as
-//     deepseek_ops.emerald and deepseek_mat.emerald; chat /
-//     forward / host_pins / host_prefill / moves /
-//     prefill_chain are NOT PORTED (forward and chat are device /
-//     server bound; see the spec's family inventory).
+//     deepseek_ops.emerald, deepseek_mat.emerald and (Phase 12)
+//     deepseek_host_pins.emerald, deepseek_host_prefill.emerald
+//     and deepseek_chat.emerald (pure surfaces; their device /
+//     server bodies stay declared in those files). forward /
+//     moves / prefill_chain remain NOT PORTED (DEVICE; see the
+//     spec's family inventory).
 
 namespace emeraldstrata
 
