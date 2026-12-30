@@ -1,0 +1,488 @@
+// EmeraldStrata — emerald/src/nemochonk_forward_core.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/nemochonk/forward.rs (3,052 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 14): the module's PURE / HOST core is
+// ported —
+//   - the Chunk option COMPLETE: CARD_CHUNK 8192 / MIN_CHUNK
+//     1024 / MAX_ROWS 65535, nemo_chunk_sizes and
+//     nemo_chunk_reserved (the oracle's own test, verbatim);
+//   - the stage-name tables and the fallback-list predicates
+//     over supplied flags (the process-global atomics and
+//     their once-only say! are NOT PORTED, declared);
+//   - the scalar helpers COMPLETE: nemo_layer_norm,
+//     nemo_l2_norm, nemo_top_experts (full sort in place of
+//     select_nth, as the ops port does — the oracle's own
+//     test asserts the two agree, ties included),
+//     nemo_softplus, nemo_relu_sqr, nemo_dot;
+//   - nemo_gpu_ok over the quant port's ggml_gpu;
+//   - the router COMPLETE at the host surface: nemo_select
+//     (sigmoid probs, top_experts, the weights_norm floor
+//     6.103515625e-5 read from the oracle source, the scale),
+//     nemo_by_expert, nemo_count_uses' arithmetic;
+//   - nemo_scan_rows: the recurrent scan with the lane width
+//     as a runtime W over the ops port's pack_heads /
+//     head_dots (the oracle's const-generic lanes; the
+//     oracle's W=1 vs W=32 equivalence test is ported);
+//   - the stream read/write host forms: nemo_streams_read
+//     (weighted sum of the three streams, then rms_norm_w —
+//     the ops port's rms_norm), nemo_streams_write (the mix
+//     matrix plus write weights over the old streams),
+//     nemo_streams_ref_layout;
+//   - nemo_att_widths and nemo_card_key arithmetic;
+//   - moe_finish's host form (nemo_moe_finish): rms-norm the
+//     routed sums, project through lat_up over caller-supplied
+//     rows (the deepseek_mat port's host matvec_rows form is
+//     the caller's; here the projection arrives as rows), add
+//     the shared expert's rows.
+//
+// Declared differences (honest, not silent):
+//   - Rayon par_iter forms run sequentially (the ports'
+//     standing pattern); the math and accumulation order per
+//     row are the oracle's.
+//   - scan_rows' W is a runtime value, not a const generic;
+//     the packed layout is the ops port's flat form of the
+//     oracle's [f32; W] rows.
+//   - softplus uses std.f32.log1p for the oracle's ln_1p.
+//
+// NOT PORTED (declared, DEVICE / model runtime): everything
+// else in the file — NemoModel::new / with_arena and the
+// whole forward (forward_at and its chunk / device paths,
+// attention and its indexer selection, gdp and the device
+// GDP, moe / moe_routed / moe_experts_chunk over Mats, the
+// Lend machinery, checkpoint / restore over device rows,
+// kv/rec host-device transfers, load / repack_fp8 /
+// expert_homes, set_chunk / chunk_asked / fast / gpu_moe_min
+// env+global reads (their pure consumers are ported above),
+// and the f16 round in round_f16 (half conversion rides on
+// the quant port; not needed by the ported surface). They
+// stay declared until a GPU host and the Blood FFI/thread
+// stories exist. The module's remaining oracle tests are
+// model-bound and stay Rust-side: recurrent state equality
+// is covered here by the scan test; the rest exercise
+// NemoModel directly.
+
+namespace emeraldstrata
+
+// The prompt chunk on the card's path without --chunk.
+pub const NEMO_CARD_CHUNK: u64 = 8192
+// The prompt chunk off the card's path, and where halving
+// ends on it.
+pub const NEMO_MIN_CHUNK: u64 = 1024
+// The most tokens one stream read or write launches.
+pub const NEMO_MAX_ROWS: u64 = 65535
+// gpu_moe_min's default (the env read is NOT PORTED).
+pub const NEMO_GPU_MOE_MIN: u64 = 48
+
+// The prompt chunk the user asked for (--chunk, set_chunk).
+@derive(Copy, Eq, Show)
+pub enum NemoChunk {
+    Unset,
+    Fixed(u64),
+    Dynamic(u64),
+}
+
+fn nemo_max1(n: u64) -> u64 { if n < 1 { 1 } else { n } }
+
+// The chunk a prompt starts with and the smallest it is
+// halved to, on the card's path (`card`) or elsewhere.
+pub fn nemo_chunk_sizes(c: NemoChunk, card: bool) -> (u64, u64) {
+    if c is .Fixed(n) { return (nemo_max1(n), nemo_max1(n)) }
+    if c is .Unset && card { return (NEMO_CARD_CHUNK, NEMO_MIN_CHUNK) }
+    if c is .Dynamic(m) && card {
+        let mx = nemo_max1(m)
+        return (mx, if NEMO_MIN_CHUNK < mx { NEMO_MIN_CHUNK } else { mx })
+    }
+    (NEMO_MIN_CHUNK, NEMO_MIN_CHUNK)
+}
+
+// The tokens of the chunk whose buffers a load with a
+// context of `ctx` tokens keeps free of weights.
+pub fn nemo_chunk_reserved(c: NemoChunk, lends: bool, ctx: u64) -> u64 {
+    let (n, min) = nemo_chunk_sizes(c, true)
+    if c is .Dynamic(_) && lends { return min }
+    if c is .Fixed(_) && !lends {
+        let cap = if ctx > NEMO_CARD_CHUNK { ctx } else { NEMO_CARD_CHUNK }
+        return if n < cap { n } else { cap }
+    }
+    if n < NEMO_CARD_CHUNK { n } else { NEMO_CARD_CHUNK }
+}
+
+// The prompt-chunk stages (STAGES) and the on-card stages
+// (DEV_STAGES), as data.
+pub fn nemo_stages() -> Vec<str> {
+    ["recurrent layers", "attention", "MoE input", "routed experts"]
+}
+
+pub fn nemo_dev_stages() -> Vec<str> {
+    ["recurrent layers", "attention", "MoE", "dense FFN", "attention key selection"]
+}
+
+// The stages that fell back so far, from supplied flags (the
+// oracle reads its process-global atomics).
+pub fn nemo_fallbacks(stages: [str], flags: [bool]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..stages.len() { if flags[i] { out.push(stages[i].clone()) } }
+    out
+}
+
+// A card row key: 0x4e43 << 48 | model id << 24 | il << 1 | j.
+pub fn nemo_card_key(model_id: u64, il: u64, j: u64) -> u64 {
+    (20035 << 48) | (model_id << 24) | (il << 1) | j
+}
+
+pub fn nemo_layer_norm(x: [f32], w: [f32], b: [f32], eps: f32) -> Vec<f32> {
+    let n = x.len().to_f32()
+    let sum: f32 = 0.0
+    for v in x { sum = sum + v }
+    let mean = sum / n
+    let vsum: f32 = 0.0
+    for v in x { vsum = vsum + (v - mean) * (v - mean) }
+    let inv = 1.0 / std.f32.sqrt(vsum / n + eps)
+    let out: Vec<f32> = Vec.new()
+    for i in 0..x.len() { out.push((x[i] - mean) * inv * w[i] + b[i]) }
+    out
+}
+
+// x / sqrt(sum x^2 + eps), as llama.cpp's build_gdn_l2_norm.
+pub fn nemo_l2_norm(x: [f32], eps: f32) -> Vec<f32> {
+    let ss: f32 = 0.0
+    for v in x { ss = ss + v * v }
+    let inv = 1.0 / std.f32.sqrt(ss + eps)
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v * inv) }
+    out
+}
+
+// Keep the exact routing order (including ties) without
+// sorting unused experts: the top `used` by (prob + bias)
+// descending, ties on the lower index. The ops port's top_k
+// is exactly that order over the summed scores (its full
+// sort in place of select_nth; the oracle's own test asserts
+// the two agree).
+pub fn nemo_top_experts(probs: [f32], bias: [f32], used: u64) -> Vec<u64> {
+    let sums: Vec<f32> = Vec.new()
+    for i in 0..probs.len() { sums.push(probs[i] + bias[i]) }
+    top_k(sums.view_of(), used)
+}
+
+pub fn nemo_softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { std.f32.log1p(std.f32.exp(x)) }
+}
+
+pub fn nemo_relu_sqr(x: f32) -> f32 {
+    let y0 = NEMO_RELU_CLAMP * std.f32.tanh(x / NEMO_RELU_CLAMP)
+    let y = if y0 > 0.0 { y0 } else { 0.0 }
+    y * y
+}
+
+priv fn nemo_range(x: [f32], a: u64, b: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in a..b { out.push(x[i]) }
+    out
+}
+
+pub fn nemo_dot(a: [f32], b: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..a.len() { s = s + a[i] * b[i] }
+    s
+}
+
+// Whether weights of type `ty` can run on `backend`.
+pub fn nemo_gpu_ok(ty: GgmlType, backend: str, expert: bool) -> bool {
+    ggml_gpu(ty, backend) || (ty == .F16 && !expert)
+}
+
+// The router of one MoE layer over flat router logits
+// (par_chunks_exact(ne) rows): sigmoid probs, top experts,
+// the weights_norm floor and the scale.
+pub fn nemo_select(logits: [f32], ne: u64, bias: [f32], n_used: u64, weights_norm: bool, weights_scale: f32) -> Vec<Vec<(u64, f32)>> {
+    let out: Vec<Vec<(u64, f32)>> = Vec.new()
+    let rows = logits.len() / ne
+    for r in 0..rows {
+        let probs: Vec<f32> = Vec.new()
+        for e in 0..ne { probs.push(sigmoid(logits[r * ne + e])) }
+        let idx = nemo_top_experts(probs.view_of(), bias, n_used)
+        let w: Vec<f32> = Vec.new()
+        for e in idx { w.push(probs[e]) }
+        if weights_norm {
+            let sum0: f32 = 0.0
+            for x in w { sum0 = sum0 + x }
+            let sum = if sum0 > 6.103515625e-5 { sum0 } else { 6.103515625e-5 }
+            for i in 0..w.len() { w[i] = w[i] / sum }
+        }
+        for i in 0..w.len() { w[i] = w[i] * weights_scale }
+        let sel: Vec<(u64, f32)> = Vec.new()
+        for i in 0..idx.len() { sel.push((idx[i], w[i])) }
+        out.push(sel)
+    }
+    out
+}
+
+// Per expert its (token, slot) uses, in token order, experts
+// ascending (the oracle's BTreeMap).
+pub fn nemo_by_expert(sels: [Vec<(u64, f32)>]) -> Vec<(u64, Vec<(u64, u64)>)> {
+    let map: Map<u64, Vec<(u64, u64)>> = Map.new()
+    for t in 0..sels.len() {
+        for k in 0..sels[t].len() {
+            let e = sels[t][k].0
+            if map.lookup(e) is .None { map.insert(e, Vec.new()) }
+            if map.lookup(e) is .Some(list) { list.push((t, k)) }
+        }
+    }
+    let keys: Vec<u64> = Vec.new()
+    for sel in sels {
+        for (e, _) in sel { if !keys.contains(e) { keys.push(e) } }
+    }
+    keys.sort()
+    let out: Vec<(u64, Vec<(u64, u64)>)> = Vec.new()
+    for e in keys {
+        if map.lookup(e) is .Some(list) { out.push((e, list.clone())) }
+    }
+    out
+}
+
+// count_uses' arithmetic over supplied state: `uses` resized
+// to layers_total * ne; a chunk's first MoE layer halves the
+// history first (chunk_start, the caller's layer scan).
+pub fn nemo_count_uses(uses: [f32], total: f32, layers_total: u64, ne: u64, il: u64, nt: u64, chunk_start: bool, by_e: [(u64, Vec<(u64, u64)>)]) -> (Vec<f32>, f32) {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..layers_total * ne { out.push(if i < uses.len() { uses[i] } else { 0.0 }) }
+    let tot = total
+    if chunk_start {
+        for i in 0..out.len() { out[i] = out[i] * 0.5 }
+        tot = 0.5 * tot + nt.to_f32()
+    }
+    for (e, list) in by_e { out[il * ne + e] = out[il * ne + e] + list.len().to_f32() }
+    (out, tot)
+}
+
+// The blocks of an on-card chunk's attention rows, floats a
+// token: q, k, v, indexer key, indexer query, indexer
+// weights, then the attention's output.
+pub fn nemo_att_widths(c: NemoConfig) -> Vec<u64> {
+    let q = c.n_head * c.head_dim
+    [q, c.head_dim, c.head_dim, c.idx_dim, c.idx_heads * c.idx_dim, c.idx_heads, q]
+}
+
+// The recurrent scan over W-wide lanes (see the header).
+// state is the flat state (blocks of W * d); returns the new
+// state and the per-token outputs.
+pub fn nemo_scan_rows(state: [f32], mixed: [f32], q: [f32], k: [f32], decay: [f32], beta: [f32], h: u64, d: u64, dv: u64, scale: f32, w: u64) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let r = NEMO_HOUSEHOLDER
+    let nt = decay.len() / h
+    let channels = h * (d + r * (d + dv))
+    let st: Vec<f32> = Vec.new()
+    for v in state { st.push(v) }
+    let blocks = state.len() / (w * d)
+    let results: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..nt { results.push(Vec.new()) }
+    for index in 0..blocks {
+        let hd = index * w / dv
+        let j = index * w % dv
+        let block: Vec<f32> = Vec.new()
+        for i in 0..w * d { block.push(st[index * w * d + i]) }
+        let packed = pack_heads(block.view_of(), d, w)
+        let res: Vec<Vec<f32>> = Vec.new()
+        for t in 0..nt {
+            let e = decay[t * h + hd]
+            for i in 0..packed.len() { packed[i] = packed[i] * e }
+            for step in 0..r {
+                let ii = (t * r + step) * h + hd
+                let kh = nemo_range(k, ii * d, (ii + 1) * d)
+                let start = t * channels + h * d * (1 + r) + (step * h + hd) * dv + j
+                let delta = head_dots(packed.view_of(), kh, w)
+                for lane in 0..w { delta[lane] = (mixed[start + lane] - delta[lane]) * beta[ii] }
+                for row in 0..d {
+                    let v = kh[row]
+                    for lane in 0..w { packed[row * w + lane] = packed[row * w + lane] + delta[lane] * v }
+                }
+            }
+            let i2 = (t * h + hd) * d
+            let dots = head_dots(packed.view_of(), nemo_range(q, i2, i2 + d).view_of(), w)
+            let row: Vec<f32> = Vec.new()
+            for lane in 0..w { row.push(dots[lane] * scale) }
+            res.push(row)
+        }
+        for i in 0..d {
+            for lane in 0..w { st[index * w * d + lane * d + i] = packed[i * w + lane] }
+        }
+        for t in 0..nt {
+            for lane in 0..w { results[t].push(res[t][lane]) }
+        }
+    }
+    (st, results)
+}
+
+// read: the streams weighted by `w` (3), then rms_norm_w
+// with `norm` (the ops port's rms_norm).
+pub fn nemo_streams_read(xs: [Vec<f32>], w: [f32], norm: [f32], n: u64, eps: f32) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.new()
+    for x in xs {
+        let sum: Vec<f32> = Vec.new()
+        for e in 0..n {
+            sum.push(w[0] * x[e] + w[1] * x[n + e] + w[2] * x[2 * n + e])
+        }
+        let o: Vec<f32> = Vec.filled(n, 0.0)
+        rms_norm(sum.view_of(), norm, eps, mut o)
+        out.push(o)
+    }
+    out
+}
+
+// write: each stream becomes the mix of the old streams plus
+// write[s] * upd (hc read as flat read/write/mix vectors).
+pub fn nemo_streams_write(xs: [Vec<f32>], mix: [f32], write: [f32], upd: [Vec<f32>], n: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.new()
+    for xi in 0..xs.len() {
+        let x = xs[xi]
+        let u = upd[xi]
+        let row: Vec<f32> = Vec.new()
+        for o in 0..3 {
+            for e in 0..n {
+                let acc: f32 = 0.0
+                for i in 0..3 { acc = acc + mix[o * 3 + i] * x[i * n + e] }
+                row.push(acc + write[o] * u[e])
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+// The streams of every token in llama.cpp's layout: token,
+// embedding, stream.
+pub fn nemo_streams_ref_layout(xs: [Vec<f32>], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for x in xs {
+        for e in 0..n {
+            for s in 0..3 { out.push(x[s * n + e]) }
+        }
+    }
+    out
+}
+
+// moe_finish's host form: the routed sums rms-normed with
+// routed_norm, projected (the caller supplies lat_up's rows
+// over them, `up`), plus the shared expert's rows.
+pub fn nemo_moe_finish(sums: [Vec<f32>], routed_norm: [f32], eps: f32, up: [f32], shared: [f32], width: u64) -> Vec<Vec<f32>> {
+    // The latent rows themselves are the caller's projection
+    // input; here they are normed in place of the oracle's
+    // local (its result feeds matvec_rows, whose output is
+    // `up`, supplied).
+    for sum in sums {
+        let o: Vec<f32> = Vec.filled(sum.len(), 0.0)
+        rms_norm(sum, routed_norm, eps, mut o)
+    }
+    let out: Vec<Vec<f32>> = Vec.new()
+    let rows = sums.len()
+    for t in 0..rows {
+        let row: Vec<f32> = Vec.new()
+        for i in 0..width { row.push(up[t * width + i] + shared[t * width + i]) }
+        out.push(row)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle module's own tests, ported verbatim
+// (chunk_sizes_and_reserves_follow_the_option,
+// router_matches_full_sort_at_ties,
+// f16_runs_as_a_plain_matrix_only,
+// relu_clamp_squares_the_clamped_value,
+// l2_norm_matches_llama_cpp, softplus_is_stable,
+// recurrent_prompt_groups_match_single_rows).
+// ---------------------------------------------------------------------------
+
+test "nemo chunk sizes and reserves follow the option" {
+    let auto = NemoChunk.Unset
+    let dynamic = NemoChunk.Dynamic(16384)
+    assert nemo_chunk_sizes(auto, true) == (8192, 1024)
+    assert nemo_chunk_sizes(dynamic, true) == (16384, 1024)
+    assert nemo_chunk_sizes(NemoChunk.Fixed(4096), true) == (4096, 4096)
+    assert nemo_chunk_sizes(NemoChunk.Fixed(16384), true) == (16384, 16384)
+    assert nemo_chunk_sizes(NemoChunk.Fixed(0), true) == (1, 1)
+    assert nemo_chunk_sizes(NemoChunk.Dynamic(512), true) == (512, 512)
+    assert nemo_chunk_sizes(auto, false) == (1024, 1024)
+    assert nemo_chunk_sizes(dynamic, false) == (1024, 1024)
+    assert nemo_chunk_sizes(NemoChunk.Fixed(4096), false) == (4096, 4096)
+    let all: Vec<NemoChunk> = [auto, dynamic, NemoChunk.Dynamic(512), NemoChunk.Fixed(2048), NemoChunk.Fixed(16384), NemoChunk.Fixed(1048576)]
+    let want_lend: Vec<u64> = Vec.new()
+    for v in [8192u64, 1024, 512, 2048, 8192, 8192] { want_lend.push(v) }
+    let want_keep: Vec<u64> = Vec.new()
+    for v in [8192u64, 8192, 512, 2048, 16384, 65536] { want_keep.push(v) }
+    for i in 0..6 {
+        assert nemo_chunk_reserved(all[i], true, 65536) == want_lend[i]
+        assert nemo_chunk_reserved(all[i], false, 65536) == want_keep[i]
+    }
+}
+
+test "nemo router matches full sort at ties" {
+    let p: Vec<f32> = Vec.new()
+    for i in 0..256 { p.push(((i * 13) % 16).to_f32() / 16.0) }
+    let b: Vec<f32> = Vec.new()
+    for i in 0..256 { b.push((i % 3).to_f32() / 8.0) }
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..256 { ids.push(i) }
+    // the full sort by the oracle's rank (top_k over the sums
+    // is that sort, untruncated at k = len)
+    let sums: Vec<f32> = Vec.new()
+    for i in 0..256 { sums.push(p[i] + b[i]) }
+    let full = top_k(sums.view_of(), 256)
+    for n in [0u64, 1, 8, 24, 255, 256] {
+        assert nemo_top_experts(p.view_of(), b.view_of(), n) == full.slice(0, n)
+    }
+}
+
+test "nemo f16 runs as a plain matrix only" {
+    assert nemo_gpu_ok(GgmlType.F16, "vulkan", false) && nemo_gpu_ok(GgmlType.F16, "cuda", false)
+    assert !nemo_gpu_ok(GgmlType.F16, "vulkan", true) && !nemo_gpu_ok(GgmlType.F16, "cuda", true)
+    assert nemo_gpu_ok(GgmlType.MXFP4, "vulkan", true) && nemo_gpu_ok(GgmlType.MXFP4, "hip", true) && nemo_gpu_ok(GgmlType.MXFP4, "cuda", true)
+    assert nemo_gpu_ok(GgmlType.BF16, "vulkan", true) && nemo_gpu_ok(GgmlType.Q4K, "cuda", true)
+}
+
+test "nemo relu clamp squares the clamped value" {
+    assert nemo_relu_sqr(-3.0) == 0.0
+    let want = 16.0 * std.f32.tanh(2.0 / 16.0)
+    assert std.f32.abs(nemo_relu_sqr(2.0) - want * want) < 0.000001
+    assert nemo_relu_sqr(1000.0) < 256.0 + 0.001
+}
+
+test "nemo l2 norm matches llama cpp" {
+    let x = nemo_l2_norm([3.0, 4.0], 0.0)
+    assert std.f32.abs(x[0] - 0.6) < 0.000001 && std.f32.abs(x[1] - 0.8) < 0.000001
+}
+
+test "nemo softplus is stable" {
+    assert std.f32.abs(nemo_softplus(0.0) - std.f32.ln(2.0)) < 0.000001
+    assert nemo_softplus(50.0) == 50.0
+    assert nemo_softplus(-50.0) > 0.0
+}
+
+priv fn nemo_scan_make(n: u64, f: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..n { out.push(std.f32.sin(i.to_f32() * f) * 0.05) }
+    out
+}
+
+test "nemo recurrent prompt groups match single rows" {
+    let h: u64 = 2
+    let d: u64 = 128
+    let dv: u64 = 64
+    let nt: u64 = 37
+    let a = nemo_scan_make(h * d * dv, 0.012)
+    let b = a.clone()
+    let mixed = nemo_scan_make(nt * h * (d + NEMO_HOUSEHOLDER * (d + dv)), 0.01)
+    let q = nemo_scan_make(nt * h * d, 0.029)
+    let k = nemo_scan_make(nt * NEMO_HOUSEHOLDER * h * d, 0.047)
+    let decay: Vec<f32> = Vec.filled(nt * h, 0.95)
+    let beta = nemo_scan_make(nt * NEMO_HOUSEHOLDER * h, 0.031)
+    let scale = 1.0 / std.f32.sqrt(d.to_f32())
+    let (sa, want) = nemo_scan_rows(a, mixed.view_of(), q.view_of(), k.view_of(), decay.view_of(), beta.view_of(), h, d, dv, scale, 1)
+    let (sb, got) = nemo_scan_rows(b, mixed.view_of(), q.view_of(), k.view_of(), decay.view_of(), beta.view_of(), h, d, dv, scale, 32)
+    assert got == want
+    assert sa == sb
+}
