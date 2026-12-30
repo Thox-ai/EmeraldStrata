@@ -1,0 +1,1339 @@
+// EmeraldStrata — emerald/src/ops.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/ops.rs
+// (1,036 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 4): the sequential pure math is ported COMPLETELY and
+// verified with the Blood 0.0.26 toolchain via a `.blood`-renamed scratch
+// copy of this package: scalar ops (rms_norm, l2_norm, silu, sigmoid,
+// softplus, softmax, softmax_sink, layer_norm, gelu, gelu_quick), the full
+// RoPE family (RopeFreq neox/yarn, rope_neox, rope_norm, rope_vision_norm,
+// rope_vision, rope_mrope, imrope_axis), the packed grouped-attention
+// helpers (pack_heads, head_dots, packed_dots, grouped_attention), top_k,
+// argmax, and the whole Sampler (penalties incl. DRY, cands/draw, pick /
+// accept in full, _mut and _topk forms, draft_dist, accept_dist). All 13
+// oracle unit tests are ported as in-language `test "..." {}` blocks with
+// the same cases and expected values.
+//
+// Summation order: where the oracle's order matters for float parity it
+// is mirrored exactly — rms_norm / layer_norm / softmax accumulate
+// sequentially in index order (the oracle's iterator sums), head_dots and
+// four_keys accumulate per head in row order, and the Sampler's candidate
+// weights use the same max / cutoff / exp sequence as the oracle's cands
+// (the oracle's 16-lane max fold is a vectorisation of the same f32::max
+// reduction and gives the same result; NaN logits are dropped by the
+// same `>= lo` comparison in both).
+//
+// What is NOT PORTED (loud stubs / absent, reasons stated):
+//   - Sampler.limit (crate::grammar::Constraint): the grammar module is
+//     Phase 6 in the rewrite spec. The field is absent here, so
+//     is_raw_greedy does not test it, pick/accept run without the grammar
+//     branch, and note() does not forward accepted tokens to a
+//     constraint. Everything else in the Sampler is complete.
+//   - seed(None): the oracle reads the system clock (SystemTime), which
+//     no ported module uses; seed fails NotPorted for .None instead of
+//     inventing a clock. seed(.Some(s)) is exact.
+//   - dry_breakers(tok, model): needs the Tokenizer's BPE decode (itself
+//     a declared stub in tokenizer.emerald) plus a process-global Mutex
+//     cache; Blood 0.0.26 std has neither. It fails NotPorted. The Sampler
+//     carries its breaker table as an owned Vec<bool> field, exactly the
+//     data dry_penalties consumes.
+//
+// Representational adaptations (declared, not silent):
+//   - In-place `&mut [f32]` parameters become `mut Vec<f32>` parameters
+//     (the Vec handle is mutated in place), the package convention.
+//   - The oracle's const generics (`[f32; H]` packed heads) become a
+//     runtime head count `h` with a flat packed layout
+//     (packed[row * h + head]); the accumulation order within each dot
+//     product is unchanged.
+//   - packed_dots takes a `key` closure and RETURNS the emitted
+//     (index, scores) list in order, instead of an emit callback:
+//     Blood closures passed inline may capture, but a returned list is
+//     the form the oracle's own tests assert against, and
+//     grouped_attention consumes it identically.
+//   - grouped_attention's `normalize` closure takes and returns an owned
+//     row Vec (the oracle mutates the row in place); `offset` is a plain
+//     (u64) -> u64 closure, as in the oracle.
+//   - Sampler methods become same-namespace functions. pick / accept and
+//     their variants take the Sampler by value (`move`) and return it
+//     with the result, because they mutate rng / hist / in_tool (the
+//     oracle mutates through &mut self; see weights.emerald for the same
+//     convention).
+//   - top_k and filter_candidates use a full sort where the oracle uses
+//     select_nth_unstable_by + sort: the selected set and its final
+//     order are identical (selection is not observable), only the
+//     intermediate partitioning differs.
+//   - f32 total_cmp is reproduced exactly by a total-order key on the
+//     raw bits (sign-set bits invert, others set the sign bit), so NaN
+//     and signed-zero ordering match the oracle bit for bit.
+//   - Rust's HashMap in dry_penalties becomes Map<u64, u64>; the oracle's
+//     result order is HashMap-arbitrary, and the penalties are applied
+//     per token independently, so this port sorts its result by token
+//     id for determinism (declared here) without changing any logit.
+//   - anyhow::ensure!(finite) becomes fails { OpsError } with the
+//     oracle's NON_FINITE message; Rust's powf/powi become std.f64.pow /
+//     std.f32.pow and a powi loop with the same repeated-multiplication
+//     semantics.
+
+namespace emeraldstrata
+
+pub enum OpsError {
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+pub const NON_FINITE: str = "the forward pass produced NaN or infinite logits"
+
+// ---------------------------------------------------------------------------
+// Scalar ops.
+// ---------------------------------------------------------------------------
+
+pub fn rms_norm(x: [f32], w: [f32], eps: f32, mut out: Vec<f32>) {
+    let acc: f32 = 0.0
+    for v in x { acc = acc + v * v }
+    let ms = acc / x.len().to_f32()
+    let s = 1.0 / std.f32.sqrt(ms + eps)
+    for i in 0..out.len() { out[i] = x[i] * s * w[i] }
+}
+
+pub fn l2_norm(mut x: Vec<f32>, eps: f32) {
+    let acc: f32 = 0.0
+    for v in x { acc = acc + v * v }
+    let s = 1.0 / std.f32.max(std.f32.sqrt(acc), eps)
+    for i in 0..x.len() { x[i] = x[i] * s }
+}
+
+pub fn silu(x: f32) -> f32 { x / (1.0 + std.f32.exp(-x)) }
+
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { std.f32.log1p(std.f32.exp(x)) } }
+
+pub fn softmax(mut x: Vec<f32>) {
+    let m: f32 = std.f32.NEG_INFINITY
+    for v in x { m = std.f32.max(m, v) }
+    let s: f32 = 0.0
+    for i in 0..x.len() {
+        x[i] = std.f32.exp(x[i] - m)
+        s = s + x[i]
+    }
+    for i in 0..x.len() { x[i] = x[i] / s }
+}
+
+// Softmax over `x` plus one extra learnable logit (`sink`, the attention
+// sink): the sink takes probability mass that the visible keys then do
+// not get. .None is a plain softmax.
+pub fn softmax_sink(mut x: Vec<f32>, sink: Option<f32>) {
+    let sk = sink ?? return softmax(mut x)
+    let m: f32 = sk
+    for v in x { m = std.f32.max(m, v) }
+    let s: f32 = std.f32.exp(sk - m)
+    for i in 0..x.len() {
+        x[i] = std.f32.exp(x[i] - m)
+        s = s + x[i]
+    }
+    for i in 0..x.len() { x[i] = x[i] / s }
+}
+
+// LayerNorm over one row (ggml_norm, not RMS): mean/variance over all
+// features, then w/b.
+pub fn layer_norm(x: [f32], w: [f32], b: [f32], eps: f32, mut out: Vec<f32>) {
+    let n = x.len()
+    let sum: f32 = 0.0
+    for v in x { sum = sum + v }
+    let mean = sum / n.to_f32()
+    let vsum: f32 = 0.0
+    for v in x { vsum = vsum + (v - mean) * (v - mean) }
+    let var = vsum / n.to_f32()
+    let inv = 1.0 / std.f32.sqrt(var + eps)
+    for i in 0..out.len() { out[i] = (x[i] - mean) * inv * w[i] + b[i] }
+}
+
+// Quick GELU used by llama.cpp's ggml_gelu_quick: x * sigmoid(1.702 * x).
+pub fn gelu_quick(x: f32) -> f32 { x * sigmoid(1.702 * x) }
+
+// Exact GELU used by llama.cpp's ggml_gelu (tanh approximation).
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + std.f32.tanh(0.79788456 * x * (1.0 + 0.044715 * x * x)))
+}
+
+// f32 powi by repeated multiplication (the oracle's powi semantics).
+priv fn powi_f32(base: f32, n: i32) -> f32 {
+    if n == 0 { return 1.0 }
+    if n < 0 { return 1.0 / powi_f32(base, -n) }
+    let r: f32 = 1.0
+    for _ in 0..n { r = r * base }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// RoPE.
+// ---------------------------------------------------------------------------
+
+// Precomputed split-half (NeoX / YaRN) rotary frequencies in F64 and
+// final F32 cos/sin gain. Built once at model load for each layer RoPE
+// profile. The supplied `gain` is the final cos/sin multiplier, including
+// any logarithmic correction already present in the model metadata.
+@derive(Eq, Show)
+pub struct RopeFreq {
+    pub inv_freq: Vec<f64>,
+    pub gain: f32,
+}
+
+// Standard NeoX inverse frequencies `base^(-2i / dim)` in F64 with unit
+// gain.
+pub fn rope_freq_neox(dim: u64, base: f32) -> RopeFreq {
+    let b = base.to_f64()
+    let pairs = dim / 2
+    let inv: Vec<f64> = Vec.new()
+    for i in 0..pairs {
+        inv.push(std.f64.pow(b, -2.0 * i.to_f64() / dim.to_f64()))
+    }
+    RopeFreq { inv_freq: inv, gain: 1.0 }
+}
+
+priv fn yarn_correction(pairs: u64, context: u64, base: f64, turns: f32) -> f64 {
+    pairs.to_f64() * std.f64.ln(context.to_f64() / (std.f64.TAU * turns.to_f64())) / std.f64.ln(base)
+}
+
+// YaRN inverse frequencies in F64 with the final attention `gain` applied
+// to sin/cos.
+pub fn rope_freq_yarn(dim: u64, base: f32, context: u64, factor: f32, fast: f32, slow: f32, gain: f32) -> RopeFreq {
+    let b = base.to_f64()
+    let pairs = dim / 2
+    let low = std.f64.max(std.f64.floor(yarn_correction(pairs, context, b, fast)), 0.0)
+    let high = std.f64.min(std.f64.ceil(yarn_correction(pairs, context, b, slow)), (pairs - 1).to_f64())
+    let span = std.f64.max(high - low, 1.0)
+    let inv: Vec<f64> = Vec.new()
+    for i in 0..pairs {
+        let freq = std.f64.pow(b, -2.0 * i.to_f64() / dim.to_f64())
+        let ramp = std.f64.clamp((i.to_f64() - low) / span, 0.0, 1.0)
+        inv.push(freq * ((1.0 - ramp) + ramp / factor.to_f64()))
+    }
+    RopeFreq { inv_freq: inv, gain: gain }
+}
+
+// The (gain * sin, gain * cos) pairs in F32 from F64 angles for `pos`
+// (the oracle's fill_sin_cos + sin_cos; this port returns the filled
+// buffer instead of writing a caller buffer).
+pub fn rope_freq_sin_cos(rf: RopeFreq, pos: u64) -> Vec<(f32, f32)> {
+    let p = pos.to_f64()
+    let out: Vec<(f32, f32)> = Vec.new()
+    for freq in rf.inv_freq {
+        let (sin, cos) = std.f64.sin_cos(p * freq)
+        out.push((rf.gain * sin.to_f32(), rf.gain * cos.to_f32()))
+    }
+    out
+}
+
+// Rotate one head in F32 at `pos`.
+pub fn rope_freq_apply(rf: RopeFreq, mut x: Vec<f32>, pos: u64) {
+    let half = rf.inv_freq.len()
+    let p = pos.to_f64()
+    for i in 0..half {
+        let (sin, cos) = std.f64.sin_cos(p * rf.inv_freq[i])
+        let s = rf.gain * sin.to_f32()
+        let c = rf.gain * cos.to_f32()
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * c - b * s
+        x[i + half] = a * s + b * c
+    }
+}
+
+// Apply precomputed NeoX (sin, cos) pairs in F32 to one head: pairs
+// (i, i + n_rot/2).
+pub fn apply_rope_neox_cs(mut x: Vec<f32>, cs: [(f32, f32)]) {
+    let half = cs.len()
+    for i in 0..half {
+        let (s, c) = cs[i]
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * c - b * s
+        x[i + half] = a * s + b * c
+    }
+}
+
+// NEOX-style rotary embedding on the first `n_rot` dims: pairs
+// (i, i + n_rot/2).
+pub fn rope_neox(mut x: Vec<f32>, n_rot: u64, pos: u64, base: f32) {
+    let half = n_rot / 2
+    for i in 0..half {
+        let theta = pos.to_f64() * std.f64.pow(base.to_f64(), -2.0 * i.to_f64() / n_rot.to_f64())
+        let (sin, cos) = std.f64.sin_cos(theta)
+        let s = sin.to_f32()
+        let c = cos.to_f32()
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * c - b * s
+        x[i + half] = a * s + b * c
+    }
+}
+
+// Text-model NORM rope: adjacent pairs (2i, 2i + 1), matching
+// ggml_rope_ext with GGML_ROPE_TYPE_NORMAL.
+pub fn rope_norm(mut x: Vec<f32>, n_rot: u64, pos: u64, base: f32) {
+    for i in 0..n_rot / 2 {
+        let theta = pos.to_f64() * std.f64.pow(base.to_f64(), -2.0 * i.to_f64() / n_rot.to_f64())
+        let (sin, cos) = std.f64.sin_cos(theta)
+        let s = sin.to_f32()
+        let c = cos.to_f32()
+        let a = x[2 * i]
+        let b = x[2 * i + 1]
+        x[2 * i] = a * c - b * s
+        x[2 * i + 1] = a * s + b * c
+    }
+}
+
+// Muse Glimmer vision 2D NORM rope: adjacent pairs in the first half use
+// `pos_w`, the second half `pos_h`.
+pub fn rope_vision_norm(mut x: Vec<f32>, pos_w: i32, pos_h: i32, base: f32) {
+    let half = x.len() / 2
+    let poss: Vec<i32> = [pos_w, pos_h]
+    for off_i in 0..2 {
+        let off = off_i * half
+        let pos = poss[off_i]
+        for i in 0..half / 2 {
+            let theta = pos.to_f64() * std.f64.pow(base.to_f64(), -2.0 * i.to_f64() / half.to_f64())
+            let (sin, cos) = std.f64.sin_cos(theta)
+            let s = sin.to_f32()
+            let c = cos.to_f32()
+            let a = x[off + 2 * i]
+            let b = x[off + 2 * i + 1]
+            x[off + 2 * i] = a * c - b * s
+            x[off + 2 * i + 1] = a * s + b * c
+        }
+    }
+}
+
+// Vision-encoder M-RoPE: d_head/2 pairs, first d_head/4 pairs use `y`,
+// next d_head/4 use `x`. The theta exponent resets at each section,
+// matching ggml_mrope_cache_init(..., indep_sects=true).
+pub fn rope_vision(mut x: Vec<f32>, y: i32, x_pos: i32, base: f32) {
+    let d = x.len()
+    let half = d / 2
+    let section = half / 2
+    let theta_scale = std.f32.pow(base, -2.0 / half.to_f32())
+    for i in 0..half {
+        let (pos, local) = if i < section { (y, i) } else { (x_pos, i - section) }
+        let theta = pos.to_f32() * powi_f32(theta_scale, local.to_i32())
+        let s = std.f32.sin(theta)
+        let c = std.f32.cos(theta)
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * c - b * s
+        x[i + half] = a * s + b * c
+    }
+}
+
+// Qwen interleaves time, height and width. A missing axis slot uses the
+// fourth position.
+pub fn imrope_axis(i: u64, sections: [u64]) -> u64 {
+    let period: u64 = 0
+    for s in sections { period = period + s }
+    let j = if period == 0 { i } else { i % period }
+    let axis = j % 3
+    if j / 3 < sections[axis] { axis } else { 3 }
+}
+
+// Interleaved M-RoPE keeps the global frequency index for each pair.
+pub fn rope_mrope(mut x: Vec<f32>, n_rot: u64, pos: [i32], sections: [u64], base: f32) {
+    let half = n_rot / 2
+    let theta_scale = std.f32.pow(base, -2.0 / n_rot.to_f32())
+    for i in 0..half {
+        let sec = imrope_axis(i, sections)
+        let theta = pos[sec].to_f32() * powi_f32(theta_scale, i.to_i32())
+        let s = std.f32.sin(theta)
+        let c = std.f32.cos(theta)
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * c - b * s
+        x[i + half] = a * s + b * c
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed grouped attention.
+// ---------------------------------------------------------------------------
+
+// Each key serves all query heads. Pack one query once and vectorize
+// across heads, preserving the original accumulation order within each
+// dot product. Flat layout: packed[row * h + head] (the oracle's
+// [f32; H] rows, with H a runtime count here). Returns a fresh packed
+// vector (the oracle clears and refills a caller Vec).
+pub fn pack_heads(q: [f32], width: u64, h: u64) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.new()
+    for i in 0..width {
+        for hd in 0..h { dst.push(q[hd * width + i]) }
+    }
+    dst
+}
+
+pub fn head_dots(q: [f32], key: [f32], h: u64) -> Vec<f32> {
+    let scores: Vec<f32> = Vec.filled(h, 0.0)
+    let width = key.len()
+    for r in 0..width {
+        for hd in 0..h { scores[hd] = scores[hd] + q[r * h + hd] * key[r] }
+    }
+    scores
+}
+
+// Four independent sums hide add latency and share the packed query.
+// Keeps the original order of operations within each head.
+priv fn four_keys(q: [f32], h: u64, move a: Vec<f32>, move b: Vec<f32>, move c: Vec<f32>, move d: Vec<f32>) -> Vec<Vec<f32>> {
+    let width = a.len()
+    let keys: Vec<Vec<f32>> = Vec.new()
+    keys.push(move a)
+    keys.push(move b)
+    keys.push(move c)
+    keys.push(move d)
+    let scores: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..4 { scores.push(Vec.filled(h, 0.0)) }
+    for r in 0..width {
+        for si in 0..4 {
+            let k = keys[si][r]
+            for hd in 0..h { scores[si][hd] = scores[si][hd] + q[r * h + hd] * k }
+        }
+    }
+    scores
+}
+
+// The (index, scores) pairs for keys 0..n, in index order (the oracle
+// emits them through a callback in the same order; see the header).
+pub fn packed_dots(q: [f32], h: u64, n: u64, key: (u64) -> Vec<f32>) -> Vec<(u64, Vec<f32>)> {
+    let out: Vec<(u64, Vec<f32>)> = Vec.new()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let rows = four_keys(q, h, key(i), key(i + 1), key(i + 2), key(i + 3))
+        for ri in 0..rows.len() {
+            out.push((i, rows[ri].clone()))
+            i = i + 1
+        }
+    }
+    while i < n {
+        out.push((i, head_dots(q, key(i), h)))
+        i = i + 1
+    }
+    out
+}
+
+// A group of query heads sharing one KV head. The offset maps each
+// visible position to its row in both caches, including sparse and
+// interleaved rows. `out` accumulates (+=) exactly as in the oracle.
+pub fn grouped_attention(query: [f32], mut out: Vec<f32>, k: Vec<f32>, v: Vec<f32>, n: u64, scale: f32, h: u64, offset: (u64) -> u64, normalize: (mut Vec<f32>) -> Vec<f32>) {
+    let width = query.len() / h
+    let packed = pack_heads(query, width, h)
+    let scores: Vec<f32> = Vec.filled(h * n, 0.0)
+    let dots = packed_dots(packed, h, n, { i => k.slice(offset(i), offset(i) + width) })
+    for (i, row) in dots {
+        for hd in 0..h { scores[hd * n + i] = row[hd] * scale }
+    }
+    for hd in 0..h {
+        let row = normalize(mut scores.slice(hd * n, (hd + 1) * n))
+        for j in 0..n { scores[hd * n + j] = row[j] }
+    }
+    for i in 0..n {
+        let start = offset(i)
+        for hd in 0..h {
+            let w = scores[hd * n + i]
+            for j in 0..width { out[hd * width + j] = out[hd * width + j] + w * v[start + j] }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// top_k / argmax.
+// ---------------------------------------------------------------------------
+
+// Rust f32::total_cmp as an order-preserving u64 key on the raw bits:
+// values with the sign bit set order by inverted bits, others by bits
+// with the sign bit set. Exact for NaN and signed zeros.
+priv fn total_order_key(x: f32) -> u64 {
+    let bits = std.f32.to_bits(x)
+    if bits >= 2147483648 { (4294967295 - bits).to_u64() } else { (bits + 2147483648).to_u64() }
+}
+
+// The rank order shared by top_k and the Sampler's candidate filter:
+// descending total order, ties to the lower index.
+priv fn rank_cmp(pa: f32, a: u64, pb: f32, b: u64) -> Ordering {
+    let ka = total_order_key(pa)
+    let kb = total_order_key(pb)
+    if kb != ka { if ka > kb { .Less } else { .Greater } } else if a != b { if a < b { .Less } else { .Greater } } else { .Equal }
+}
+
+// Indices of the `k` largest values, descending; ties go to the lower
+// index. (Full sort in place of the oracle's select_nth + sort; the
+// result is identical.)
+pub fn top_k(p: [f32], k: u64) -> Vec<u64> {
+    if k == 0 { return Vec.new() }
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..p.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering => rank_cmp(p[a], a, p[b], b) })
+    let take = if k < idx.len() { k } else { idx.len() }
+    idx.slice(0, take)
+}
+
+// Index of the largest value; the first one on ties (same order as
+// top_k).
+pub fn argmax(x: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..x.len() {
+        if total_order_key(x[i]) > total_order_key(x[best]) { best = i }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Sampler.
+// ---------------------------------------------------------------------------
+
+// Token choice after the logits: greedy when `temp` is 0, else
+// softmax(logits / temp) cut to the `top_k` most likely tokens (0 = no
+// cut), then to the smallest set whose probability reaches `top_p`,
+// then to the tokens whose probability before the temperature is at
+// least `min_p` times the best one's (llama.cpp's order and min-p).
+//
+// The oracle's `limit` field (crate::grammar::Constraint) is NOT PORTED
+// (see the header): it is absent here.
+@derive(Eq, Show)
+pub struct Sampler {
+    pub temp: f32,
+    pub top_k: u64,
+    pub top_p: f32,
+    // 0 is off.
+    pub min_p: f32,
+    // xorshift64 state; must not be 0.
+    pub rng: u64,
+    // OpenAI presence_penalty: subtracted once from the logit of every
+    // token among the last `last_n` returned ones.
+    pub presence: f32,
+    // OpenAI frequency_penalty: subtracted from a token's logit once per
+    // time it is among the last `last_n` returned.
+    pub frequency: f32,
+    // llama.cpp repeat_penalty: the logit of a token among the last
+    // `last_n` returned ones is divided by it when positive, multiplied
+    // when not. 1 is off.
+    pub repeat: f32,
+    // llama.cpp penalty_last_n, the window of repeat, presence and
+    // frequency (as llama.cpp): 0 turns them off, a negative value takes
+    // the whole reply.
+    pub last_n: i32,
+    // DRY ("don't repeat yourself") multiplier; 0 is off. A token that
+    // would extend a sequence of `n >= dry_allowed` tokens that already
+    // appeared in the reply loses `dry_mult * dry_base^(n - dry_allowed)`
+    // of logit.
+    pub dry_mult: f32,
+    pub dry_base: f32,
+    pub dry_allowed: u64,
+    // Tokens a DRY match does not cross (their text has a newline,
+    // colon, quote or asterisk); empty for none. (The oracle shares one
+    // table through an Arc; this port owns it per Sampler.)
+    pub dry_breakers: Vec<bool>,
+    // The ids of <tool_call> and </tool_call>: no penalty applies
+    // between them (and those tokens are not counted), so tool arguments
+    // may copy paths and names the reply already wrote.
+    pub tool_tags: Option<(u64, u64)>,
+    // The returned tokens in order (outside tool calls), for DRY.
+    pub hist: Vec<u64>,
+    pub in_tool: bool,
+    // Temperature while inside <think> and after </think>; .None keeps
+    // `temp` for that phase.
+    pub think_temp: Option<f32>,
+    pub answer_temp: Option<f32>,
+}
+
+// DRY looks back this many reply tokens, and matches at most this long.
+pub const DRY_WINDOW: u64 = 4096
+pub const DRY_MAX_MATCH: u64 = 64
+
+pub fn sampler_greedy() -> Sampler {
+    Sampler {
+        temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1,
+        presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
+        dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2,
+        dry_breakers: Vec.new(), tool_tags: .None,
+        hist: Vec.new(), in_tool: false,
+        think_temp: .None, answer_temp: .None,
+    }
+}
+
+// A nonzero xorshift state from `s`, or from the clock. The clock branch
+// is NOT PORTED (see the header): .None fails NotPorted.
+pub fn seed(s: Option<u64>) -> u64 fails { OpsError } {
+    let v = s ?? fail .NotPorted { what: "seed from the system clock (std time unported)" }
+    v * 11400714819323198485 | 1
+}
+
+// NOT PORTED: dry_breakers(tok, model) — needs the Tokenizer's BPE
+// decode (a declared stub in tokenizer.emerald) and a process-global
+// Mutex cache, neither of which Blood 0.0.26 std provides here.
+pub fn dry_breakers() -> Vec<bool> fails { OpsError } {
+    fail .NotPorted { what: "dry_breakers (tokenizer BPE decode and global cache unported)" }
+}
+
+// True when any sampling penalty is active, so raw unpenalized GPU
+// argmax is NOT equivalent to pick. (The oracle also tests `limit`;
+// that field is not ported, see the header.)
+pub fn sampler_has_penalties(s: Sampler) -> bool {
+    s.dry_mult > 0.0 || (s.last_n != 0 && (s.repeat != 1.0 || s.presence != 0.0 || s.frequency != 0.0))
+}
+
+// True when pick is mathematically identical to raw unpenalized GPU
+// argmax with no history tracking needed.
+pub fn sampler_is_raw_greedy(s: Sampler) -> bool {
+    s.temp <= 0.0 && !sampler_has_penalties(s)
+}
+
+// The temperature for the current phase: the phase's own value, else
+// `base` (the request's or the server's).
+pub fn sampler_phase_temp(s: Sampler, in_think: bool, base: f32) -> f32 {
+    if in_think { s.think_temp ?? base } else { s.answer_temp ?? base }
+}
+
+// Uniform in [0, 1). Returns the advanced Sampler and the value.
+priv fn sampler_rand(move s: Sampler) -> (Sampler, f32) {
+    s.rng = s.rng ^ (s.rng << 13)
+    s.rng = s.rng ^ (s.rng >> 7)
+    s.rng = s.rng ^ (s.rng << 17)
+    (s, (s.rng >> 40).to_f32() / 16777216.0)
+}
+
+// DRY penalties for the next token: for every earlier place where the
+// reply's last tokens already appeared, the token that followed them
+// there, with the longest such match (as llama.cpp's DRY sampler).
+// Sorted by token id (declared in the header; the oracle's HashMap
+// order is arbitrary and the penalties are independent per token).
+pub fn sampler_dry_penalties(s: Sampler) -> Vec<(u64, f32)> {
+    let start = if s.hist.len() > DRY_WINDOW { s.hist.len() - DRY_WINDOW } else { 0 }
+    let h = s.hist.slice(start, s.hist.len())
+    let n = h.len()
+    if s.dry_mult <= 0.0 || n < 2 { return Vec.new() }
+    let last = h[n - 1]
+    if last < s.dry_breakers.len() && s.dry_breakers[last] { return Vec.new() }
+    let min_len = if s.dry_allowed > 1 { s.dry_allowed } else { 1 }
+    let best: Map<u64, u64> = Map.new()
+    for i in 0..n - 1 {
+        if h[i] != last { continue }
+        let len: u64 = 1
+        while len < DRY_MAX_MATCH && len <= i {
+            let prev = h[i - len]
+            if prev < s.dry_breakers.len() && s.dry_breakers[prev] { break }
+            if prev != h[n - 1 - len] { break }
+            len = len + 1
+        }
+        if len >= min_len {
+            let t = h[i + 1]
+            let cur = best.lookup(t) ?? 0
+            if len > cur { best.insert(t, len) }
+        }
+    }
+    let out: Vec<(u64, f32)> = Vec.new()
+    for t in best.keys_view() {
+        let len = best.lookup(t) ?? 0
+        out.push((t, s.dry_mult * std.f32.pow(s.dry_base, (len - min_len).to_f32())))
+    }
+    out.sort_by({ (a, b) -> Ordering => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { .Equal } })
+    out
+}
+
+// The sorted, run-grouped tail of the history the repeat/presence/
+// frequency penalties read, as (token, run length) pairs; empty when
+// neither penalty family is active (the oracle builds the same sorted
+// window and chunks it by equality).
+priv fn penalty_window(s: Sampler) -> Vec<(u64, u64)> {
+    let rep = s.repeat != 1.0
+    let pf = s.presence != 0.0 || s.frequency != 0.0
+    if !rep && !pf { return Vec.new() }
+    let take = if s.last_n < 0 { s.hist.len() } else if s.last_n.to_u64() < s.hist.len() { s.last_n.to_u64() } else { s.hist.len() }
+    let last = s.hist.slice(s.hist.len() - take, s.hist.len())
+    last.sort()
+    let out: Vec<(u64, u64)> = Vec.new()
+    for t in last {
+        if out.len() > 0 && out[out.len() - 1].0 == t {
+            let (tok, c) = out[out.len() - 1]
+            out[out.len() - 1] = (tok, c + 1)
+        } else {
+            out.push((t, 1))
+        }
+    }
+    out
+}
+
+priv fn apply_window(s: Sampler, window: Vec<(u64, u64)>, mut logits: Vec<f32>) {
+    let rep = s.repeat != 1.0
+    let pf = s.presence != 0.0 || s.frequency != 0.0
+    for (t, cnt) in window {
+        if t >= logits.len() { continue }
+        if rep { logits[t] = if logits[t] > 0.0 { logits[t] / s.repeat } else { logits[t] * s.repeat } }
+        if pf { logits[t] = logits[t] - (s.presence + s.frequency * cnt.to_f32()) }
+    }
+}
+
+// Applies repeat, presence, frequency and DRY penalties in place (zero
+// logit-vector clone). (The oracle then applies `limit`; not ported.)
+pub fn sampler_apply_penalties_mut(s: Sampler, mut logits: Vec<f32>) {
+    if !s.in_tool {
+        let dry = sampler_dry_penalties(s)
+        apply_window(s, penalty_window(s), mut logits)
+        for (t, p) in dry {
+            if t < logits.len() { logits[t] = logits[t] - p }
+        }
+    }
+}
+
+// The logits with the repeat, presence, frequency and DRY penalties
+// applied, or .None when there is nothing to change.
+priv fn copy_f32(x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v) }
+    out
+}
+
+priv fn sampler_penalized(s: Sampler, logits: [f32]) -> Option<Vec<f32>> {
+    if s.in_tool { return .None }
+    let dry = sampler_dry_penalties(s)
+    let window = penalty_window(s)
+    if dry.len() == 0 && window.len() == 0 { return .None }
+    let l = copy_f32(logits)
+    apply_window(s, window, mut l)
+    for (t, p) in dry {
+        if t < l.len() { l[t] = l[t] - p }
+    }
+    .Some(l)
+}
+
+// Full logits and GPU shortlists must use identical cutoff and tie
+// rules. (Full sort in place of the oracle's select_nth; see top_k.)
+priv fn filter_candidates(s: Sampler, move c: Vec<(u64, f32)>) -> Vec<(u64, f32)> {
+    c.sort_by({ (a, b) -> Ordering => rank_cmp(a.1, a.0, b.1, b.0) })
+    if s.top_k > 0 && s.top_k < c.len() { c = c.slice(0, s.top_k) }
+    let total: f32 = 0.0
+    for x in c { total = total + x.1 }
+    let acc: f32 = 0.0
+    let n = c.len()
+    for j in 0..c.len() {
+        acc = acc + c[j].1
+        if acc >= s.top_p * total { n = j + 1; break }
+    }
+    c = c.slice(0, n)
+    // llama.cpp cuts at logit >= max + ln(min_p), before the temperature;
+    // a weight here is that difference divided by `temp`, exponentiated.
+    // The best token (weight 1) always stays.
+    if s.min_p > 0.0 {
+        let w = std.f32.pow(s.min_p, 1.0 / s.temp)
+        let kept: Vec<(u64, f32)> = Vec.new()
+        for x in c { if x.1 >= w { kept.push(x) } }
+        c = kept
+    }
+    c
+}
+
+// The tokens pick draws from, with their weights (exp of the scaled
+// logit, not normalized), most likely first.
+priv fn sampler_cands(s: Sampler, logits: [f32]) -> Vec<(u64, f32)> {
+    // The oracle computes the max in 16 lanes, which vectorizes; the
+    // sequential fold here is the same f32::max reduction (see header).
+    let m: f32 = std.f32.NEG_INFINITY
+    for v in logits { m = std.f32.max(m, v) }
+    let lo = m - 21.0 * s.temp
+    let c: Vec<(u64, f32)> = Vec.new()
+    for i in 0..logits.len() {
+        let l = logits[i]
+        if l >= lo {
+            let x = (l - m) / s.temp
+            if x > -20.0 { c.push((i, std.f32.exp(x))) }
+        }
+    }
+    filter_candidates(s, move c)
+}
+
+// A token drawn from `c` in proportion to the weights.
+priv fn sampler_draw(move s: Sampler, c: [(u64, f32)]) -> (Sampler, u64) fails { OpsError } {
+    // Empty only when no logit is finite (cands drops NaN and infinity).
+    if c.len() == 0 { fail .Msg { msg: NON_FINITE } }
+    let total: f32 = 0.0
+    for x in c { total = total + x.1 }
+    let (s2, rv) = sampler_rand(move s)
+    let r: f32 = rv * total
+    for (i, p) in c {
+        r = r - p
+        if r < 0.0 { return (s2, i) }
+    }
+    (s2, c[c.len() - 1].0)
+}
+
+// Records a token the reply now has (done by pick and accept for the
+// tokens they return). (The oracle also forwards the token to `limit`;
+// not ported.)
+pub fn sampler_note(move s: Sampler, t: u64) -> Sampler {
+    if s.tool_tags is .Some(tags) {
+        if t == tags.0 { s.in_tool = true; return s }
+        if t == tags.1 { s.in_tool = false; return s }
+    }
+    if s.in_tool { return s }
+    s.hist.push(t)
+    s
+}
+
+pub fn sampler_pick(move s: Sampler, logits: [f32]) -> (Sampler, u64) fails { OpsError } {
+    if s.temp <= 0.0 {
+        let pen = sampler_penalized(s, logits)
+        let l = pen ?? copy_f32(logits)
+        let i = argmax(l)
+        if !std.f32.is_finite(l[i]) { fail .Msg { msg: NON_FINITE } }
+        return (sampler_note(move s, i), i)
+    }
+    let pen = sampler_penalized(s, logits)
+    let l = pen ?? copy_f32(logits)
+    let c = sampler_cands(s, l)
+    let (s2, i) = sampler_draw(move s, c)?
+    (sampler_note(move s2, i), i)
+}
+
+// In-place pick (zero logit-vector clone; identical math to pick).
+pub fn sampler_pick_mut(move s: Sampler, mut logits: Vec<f32>) -> (Sampler, u64) fails { OpsError } {
+    if s.temp <= 0.0 {
+        sampler_apply_penalties_mut(s, mut logits)
+        let i = argmax(logits)
+        if !std.f32.is_finite(logits[i]) { fail .Msg { msg: NON_FINITE } }
+        return (sampler_note(move s, i), i)
+    }
+    sampler_apply_penalties_mut(s, mut logits)
+    let c = sampler_cands(s, logits)
+    let (s2, i) = sampler_draw(move s, c)?
+    (sampler_note(move s2, i), i)
+}
+
+// True when GPU top-k_gpu logits are mathematically guaranteed to be
+// bit-exact (modulo dynamic DRY count check). (The oracle also requires
+// limit.is_none(); that field is not ported.)
+pub fn sampler_can_use_topk(s: Sampler, k_gpu: u64) -> bool {
+    s.temp > 0.0 && s.top_k > 0 && s.top_k <= k_gpu && s.repeat == 1.0 && s.presence == 0.0 && s.frequency == 0.0
+}
+
+// Exact cands computed from GPU-extracted top-k_gpu (token_id, logit)
+// pairs. Returns .None if DRY penalized more tokens inside `topk` than
+// the k_gpu - top_k headroom or a logit is non-finite (caller falls
+// back to full logits).
+priv fn sampler_cands_from_topk(s: Sampler, topk: [(u64, f32)]) -> Option<Vec<(u64, f32)>> {
+    if !sampler_can_use_topk(s, topk.len()) { return .None }
+    for x in topk { if !std.f32.is_finite(x.1) { return .None } }
+    let dry = if s.in_tool { Vec.new() } else { sampler_dry_penalties(s) }
+    for x in dry { if !std.f32.is_finite(x.1) || x.1 < 0.0 { return .None } }
+    let hits: u64 = 0
+    let adj: Vec<(u64, f32)> = Vec.new()
+    for (id, l0) in topk {
+        let l = l0
+        for (dt, dp) in dry {
+            if dt == id { l = l - dp; hits = hits + 1; break }
+        }
+        adj.push((id, l))
+    }
+    // DRY penalties on tokens outside `topk` only lower logits already
+    // below topk.last(); only `hits` tokens inside `topk` are lowered,
+    // leaving topk.len() - hits unlowered tokens that strictly beat
+    // every outside token.
+    if s.top_k + hits > topk.len() { return .None }
+    let m: f32 = std.f32.NEG_INFINITY
+    for x in adj { m = std.f32.max(m, x.1) }
+    let lo = m - 21.0 * s.temp
+    let c: Vec<(u64, f32)> = Vec.new()
+    for (i, l) in adj {
+        if l >= lo {
+            let x = (l - m) / s.temp
+            if x > -20.0 { c.push((i, std.f32.exp(x))) }
+        }
+    }
+    .Some(filter_candidates(s, move c))
+}
+
+// Exact pick from GPU top-k pairs (.None in the result = caller should
+// fall back to full logits).
+pub fn sampler_pick_topk(move s: Sampler, topk: [(u64, f32)]) -> (Sampler, Option<u64>) fails { OpsError } {
+    let c = sampler_cands_from_topk(s, topk) ?? return (s, .None)
+    let (s2, i) = sampler_draw(move s, c)?
+    (sampler_note(move s2, i), .Some(i))
+}
+
+// Exact speculative accept from GPU top-k pairs (result .None = caller
+// should fall back to full logits; .Some(.None) = draft accepted;
+// .Some(.Some(x)) = rejected, draw x).
+pub fn sampler_accept_topk(move s: Sampler, topk: [(u64, f32)], d: u64) -> (Sampler, Option<Option<u64>>) fails { OpsError } {
+    let c = sampler_cands_from_topk(s, topk) ?? return (s, .None)
+    if c.len() == 0 { fail .Msg { msg: NON_FINITE } }
+    let q: f32 = 0.0
+    let total: f32 = 0.0
+    for x in c {
+        total = total + x.1
+        if x.0 == d { q = x.1 }
+    }
+    let (s2, rv) = sampler_rand(move s)
+    if rv * total < q { return (sampler_note(move s2, d), .Some(.None)) }
+    let rest: Vec<(u64, f32)> = Vec.new()
+    for x in c { if x.0 != d { rest.push(x) } }
+    let (s3, x) = sampler_draw(move s2, rest)?
+    (sampler_note(move s3, x), .Some(.Some(x)))
+}
+
+// Speculative sampling with a fixed draft `d`: keeps `d` (.None) with
+// its probability under this sampler, else returns a token drawn from
+// the others, renormalized. The result has the distribution of pick.
+// Also supports greedy (temp <= 0) with active penalties.
+pub fn sampler_accept(move s: Sampler, logits: [f32], d: u64) -> (Sampler, Option<u64>) fails { OpsError } {
+    let pen = sampler_penalized(s, logits)
+    let l = pen ?? copy_f32(logits)
+    if s.temp <= 0.0 {
+        let i = argmax(l)
+        if !std.f32.is_finite(l[i]) { fail .Msg { msg: NON_FINITE } }
+        let s2 = sampler_note(move s, i)
+        return (s2, if i != d { .Some(i) } else { .None })
+    }
+    let c = sampler_cands(s, l)
+    if c.len() == 0 { fail .Msg { msg: NON_FINITE } }
+    let q: f32 = 0.0
+    let total: f32 = 0.0
+    for x in c {
+        total = total + x.1
+        if x.0 == d { q = x.1 }
+    }
+    let (s2, rv) = sampler_rand(move s)
+    if rv * total < q { return (sampler_note(move s2, d), .None) }
+    let rest: Vec<(u64, f32)> = Vec.new()
+    for x in c { if x.0 != d { rest.push(x) } }
+    let (s3, x) = sampler_draw(move s2, rest)?
+    (sampler_note(move s3, x), .Some(x))
+}
+
+// In-place speculative sampling accept (zero logit-vector clone;
+// identical math to accept). Also supports greedy (temp <= 0) with
+// active penalties.
+pub fn sampler_accept_mut(move s: Sampler, mut logits: Vec<f32>, d: u64) -> (Sampler, Option<u64>) fails { OpsError } {
+    sampler_apply_penalties_mut(s, mut logits)
+    if s.temp <= 0.0 {
+        let i = argmax(logits)
+        if !std.f32.is_finite(logits[i]) { fail .Msg { msg: NON_FINITE } }
+        let s2 = sampler_note(move s, i)
+        return (s2, if i != d { .Some(i) } else { .None })
+    }
+    let c = sampler_cands(s, logits)
+    if c.len() == 0 { fail .Msg { msg: NON_FINITE } }
+    let q: f32 = 0.0
+    let total: f32 = 0.0
+    for x in c {
+        total = total + x.1
+        if x.0 == d { q = x.1 }
+    }
+    let (s2, rv) = sampler_rand(move s)
+    if rv * total < q { return (sampler_note(move s2, d), .None) }
+    let rest: Vec<(u64, f32)> = Vec.new()
+    for x in c { if x.0 != d { rest.push(x) } }
+    let (s3, x) = sampler_draw(move s2, rest)?
+    (sampler_note(move s3, x), .Some(x))
+}
+
+// The drawn token and the normalized candidate probabilities
+// (token_id, prob) under this sampler (temp > 0), most likely first.
+// (The oracle returns (u32, Vec<(usize, f32)>); this port returns the
+// token as a u64 alongside the list.)
+pub fn sampler_draft_dist(move s: Sampler, logits: [f32]) -> (Sampler, u64, Vec<(u64, f32)>) fails { OpsError } {
+    let c = sampler_cands(s, logits)
+    let total: f32 = 0.0
+    for x in c { total = total + x.1 }
+    if c.len() == 0 || !(total > 0.0) { fail .Msg { msg: NON_FINITE } }
+    let probs: Vec<(u64, f32)> = Vec.new()
+    for (id, w) in c { probs.push((id, w / total)) }
+    let (s2, tok) = sampler_draw(move s, probs)?
+    (s2, tok, probs)
+}
+
+// Leviathan lossless speculative rejection sampling using draft
+// distribution `q` and target `logits` (temp > 0). Keeps `d` (.None)
+// with probability min(1, p(d)/q(d)), otherwise samples from normalized
+// max(0, p - q).
+pub fn sampler_accept_dist(move s: Sampler, logits: [f32], d: u64, q: [(u64, f32)]) -> (Sampler, Option<u64>) fails { OpsError } {
+    let pen = sampler_penalized(s, logits)
+    let l = pen ?? copy_f32(logits)
+    let c = sampler_cands(s, l)
+    let total: f32 = 0.0
+    for x in c { total = total + x.1 }
+    if c.len() == 0 || !(total > 0.0) { fail .Msg { msg: NON_FINITE } }
+    let qd: f32 = 0.0
+    for x in q { if x.0 == d { qd = x.1; break } }
+    if qd <= 0.0 {
+        let (s2, x) = sampler_draw(move s, c)?
+        return (sampler_note(move s2, x), .Some(x))
+    }
+    let pd0: f32 = 0.0
+    for x in c { if x.0 == d { pd0 = x.1; break } }
+    let pd = pd0 / total
+    let (s2, rv) = sampler_rand(move s)
+    if rv * qd < pd { return (sampler_note(move s2, d), .None) }
+    let res: Vec<(u64, f32)> = Vec.new()
+    for (id, w) in c {
+        let p = w / total
+        let qv: f32 = 0.0
+        for x in q { if x.0 == id { qv = x.1; break } }
+        let r = p - qv
+        if r > 0.0 { res.push((id, r)) }
+    }
+    if res.len() == 0 {
+        let (s3, x) = sampler_draw(move s2, c)?
+        return (sampler_note(move s3, x), .Some(x))
+    }
+    let (s3, x) = sampler_draw(move s2, res)?
+    (sampler_note(move s3, x), .Some(x))
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the same cases and expected values as the Rust oracle's
+// #[cfg(test)] module in src/ops.rs (all 13). Adaptations follow the
+// header: packed heads are flat with a runtime head count, packed_dots
+// returns its emissions, Sampler functions thread the Sampler value.
+// ---------------------------------------------------------------------------
+
+priv fn softmaxed(move row: Vec<f32>) -> Vec<f32> {
+    softmax(mut row)
+    row
+}
+
+priv fn check_grouped(h: u64, width: u64) {
+    let q: Vec<f32> = Vec.new()
+    for i in 0..h * width { q.push(std.f32.sin(i.to_f32() * 0.031)) }
+    let k: Vec<f32> = Vec.new()
+    for i in 0..256 * width { k.push(std.f32.sin(i.to_f32() * 0.023)) }
+    let v: Vec<f32> = Vec.new()
+    for i in 0..256 * width { v.push(std.f32.sin(i.to_f32() * 0.017)) }
+    let scale = 1.0 / std.f32.sqrt(width.to_f32())
+    for n in [1u64, 3, 4, 64, 65, 66, 67] {
+        let out: Vec<f32> = Vec.filled(q.len(), 0.0)
+        grouped_attention(q, mut out, k, v, n, scale, h, { i => (i * 3 + 1) * width }, { row => softmaxed(row.clone()) })
+        for hd in 0..h {
+            let got = out.slice(hd * width, (hd + 1) * width)
+            let scores: Vec<f32> = Vec.new()
+            for i in 0..n {
+                let off = (i * 3 + 1) * width
+                let dot: f32 = 0.0
+                for j in 0..width { dot = dot + q[hd * width + j] * k[off + j] }
+                scores.push(dot * scale)
+            }
+            softmax(mut scores)
+            let want: Vec<f32> = Vec.filled(width, 0.0)
+            for i in 0..n {
+                let off = (i * 3 + 1) * width
+                for j in 0..width { want[j] = want[j] + scores[i] * v[off + j] }
+            }
+            assert got == want
+        }
+    }
+}
+
+test "grouped attention matches independent heads" {
+    check_grouped(4, 256)
+    check_grouped(16, 256)
+}
+
+priv fn check_packed(h: u64, width: u64) {
+    let query: Vec<f32> = Vec.new()
+    for i in 0..h * width { query.push(std.f32.sin(i.to_f32() * 0.031)) }
+    let packed = pack_heads(query, width, h)
+    for n in 0..12 {
+        let dots = packed_dots(packed, h, n, { i => query.slice(i, i + width) })
+        assert dots.len() == n
+        for di in 0..dots.len() {
+            let (idx, row) = dots[di]
+            for hd in 0..h {
+                let want: f32 = 0.0
+                for j in 0..width { want = want + query[hd * width + j] * query[idx + j] }
+                assert std.f32.to_bits(row[hd]) == std.f32.to_bits(want)
+            }
+        }
+    }
+}
+
+test "packed scores match scalar attention and indexer" {
+    check_packed(4, 128)
+    check_packed(16, 256)
+}
+
+test "top k matches full sort at the cutoff" {
+    let special: Vec<f32> = [0.0, -0.0, std.f32.NAN, std.f32.NEG_INFINITY, std.f32.INFINITY, 0.5, 0.5]
+    for n in [0u64, 1, 8, 128, 256, 4096] {
+        let p: Vec<f32> = Vec.new()
+        for i in 0..n { p.push(special[(i * 13) % 7]) }
+        let ids: Vec<u64> = Vec.new()
+        for i in 0..n { ids.push(i) }
+        ids.sort_by({ (a, b) -> Ordering => rank_cmp(p[a], a, p[b], b) })
+        for k in [0u64, 1, 8, 32, n / 2, n, n + 1] {
+            let take = if k < n { k } else { n }
+            assert top_k(p, k) == ids.slice(0, take)
+        }
+    }
+}
+
+test "sampling top k matches sorted weights" {
+    let logits: Vec<f32> = Vec.new()
+    for i in 0..4096 { logits.push(((i * 13) % 97).to_f32() / 10.0) }
+    let s = Sampler { temp: 0.8, ..sampler_greedy() }
+    let full = sampler_cands(s, logits)
+    for k in [1u64, 20, 64, 4096, 4097] {
+        let s2 = Sampler { temp: 0.8, top_k: k, ..sampler_greedy() }
+        let take = if k < full.len() { k } else { full.len() }
+        assert sampler_cands(s2, logits) == full.slice(0, take)
+    }
+}
+
+priv fn kept_ids(temp: f32, min_p: f32, l: [f32]) -> Vec<u64> {
+    let s = Sampler { temp: temp, min_p: min_p, ..sampler_greedy() }
+    let out: Vec<u64> = Vec.new()
+    for x in sampler_cands(s, l) { out.push(x.0) }
+    out
+}
+
+test "min p drops the unlikely tokens" {
+    // Probabilities relative to the best: 1, 1/2, 1/4, 1/8.
+    let l: Vec<f32> = [std.f32.ln(4.0), std.f32.ln(2.0), std.f32.ln(1.0), std.f32.ln(0.5)]
+    assert kept_ids(1.0, 0.0, l) == [0, 1, 2, 3]
+    assert kept_ids(1.0, 0.3, l) == [0, 1]
+    assert kept_ids(1.0, 0.2, l) == [0, 1, 2]
+    // As llama.cpp: the cut is on the probabilities before the temperature.
+    assert kept_ids(2.0, 0.3, l) == [0, 1]
+    assert kept_ids(0.5, 0.2, l) == [0, 1, 2]
+    assert kept_ids(1.0, 1.0, l) == [0]
+    // After top_k.
+    let s1 = Sampler { temp: 1.0, top_k: 1, min_p: 0.01, ..sampler_greedy() }
+    assert sampler_cands(s1, l).len() == 1
+    let s = Sampler { temp: 1.0, min_p: 0.3, rng: 7, ..sampler_greedy() }
+    let cur = s
+    for _ in 0..200 {
+        let (next, tok) = sampler_pick(move cur, l)?
+        assert tok < 2
+        cur = next
+    }
+}
+
+test "greedy ignores seed" {
+    for rng in [1u64, 41, 987654] {
+        let s = Sampler { rng: rng, ..sampler_greedy() }
+        let (s2, tok) = sampler_pick(move s, [0.1, 0.3, 0.2])?
+        assert tok == 1
+        assert s2.rng == rng
+    }
+}
+
+test "phase temperature follows the think state" {
+    let s = Sampler { temp: 0.2, ..sampler_greedy() }
+    assert sampler_phase_temp(s, true, 0.2) == 0.2
+    assert sampler_phase_temp(s, false, 0.2) == 0.2
+    let s = Sampler { temp: 0.2, think_temp: .Some(0.9), answer_temp: .Some(0.6), ..sampler_greedy() }
+    assert sampler_phase_temp(s, true, 0.2) == 0.9
+    assert sampler_phase_temp(s, false, 0.2) == 0.6
+    let s = Sampler { temp: 0.2, answer_temp: .Some(0.6), ..sampler_greedy() }
+    assert sampler_phase_temp(s, true, 0.2) == 0.2
+}
+
+test "image axes match qwen interleaving" {
+    let x: Vec<f32> = Vec.filled(64, 0.0)
+    for i in 0..32 { x[i] = 1.0 }
+    rope_mrope(mut x, 64, [1, 2, 3, 4], [11, 11, 10, 0], 1.0)
+    for i in 0..32 {
+        let angle = (1 + i % 3).to_f32()
+        assert x[i] == std.f32.cos(angle)
+        assert x[32 + i] == std.f32.sin(angle)
+    }
+    let axes: Vec<u64> = Vec.new()
+    for i in 0..6 { axes.push(imrope_axis(i, [1, 2, 1, 2])) }
+    assert axes == [0, 1, 2, 3, 1, 3]
+}
+
+test "mrope matches neox for text positions" {
+    let n_rot: u64 = 64
+    let base: f32 = 10000000.0
+    let sections: Vec<u64> = [11, 11, 10, 0]
+    for pos in [0u64, 1, 7, 123] {
+        let a: Vec<f32> = Vec.new()
+        for i in 0..n_rot { a.push(std.f32.sin(i.to_f32() * 0.13)) }
+        let neox = a.clone()
+        let mrope = a.clone()
+        rope_neox(mut neox, n_rot, pos, base)
+        rope_mrope(mut mrope, n_rot, [pos.to_i32(), pos.to_i32(), pos.to_i32(), pos.to_i32()], sections, base)
+        for i in 0..n_rot {
+            assert std.f32.abs(neox[i] - mrope[i]) < 0.00001
+        }
+    }
+}
+
+priv fn xorshift_logits(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let s: u64 = 1311768467463790320
+    for i in 0..n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        out[i] = (s >> 40).to_f32() / 16777216.0 * 16.0 - 8.0
+    }
+    out
+}
+
+priv fn topk_case(temp: f32, tk: u64, tp: f32, mp: f32, hist: Vec<u64>) -> Sampler {
+    Sampler { temp: temp, top_k: tk, top_p: tp, min_p: mp, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3, hist: hist.clone(), ..sampler_greedy() }
+}
+
+test "topk sampling matches full vocab" {
+    let n: u64 = 4096
+    let k_gpu: u64 = 32
+    let logits = xorshift_logits(n)
+    // Inject deliberate ties near the top.
+    logits[50] = 11.5
+    logits[12] = 11.5
+    logits[900] = 11.5
+    let ranked: Vec<(u64, f32)> = Vec.new()
+    for i in 0..n { ranked.push((i, logits[i])) }
+    ranked.sort_by({ (a, b) -> Ordering => rank_cmp(a.1, a.0, b.1, b.0) })
+    let topk = ranked.slice(0, k_gpu)
+
+    // History with 3 DRY hits on top tokens (20 + 3 <= 32, well inside headroom).
+    let hist: Vec<u64> = [100, 101, 102, 50, 200, 100, 101, 102, 12, 201, 100, 101, 102, 900, 202, 100, 101, 102]
+    let temps: Vec<f32> = [0.6, 0.8, 1.0]
+    let tks: Vec<u64> = [20, 20, 28]
+    let tps: Vec<f32> = [0.95, 0.9, 1.0]
+    let mps: Vec<f32> = [0.0, 0.05, 0.01]
+    for ci in 0..3 {
+        let (f1, want) = sampler_pick(topk_case(temps[ci], tks[ci], tps[ci], mps[ci], hist), logits)?
+        let lm = logits.clone()
+        let (m1, got_mut) = sampler_pick_mut(topk_case(temps[ci], tks[ci], tps[ci], mps[ci], hist), mut lm)?
+        let (t1, got_topk) = sampler_pick_topk(topk_case(temps[ci], tks[ci], tps[ci], mps[ci], hist), topk)?
+        assert got_topk == .Some(want)
+        assert got_mut == want
+        assert m1.hist[m1.hist.len() - 1] == t1.hist[t1.hist.len() - 1]
+
+        // Also verify speculative accept_topk == accept == accept_mut on both hit and miss drafts.
+        for draft in [12u64, 50, 999] {
+            let (af, want_a) = sampler_accept(topk_case(temps[ci], tks[ci], tps[ci], mps[ci], hist), logits, draft)?
+            let lm2 = logits.clone()
+            let (am, got_am) = sampler_accept_mut(topk_case(temps[ci], tks[ci], tps[ci], mps[ci], hist), mut lm2, draft)?
+            let (at, got_at) = sampler_accept_topk(topk_case(temps[ci], tks[ci], tps[ci], mps[ci], hist), topk, draft)?
+            assert got_at == .Some(want_a)
+            assert got_am == want_a
+        }
+    }
+
+    // DRY penalties on tokens outside `topk` must NOT trigger fallback even when total dry count > k_gpu - top_k.
+    let in_topk: Vec<bool> = Vec.filled(n, false)
+    for ti in 0..topk.len() { in_topk[topk[ti].0] = true }
+    let outside: Vec<u64> = Vec.new()
+    for id in 0..n {
+        if !in_topk[id] && outside.len() < 18 { outside.push(id) }
+    }
+    let hist_many: Vec<u64> = Vec.new()
+    for t in outside {
+        hist_many.push(3000)
+        hist_many.push(3001)
+        hist_many.push(3002)
+        hist_many.push(t)
+        hist_many.push(3009)
+    }
+    for v in [3000u64, 3001, 3002, 50, 3009, 3000, 3001, 3002, 12, 3009, 3000, 3001, 3002] { hist_many.push(v) }
+    let s_many_full = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3, hist: hist_many.clone(), ..sampler_greedy() }
+    let s_many_topk = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3, hist: hist_many, ..sampler_greedy() }
+    assert sampler_dry_penalties(s_many_topk).len() == 20
+    let (mf, want_m) = sampler_pick(move s_many_full, logits)?
+    let (mt, got_m) = sampler_pick_topk(move s_many_topk, topk)?
+    assert got_m == .Some(want_m)
+
+    // Exceeding headroom (top_k + hits_in_topk > k_gpu) must return .None for clean CPU fallback.
+    let s_tight = Sampler { temp: 0.6, top_k: 31, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3, hist: hist.clone(), ..sampler_greedy() }
+    let (st, got_t) = sampler_pick_topk(move s_tight, topk)?
+    assert got_t == .None
+
+    // Non-finite entry must also fall back to full logits (.None).
+    let bad_topk = topk.clone()
+    bad_topk[0] = (bad_topk[0].0, std.f32.NAN)
+    let s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..sampler_greedy() }
+    let (sc, got_c) = sampler_pick_topk(move s_clean, bad_topk)?
+    assert got_c == .None
+}
+
+test "rope freq neox matches rope neox bits" {
+    let hds: Vec<u64> = [32, 128, 128]
+    let nrs: Vec<u64> = [32, 64, 128]
+    let bases: Vec<f32> = [10000.0, 1000000.0, 10000000.0]
+    for case in 0..3 {
+        let (head_dim, n_rot, base) = (hds[case], nrs[case], bases[case])
+        let profile = rope_freq_neox(n_rot, base)
+        assert profile.inv_freq.len() == n_rot / 2
+        assert profile.gain == 1.0
+        for pos in [0u64, 1, 7, 123, 4097, 131072, 262144] {
+            let src: Vec<f32> = Vec.new()
+            for i in 0..head_dim { src.push(std.f32.sin((i.to_f32() + pos.to_f32()) * 0.17)) }
+            let ref_x = src.clone()
+            let prof_x = src.clone()
+            let cached_x = src.clone()
+            rope_neox(mut ref_x, n_rot, pos, base)
+            rope_freq_apply(profile, mut prof_x, pos)
+            let cs = rope_freq_sin_cos(profile, pos)
+            apply_rope_neox_cs(mut cached_x, cs)
+            for i in 0..head_dim {
+                assert std.f32.to_bits(prof_x[i]) == std.f32.to_bits(ref_x[i])
+                assert std.f32.to_bits(cached_x[i]) == std.f32.to_bits(ref_x[i])
+                if i >= n_rot {
+                    assert std.f32.to_bits(cached_x[i]) == std.f32.to_bits(src[i])
+                }
+            }
+        }
+    }
+}
+
+test "rope freq yarn scales frequencies and gain" {
+    let dim: u64 = 64
+    let base: f32 = 10000.0
+    let ctx: u64 = 4096
+    let factor: f32 = 4.0
+    let fast: f32 = 32.0
+    let slow: f32 = 1.0
+    let gain: f32 = 1.2
+    let neox = rope_freq_neox(dim, base)
+    let unity = rope_freq_yarn(dim, base, ctx, 1.0, fast, slow, 1.0)
+    for i in 0..neox.inv_freq.len() {
+        assert std.f64.abs(neox.inv_freq[i] - unity.inv_freq[i]) < 0.000000000000001
+    }
+    let yarn = rope_freq_yarn(dim, base, ctx, factor, fast, slow, gain)
+    assert yarn.inv_freq.len() == dim / 2
+    assert yarn.gain == gain
+    assert std.f64.abs(yarn.inv_freq[0] - neox.inv_freq[0]) < 0.000000000000001
+    let last = dim / 2 - 1
+    assert std.f64.abs(yarn.inv_freq[last] - neox.inv_freq[last] / factor.to_f64()) < 0.000000000000001
+    let cs = rope_freq_sin_cos(yarn, 13)
+    assert cs.len() == dim / 2
+    let (s, c) = cs[0]
+    assert std.f32.abs(std.f32.sqrt(s * s + c * c) - gain) < 0.00001
+}
+
+test "greedy spec accept honors dry presence and repeat penalties" {
+    let clean = sampler_greedy()
+    assert sampler_is_raw_greedy(clean)
+    assert !sampler_has_penalties(clean)
+
+    // Presence penalty at temp=0 must not be raw-greedy and must reject a penalized draft.
+    let s_pres = Sampler { temp: 0.0, presence: 2.0, hist: [1], ..sampler_greedy() }
+    assert !sampler_is_raw_greedy(s_pres)
+    let logits1: Vec<f32> = [0.0, 5.0, 4.0, 1.0]
+    let (sp, got1) = sampler_accept_mut(move s_pres, mut logits1, 1)?
+    assert got1 == .Some(2)
+    assert sp.hist == [1, 2]
+    let s_pres2 = Sampler { temp: 0.0, presence: 2.0, hist: [1], ..sampler_greedy() }
+    let (sp2, got2) = sampler_accept(move s_pres2, [0.0, 5.0, 1.0, 4.0], 1)?
+    assert got2 == .Some(3)
+
+    // DRY at temp=0 must reject a cyclic continuation draft.
+    let s_dry = Sampler { temp: 0.0, dry_mult: 3.0, dry_base: 2.0, dry_allowed: 2, hist: [1, 2, 3, 1, 2], ..sampler_greedy() }
+    assert !sampler_is_raw_greedy(s_dry)
+    let logits3: Vec<f32> = [0.0, 1.0, 1.0, 5.0, 4.0]
+    let (sd, got3) = sampler_accept_mut(move s_dry, mut logits3, 3)?
+    assert got3 == .Some(4)
+    assert sd.hist[sd.hist.len() - 1] == 4
+
+    // Repeat penalty at temp=0 must not be raw-greedy.
+    let s_rep = Sampler { temp: 0.0, repeat: 1.2, ..sampler_greedy() }
+    assert !sampler_is_raw_greedy(s_rep)
+}
