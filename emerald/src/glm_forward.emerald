@@ -1,0 +1,464 @@
+// EmeraldStrata — emerald/src/glm_forward.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/glm/forward.rs (815 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 21): CONFIG DERIVATIONS + PURE/HOST CORE
+// complete. The oracle file is the slow single-token CPU
+// reference forward for GLM-5.3-Flash; its pure scalar math is
+// ported here over supplied rows, in the oracle's exact
+// accumulation order, and its two oracle tests are ported
+// verbatim. Ported:
+//   - glm_silu / glm_sigmoid (the file's local helpers);
+//   - glm_l2_norm (ggml l2_norm: x / max(||x||, eps));
+//   - glm_route_sigmoid (the sigmoid router: pick top n_used
+//     by probs+bias with ties to the lower index, weights are
+//     the picked probs, normalised by their sum clamped at
+//     6.103515625e-5, then scaled) — this is the canonical
+//     home of the function gigachat4_forward borrowed;
+//   - glm_max_ctx (crate::ctx_limit over the env value: the
+//     --ctx global and the STRATA_GLM_CTX value arrive as
+//     parameters, the oracle's precedence preserved);
+//   - glm_hc_expand (the step/prefill embedding expansion:
+//     the token row repeated over the 4 hyper-connection
+//     streams) and glm_kda_state_sizes (the KDA recurrent
+//     state geometry: conv history 3 * (ck-1) * di, delta
+//     state nh * hd * hd);
+//   - the KDA per-token pure steps over supplied projections:
+//     glm_kda_conv_stream (one stream's depthwise conv over
+//     its history taps, silu output, history shift — the
+//     oracle's fused loop order), glm_kda_gate (the decay
+//     gate lower_bound * sigmoid(-((g + dt_b) * a))), and
+//     glm_kda_step (the delta recurrence per head: decay and
+//     kv accumulation in the oracle's fused loop, the
+//     (v - kv) * beta correction with beta sigmoided from
+//     its raw projection, the rank-1 state update and the
+//     output accumulation fused in the same loop, output
+//     scaled by 1/sqrt(hd));
+//   - the DSA pure steps over supplied projections and the
+//     latent cache: glm_dsa_indexer_norm (the indexer key
+//     layer norm with the oracle's mean/variance form and
+//     kda_eps), glm_dsa_pooled (one complete pool's key:
+//     per-dimension softmax over gate + ape, applied to the
+//     pool's keys), glm_dsa_pool_scores (the indexer pool
+//     scores: per head relu(dot) * head weight * scale,
+//     summed over heads), glm_dsa_select_rows (all rows
+//     while pos < idx_top_k; beyond it the top
+//     idx_top_k/kpool pools by score — descending, ties to
+//     the lower pool — re-sorted ascending and expanded,
+//     plus the incomplete tail), and glm_dsa_attention (the
+//     absorbed attention core over supplied latent rows:
+//     scaled dots in row order, max-shifted softmax, the
+//     weighted sum in row order);
+//   - glm_dense_swiglu (the dense FFN activation
+//     silu(gate) * up, elementwise).
+//
+// NOT PORTED (declared, exact stopping point): the GlmModel
+// struct and everything that runs it — GlmModel::new (the
+// per-layer Mat tensor loading over a Gguf), kda / dsa /
+// ffn / ffn_batch / prefill_chunk / step / step_opt as
+// model execution (their projections are deepseek::mat
+// Mat matvecs, including the device round trips and the
+// expert prefetch/page machinery of preload_hot and
+// prefetch_experts), the rayon par_chunks / par_iter forms
+// (the ports above are the sequential forms in the same
+// accumulation order), the trace/dump IO (tr), the env
+// reads (STRATA_GLM_* values arrive as parameters), and
+// the cvec feature block (not in the oracle's default
+// build). The k-pool indexer top-k beyond idx_top_k rows
+// is the oracle's own documented gap; glm_dsa_select_rows
+// ports the selection the oracle does implement. No device
+// execution is claimed.
+
+namespace emeraldstrata
+
+pub fn glm_silu(x: f32) -> f32 { x / (1.0 + std.f32.exp(-x)) }
+
+pub fn glm_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+// x / max(||x||, eps) (ggml l2_norm), over a supplied row.
+pub fn glm_l2_norm(x: [f32], eps: f32) -> Vec<f32> {
+    let ss = 0.0f32
+    for v in x { ss = ss + v * v }
+    let s = 1.0 / std.f32.max(std.f32.sqrt(ss), eps)
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v * s) }
+    out
+}
+
+// Sigmoid router: probs = sigmoid(logit); pick top n_used
+// by probs+bias (ties to the lower index); weights =
+// probs[sel], normalised by their sum (clamped like
+// ggml), then scaled.
+pub fn glm_route_sigmoid(logits: [f32], bias: [f32], n_used: u64, norm: bool, scale: f32) -> Vec<(u64, f32)> {
+    let probs: Vec<f32> = Vec.new()
+    for v in logits { probs.push(glm_sigmoid(v)) }
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..probs.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering =>
+        if probs[b] + bias[b] > probs[a] + bias[a] { .Greater }
+        else if probs[b] + bias[b] < probs[a] + bias[a] { .Less }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let take = if n_used < idx.len() { n_used } else { idx.len() }
+    let sum0 = 0.0f32
+    for k in 0..take { sum0 = sum0 + probs[idx[k]] }
+    let sum = std.f32.max(sum0, 6.103515625e-5)
+    let out: Vec<(u64, f32)> = Vec.new()
+    for k in 0..take {
+        let i = idx[k]
+        out.push((i, (if norm { probs[i] / sum } else { probs[i] }) * scale))
+    }
+    out
+}
+
+// Context limit: --ctx (ctx_global, 0 = unset), else the
+// STRATA_GLM_CTX env value, else the trained context
+// (the oracle's max_ctx over crate::ctx_limit).
+pub fn glm_max_ctx(ctx_global: u64, env_value: Option<u64>, n_ctx_train: u64) -> u64 {
+    let trained = if env_value is .Some(v) { v } else { n_ctx_train }
+    if ctx_global != 0 { ctx_global } else { trained }
+}
+
+// The hyper-connection input of one token: the embedding
+// row repeated over the 4 streams.
+pub fn glm_hc_expand(emb: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..4 { for v in emb { out.push(v) } }
+    out
+}
+
+// KDA recurrent state geometry: the conv history length
+// (3 streams of (ck-1) rows of di) and the delta state
+// length (nh * hd * hd).
+pub fn glm_kda_state_sizes(ck: u64, di: u64, nh: u64, hd: u64) -> (u64, u64) {
+    (3 * (ck - 1) * di, nh * hd * hd)
+}
+
+// One KDA conv stream for one token: the depthwise conv
+// over the stream's history (taps laid [channel * ck +
+// tap], history laid [tap * di + channel]) with the
+// current raw projection as the last tap, silu on the
+// output, and the history shifted by one row with the raw
+// row appended. Returns (out, new history). ck >= 2, as in
+// every KDA configuration the oracle loads.
+pub fn glm_kda_conv_stream(taps: [f32], hist: [f32], raw: [f32], ck: u64, di: u64) -> (Vec<f32>, Vec<f32>) {
+    let out: Vec<f32> = Vec.new()
+    for c in 0..di {
+        let acc = 0.0f32
+        for t in 0..ck - 1 { acc = acc + taps[c * ck + t] * hist[t * di + c] }
+        out.push(glm_silu(acc + taps[c * ck + ck - 1] * raw[c]))
+    }
+    let nh: Vec<f32> = Vec.new()
+    for i in di..hist.len() { nh.push(hist[i]) }
+    for v in raw { nh.push(v) }
+    (out, nh)
+}
+
+// The KDA decay gate per key channel:
+// lower_bound * sigmoid(-((g + dt_b) * a[channel / hd])).
+pub fn glm_kda_gate(fg: [f32], dt_b: [f32], a: [f32], lower_bound: f32, hd: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for c in 0..fg.len() {
+        out.push(lower_bound * glm_sigmoid(-((fg[c] + dt_b[c]) * a[c / hd])))
+    }
+    out
+}
+
+// The KDA delta recurrence for one token, per head, in
+// the oracle's loop order: S = diag(exp(g)) S with the kv
+// accumulation fused into the decay loop, then
+// S += k (beta (v - S^T k))^T with the output accumulation
+// fused into the update loop, the output scaled by
+// 1/sqrt(hd). `beta_raw` is the raw beta projection (one
+// per head); the oracle sigmoids it before the recurrence.
+// State layout [head][key channel][value channel].
+// Returns (new state, output).
+pub fn glm_kda_step(s: [f32], q: [f32], k: [f32], v: [f32], g: [f32], beta_raw: [f32], nh: u64, hd: u64) -> (Vec<f32>, Vec<f32>) {
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let st: Vec<f32> = Vec.new()
+    for x in s { st.push(x) }
+    let o: Vec<f32> = Vec.new()
+    for _ in 0..nh * hd { o.push(0.0) }
+    for h in 0..nh {
+        let beta = glm_sigmoid(beta_raw[h])
+        let kv: Vec<f32> = Vec.new()
+        for _ in 0..hd { kv.push(0.0) }
+        for i in 0..hd {
+            let e = std.f32.exp(g[h * hd + i])
+            for j in 0..hd {
+                let at = (h * hd + i) * hd + j
+                st[at] = st[at] * e
+                kv[j] = kv[j] + st[at] * k[h * hd + i]
+            }
+        }
+        let d: Vec<f32> = Vec.new()
+        for j in 0..hd { d.push((v[h * hd + j] - kv[j]) * beta) }
+        for i in 0..hd {
+            for j in 0..hd {
+                let at = (h * hd + i) * hd + j
+                st[at] = st[at] + k[h * hd + i] * d[j]
+                o[h * hd + j] = o[h * hd + j] + st[at] * q[h * hd + i]
+            }
+        }
+        for j in 0..hd { o[h * hd + j] = o[h * hd + j] * scale }
+    }
+    (st, o)
+}
+
+// The DSA indexer key norm of one position: layer norm
+// (mean, population variance, 1/sqrt(var + eps)) with
+// the per-dimension weight and bias.
+pub fn glm_dsa_indexer_norm(ik: [f32], w: [f32], b: [f32], eps: f32) -> Vec<f32> {
+    let hd = ik.len()
+    let mean0 = 0.0f32
+    for v in ik { mean0 = mean0 + v }
+    let mean = mean0 / hd.to_f32()
+    let var0 = 0.0f32
+    for v in ik { var0 = var0 + (v - mean) * (v - mean) }
+    let inv = 1.0 / std.f32.sqrt(var0 / hd.to_f32() + eps)
+    let out: Vec<f32> = Vec.new()
+    for i in 0..hd { out.push((ik[i] - mean) * inv * w[i] + b[i]) }
+    out
+}
+
+// One complete pool's pooled key: per dimension, the
+// softmax over the pool of (gate + ape) applied to the
+// pool's keys. ig / ik / ape are laid [k * hd + d].
+pub fn glm_dsa_pooled(ig: [f32], ik: [f32], ape: [f32], kp: u64, hd: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for d in 0..hd {
+        let l: Vec<f32> = Vec.new()
+        for k in 0..kp { l.push(ig[k * hd + d] + ape[k * hd + d]) }
+        let mx = l[0]
+        for x in l { if x > mx { mx = x } }
+        let e: Vec<f32> = Vec.new()
+        let z = 0.0f32
+        for x in l {
+            let ev = std.f32.exp(x - mx)
+            e.push(ev)
+            z = z + ev
+        }
+        let acc = 0.0f32
+        for k in 0..kp { acc = acc + e[k] / z * ik[k * hd + d] }
+        out.push(acc)
+    }
+    out
+}
+
+// The indexer score of every complete pool: per pool,
+// the sum over heads of relu(iq . pooled) * wt[head],
+// scaled by 1/sqrt(hd * n_head). iq is laid
+// [head * hd + d], pooled [pool * hd + d].
+pub fn glm_dsa_pool_scores(iq: [f32], pooled: [f32], wt: [f32], hd: u64, nih: u64) -> Vec<f32> {
+    let nv = pooled.len() / hd
+    let sc = 1.0 / std.f32.sqrt((hd * nih).to_f32())
+    let out: Vec<f32> = Vec.new()
+    for j in 0..nv {
+        let s = 0.0f32
+        for h in 0..nih {
+            let dot = 0.0f32
+            for d in 0..hd { dot = dot + iq[h * hd + d] * pooled[j * hd + d] }
+            s = s + std.f32.max(dot, 0.0) * wt[h] * sc
+        }
+        out.push(s)
+    }
+    out
+}
+
+// The DSA row selection for the position `pos` (0-based,
+// already cached): every row while pos < idx_top_k; past
+// it, the rows of the top idx_top_k/kpool pools by score
+// (descending, ties to the lower pool), re-sorted, plus
+// the incomplete tail's rows.
+pub fn glm_dsa_select_rows(scores: [f32], pos: u64, kp: u64, idx_top_k: u64) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.new()
+    if pos < idx_top_k {
+        for i in 0..pos + 1 { rows.push(i) }
+        return rows
+    }
+    let nv = (pos + 1) / kp
+    let order: Vec<u64> = Vec.new()
+    for i in 0..nv { order.push(i) }
+    order.sort_by({ (a, b) -> Ordering =>
+        if scores[b] > scores[a] { .Greater }
+        else if scores[b] < scores[a] { .Less }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let keep = idx_top_k / kp
+    let taken = if keep < order.len() { keep } else { order.len() }
+    let chosen: Vec<u64> = Vec.new()
+    for i in 0..taken { chosen.push(order[i]) }
+    chosen.sort_by({ (a, b) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    for j in chosen {
+        for r in j * kp..(j + 1) * kp { rows.push(r) }
+    }
+    for r in nv * kp..pos + 1 { rows.push(r) }
+    rows
+}
+
+// The absorbed attention core over supplied latent rows:
+// scores = (cache[i] . qa) * scale in row order,
+// max-shifted softmax, the weighted sum in row order.
+// `cache` is the latent rows laid flat with stride kl.
+pub fn glm_dsa_attention(qa: [f32], cache: [f32], rows: [u64], kl: u64, scale: f32) -> Vec<f32> {
+    let sc: Vec<f32> = Vec.new()
+    for i in rows {
+        let dot = 0.0f32
+        for j in 0..kl { dot = dot + cache[i * kl + j] * qa[j] }
+        sc.push(dot * scale)
+    }
+    let mx = sc[0]
+    for x in sc { if x > mx { mx = x } }
+    let z = 0.0f32
+    for i in 0..sc.len() {
+        sc[i] = std.f32.exp(sc[i] - mx)
+        z = z + sc[i]
+    }
+    let acc: Vec<f32> = Vec.new()
+    for _ in 0..kl { acc.push(0.0) }
+    for n in 0..rows.len() {
+        let p = sc[n] / z
+        let i = rows[n]
+        for j in 0..kl { acc[j] = acc[j] + p * cache[i * kl + j] }
+    }
+    acc
+}
+
+// The dense FFN activation: silu(gate) * up, elementwise.
+pub fn glm_dense_swiglu(g: [f32], u: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..g.len() { out.push(glm_silu(g[i]) * u[i]) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's two forward tests verbatim, plus the
+// port's own for the pure cores, with expectations derived
+// from the oracle definitions (see the header).
+// ---------------------------------------------------------------------------
+
+test "glm router picks by bias weights by prob" {
+    let logits: Vec<f32> = [-5.0, -5.0, 2.0, -5.0, -5.0, -5.0, 1.0, -5.0]
+    let bias: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0]
+    let r = glm_route_sigmoid(logits.view_of(), bias.view_of(), 3, true, 2.5)
+    assert r.len() == 3
+    assert r[0].0 == 4 && r[1].0 == 2 && r[2].0 == 6
+    let wsum = r[0].1 + r[1].1 + r[2].1
+    assert std.f32.abs(wsum - 2.5) < 0.00001
+    assert r[0].1 < r[1].1
+}
+
+test "glm l2 norm unit and floor" {
+    let v = glm_l2_norm([3.0, 4.0], 0.000001)
+    assert std.f32.abs(v[0] - 0.6) < 0.000001 && std.f32.abs(v[1] - 0.8) < 0.000001
+    let z = glm_l2_norm([0.0, 0.0, 0.0, 0.0], 0.000001)
+    assert z == [0.0, 0.0, 0.0, 0.0]
+}
+
+test "glm max ctx precedence" {
+    assert glm_max_ctx(0, .None, 4096) == 4096
+    assert glm_max_ctx(0, .Some(2048), 4096) == 2048
+    assert glm_max_ctx(8192, .Some(2048), 4096) == 8192
+    assert glm_max_ctx(8192, .None, 4096) == 8192
+}
+
+test "glm hc expand and state sizes" {
+    assert glm_hc_expand([1.0, 2.0]) == [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0]
+    let sz = glm_kda_state_sizes(4, 8, 2, 4)
+    assert sz.0 == 72 && sz.1 == 32
+}
+
+test "glm kda conv stream" {
+    // ck = 3, di = 2. Taps [c * 3 + t]: c0 = [0.5, 0.25, 1],
+    // c1 = [0, 0, 2]. History [t * 2 + c] = [10, 20, 30, 40].
+    let taps: Vec<f32> = [0.5, 0.25, 1.0, 0.0, 0.0, 2.0]
+    let hist: Vec<f32> = [10.0, 20.0, 30.0, 40.0]
+    let raw: Vec<f32> = [4.0, 5.0]
+    let (out, nh) = glm_kda_conv_stream(taps.view_of(), hist.view_of(), raw.view_of(), 3, 2)
+    // out[0] = silu(0.5*10 + 0.25*30 + 1*4) = silu(16.5);
+    // out[1] = silu(2*5) = silu(10).
+    assert std.f32.abs(out[0] - 16.4999989) < 0.0001
+    assert std.f32.abs(out[1] - 9.9995460) < 0.00001
+    assert nh == [30.0, 40.0, 4.0, 5.0]
+}
+
+test "glm kda gate" {
+    let g0 = glm_kda_gate([0.0, 0.0], [0.0, 0.0], [2.0], 0.5, 2)
+    assert g0 == [0.25, 0.25]
+    let g1 = glm_kda_gate([1.0, -1.0], [0.0, 0.0], [1.0], 1.0, 2)
+    assert std.f32.abs(g1[0] - 0.2689414) < 0.000001
+    assert std.f32.abs(g1[1] - 0.7310586) < 0.000001
+}
+
+test "glm kda step two tokens" {
+    // nh = 1, hd = 2; q = k = [1, 0], v = [3, 4], g = 0,
+    // beta_raw = 0 (beta = 0.5). Step 1: kv = 0, d = v/2,
+    // S row 0 becomes [1.5, 2], o = S^T q / sqrt(2).
+    let q: Vec<f32> = [1.0, 0.0]
+    let k: Vec<f32> = [1.0, 0.0]
+    let v: Vec<f32> = [3.0, 4.0]
+    let g: Vec<f32> = [0.0, 0.0]
+    let b: Vec<f32> = [0.0]
+    let (s1, o1) = glm_kda_step([0.0, 0.0, 0.0, 0.0], q.view_of(), k.view_of(), v.view_of(), g.view_of(), b.view_of(), 1, 2)
+    assert s1 == [1.5, 2.0, 0.0, 0.0]
+    assert std.f32.abs(o1[0] - 1.0606602) < 0.000001
+    assert std.f32.abs(o1[1] - 1.4142136) < 0.000001
+    // Step 2: kv = [1.5, 2], d = (v - kv)/2 = [0.75, 1],
+    // S row 0 becomes [2.25, 3].
+    let (s2, o2) = glm_kda_step(s1.view_of(), q.view_of(), k.view_of(), v.view_of(), g.view_of(), b.view_of(), 1, 2)
+    assert s2 == [2.25, 3.0, 0.0, 0.0]
+    assert std.f32.abs(o2[0] - 1.5909903) < 0.000001
+    assert std.f32.abs(o2[1] - 2.1213204) < 0.000001
+}
+
+test "glm dsa indexer norm" {
+    // mean 2, var 2/3, inv = 1/sqrt(2/3) = 1.2247449.
+    let out = glm_dsa_indexer_norm([1.0, 2.0, 3.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], 0.0)
+    assert std.f32.abs(out[0] + 1.2247449) < 0.000001
+    assert out[1] == 0.0
+    assert std.f32.abs(out[2] - 1.2247449) < 0.000001
+}
+
+test "glm dsa pooled key" {
+    // kp = 2, hd = 2. Dim 0 gates [0, ln 2] give weights
+    // 1/3, 2/3; dim 1 gates are equal, weights 1/2.
+    let ig: Vec<f32> = [0.0, 0.0, 0.6931472, 0.0]
+    let ik: Vec<f32> = [3.0, 10.0, 6.0, 20.0]
+    let ape: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let p = glm_dsa_pooled(ig.view_of(), ik.view_of(), ape.view_of(), 2, 2)
+    assert std.f32.abs(p[0] - 5.0) < 0.0001
+    assert std.f32.abs(p[1] - 15.0) < 0.000001
+}
+
+test "glm dsa pool scores" {
+    // nih = 1, hd = 2, sc = 1/sqrt(2): pool 0 scores
+    // relu(3) * 2 * sc, pool 1 scores relu(-1) * .. = 0.
+    let s = glm_dsa_pool_scores([1.0, 0.0], [3.0, 9.0, -1.0, 5.0], [2.0], 2, 1)
+    assert std.f32.abs(s[0] - 4.2426407) < 0.000001
+    assert s[1] == 0.0
+}
+
+test "glm dsa select rows" {
+    assert glm_dsa_select_rows([0.0], 3, 2, 8) == [0, 1, 2, 3]
+    let scores: Vec<f32> = [0.1, 0.9, 0.5, 0.9, 0.2]
+    // pos 9: 5 pools, keep top 2 (pools 1 and 3; the 0.9
+    // tie goes to the lower pool first), no tail.
+    assert glm_dsa_select_rows(scores.view_of(), 9, 2, 4) == [2, 3, 6, 7]
+    // pos 10: the incomplete tail adds row 10.
+    assert glm_dsa_select_rows(scores.view_of(), 10, 2, 4) == [2, 3, 6, 7, 10]
+}
+
+test "glm dsa attention core" {
+    // qa = [1, 0] over rows [1, 0] and [0, 1], scale 1:
+    // softmax([1, 0]) = [0.7310586, 0.2689414].
+    let acc = glm_dsa_attention([1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0, 1], 2, 1.0)
+    assert std.f32.abs(acc[0] - 0.7310586) < 0.000001
+    assert std.f32.abs(acc[1] - 0.2689414) < 0.000001
+}
+
+test "glm dense swiglu" {
+    let out = glm_dense_swiglu([0.0, 2.0], [5.0, 3.0])
+    assert out[0] == 0.0
+    assert std.f32.abs(out[1] - 5.2847826) < 0.00001
+}
