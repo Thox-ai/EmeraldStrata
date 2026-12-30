@@ -1,0 +1,278 @@
+// EmeraldStrata — emerald/src/hy4_placement.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/hy4/placement.rs (365 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 18): the placement POLICY and
+// ARITHMETIC are ported completely over supplied
+// device descriptions; the device probing itself is
+// declared.
+//   - hy4p_distribute: the smooth weighted round
+//     robin over supplied per-device space, complete
+//     (i64 credits; the oracle uses i128 — the
+//     capacities are expert counts, far inside i64,
+//     declared narrowing; on a tie the
+//     oracle's max_by_key takes the LAST maximum, and
+//     so does this port; a zero total falls back to
+//     plain round robin), with the oracle's own test
+//     ported verbatim;
+//   - Hy4pPlacement + hy4p_placement_new: the plan
+//     over a supplied space table (the oracle reads
+//     it from the device manager's expert_capacity);
+//     hy4p_card is lookup's device decision;
+//   - hy4p_merge: merge complete, with the oracle's
+//     own test ported verbatim (decode restores
+//     router order by slot; prefill adds partial sums
+//     in device order; a wrong output length is
+//     .None);
+//   - hy4p_assign: run()'s pure batch assignment and
+//     validation over supplied per-matrix (gpu id,
+//     scale) pairs — every matrix must carry a GPU
+//     id, a non-STAGED id must sit on the expert's
+//     card (DS_STAGED and ds_gpu_of from the
+//     deepseek mat port), and with k != 0 every scale
+//     must be 1.0; any violation makes the whole run
+//     .None, as the oracle's `?` on gpu does;
+//   - hy4p_decode_jobs: decode()'s job construction
+//     as an index plan (which matrices are fetched
+//     through placed_many, in order, and which gate
+//     each selected expert reuses), over supplied
+//     has-gpu flags.
+//
+// NOT PORTED (declared): Placement::new's device
+// probe (dev::get + expert_capacity), lookup / gates
+// / decode themselves (they place matrices through
+// the device manager: placed_expert / placed_many,
+// expert_opt / expert_host / staged), and run()'s
+// per-Part device execution (Dev::swiglu_*_on under
+// rayon). The oracle's third test,
+// split_experts_match_one_device, is #[ignore]d
+// upstream (needs two open devices and the Hy4.1
+// weights) and stays Rust-side, stated plainly.
+
+namespace emeraldstrata
+
+@derive(Show)
+pub struct Hy4pPlacement {
+    pub cards: Vec<u64>,
+    pub devices: u64,
+}
+
+// Smooth weighted round robin: keeps consecutive
+// experts spread across cards, even when only a
+// small fraction of a layer is selected.
+pub fn hy4p_distribute(space: [u64], n: u64) -> Vec<u64> {
+    let total: i64 = 0
+    for x in space { total = total + x.to_i64() }
+    let credit: Vec<i64> = Vec.new()
+    for _ in 0..space.len() { credit.push(0) }
+    let out: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if total == 0 {
+            out.push(i % space.len())
+            continue
+        }
+        for c in 0..space.len() { credit[c] = credit[c] + space[c].to_i64() }
+        // max_by_key: the LAST maximum wins ties.
+        let d = 0u64
+        for c in 1..space.len() {
+            if credit[c] >= credit[d] { d = c }
+        }
+        credit[d] = credit[d] - total
+        out.push(d)
+    }
+    out
+}
+
+// Placement::new over a supplied space table (the
+// oracle's dev::get().expert_capacity()).
+pub fn hy4p_placement_new(space: [u64], ne: u64) -> Hy4pPlacement {
+    let devices = space.len()
+    let cards = if devices > 0 { hy4p_distribute(space, ne) } else { Vec.new() }
+    Hy4pPlacement { cards: cards, devices: devices }
+}
+
+// lookup's device decision: the card an expert is
+// placed on, or .None when there is no plan (the
+// oracle falls back to expert_opt).
+pub fn hy4p_card(p: Hy4pPlacement, e: u64) -> Option<u64> {
+    if p.cards.is_empty() { .None } else { .Some(p.cards[e]) }
+}
+
+// merge: decode restores original router order;
+// prefill receives weighted partial sums from the
+// devices and adds them in device order, never
+// completion order. `slots` are the per-device slot
+// lists (the oracle's Batch slots; the matrices
+// themselves do not take part).
+pub fn hy4p_merge(slots: [Vec<u64>], outputs: [Vec<f32>], rows: u64, nl: u64, prompt: bool) -> Option<Vec<f32>> {
+    let y: Vec<f32> = Vec.new()
+    for _ in 0..rows * nl { y.push(0.0) }
+    for b in 0..slots.len() {
+        if slots[b].is_empty() { continue }
+        let out = outputs[b]
+        if prompt {
+            if out.len() != y.len() { return .None }
+            for j in 0..y.len() { y[j] = y[j] + out[j] }
+        } else {
+            if out.len() != nl * slots[b].len() { return .None }
+            for s in 0..slots[b].len() {
+                let i = slots[b][s]
+                for j in 0..nl { y[i * nl + j] = out[s * nl + j] }
+            }
+        }
+    }
+    .Some(y)
+}
+
+// One expert's three matrices as run() sees them:
+// (gpu id, scale) for gate, up, down.
+pub struct Hy4pMats {
+    pub gpu: [Option<u32>; 3],
+    pub scale: [f32; 3],
+}
+
+@derive(Show)
+pub struct Hy4pBatch {
+    pub slots: Vec<u64>,
+    pub experts: Vec<u64>,
+}
+
+// run()'s batch assignment over supplied matrix
+// state: experts in order, each to its card's
+// batch. Returns the per-device (slot, expert)
+// batches, or .None on the oracle's bail-outs.
+pub fn hy4p_assign(p: Hy4pPlacement, experts: [u64], mats: [Hy4pMats], k: u64) -> Option<Vec<Hy4pBatch>> {
+    let batches: Vec<Hy4pBatch> = Vec.new()
+    for _ in 0..p.devices { batches.push(Hy4pBatch { slots: Vec.new(), experts: Vec.new() }) }
+    for i in 0..experts.len() {
+        let e = experts[i]
+        let card = p.cards[e]
+        for j in 0..3u64 {
+            let id = mats[i].gpu[j]?
+            if (id != DS_STAGED && ds_gpu_of(id) != card) || (k != 0 && mats[i].scale[j] != 1.0) {
+                return .None
+            }
+        }
+        batches[card].slots.push(i)
+        batches[card].experts.push(e)
+    }
+    .Some(batches)
+}
+
+// decode()'s placed_many job plan: for each
+// selected expert, the gate is fetched only when it
+// has no GPU copy yet; the up and down host matrices
+// are always fetched. Returns the fetch list as
+// (selected index, which) with which 0 = gate,
+// 1 = up, 2 = down, in the oracle's job order.
+pub fn hy4p_decode_jobs(gate_has_gpu: [bool]) -> Vec<(u64, u64)> {
+    let jobs: Vec<(u64, u64)> = Vec.new()
+    for i in 0..gate_has_gpu.len() {
+        if !gate_has_gpu[i] { jobs.push((i, 0)) }
+        jobs.push((i, 1))
+        jobs.push((i, 2))
+    }
+    jobs
+}
+
+test "hy4p placement uses remaining space and handles no cache" {
+    let plan = hy4p_distribute([0, 3, 1], 512)
+    let n1 = 0u64
+    let n2 = 0u64
+    for d in plan {
+        if d == 1 { n1 = n1 + 1 }
+        if d == 2 { n2 = n2 + 1 }
+    }
+    assert n1 == 384
+    assert n2 == 128
+    assert hy4p_distribute([0, 0], 5) == [0, 1, 0, 1, 0]
+    let pairs = hy4p_distribute([1, 1], 16)
+    let ok = true
+    for c in 0..8u64 {
+        if pairs[2 * c] == pairs[2 * c + 1] { ok = false }
+    }
+    assert ok
+}
+
+test "hy4p combine device outputs with an idle card" {
+    let slots: [Vec<u64>] = [[1], [], [0, 2]]
+    let merged = hy4p_merge(slots, [[3.0, 4.0], [], [1.0, 2.0, 5.0, 6.0]], 3, 2, false)
+    if merged is .Some(y) {
+        assert y == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    } else {
+        assert false
+    }
+    let summed = hy4p_merge(slots, [[3.0, 4.0], [], [1.0, 2.0]], 1, 2, true)
+    if summed is .Some(y) {
+        assert y == [4.0, 6.0]
+    } else {
+        assert false
+    }
+    assert hy4p_merge(slots, [[], [], [1.0, 2.0]], 1, 2, true) is .None
+}
+
+// A gpu id on a card: the device rides in the top
+// 8 bits (ds_gpu_of), the slot below them.
+priv fn hy4p_id_on(card: u64) -> u32 {
+    if card == 0 { 3u32 } else { (card.to_u32() << 24) + 3 }
+}
+
+priv fn hy4p_id_off(card: u64) -> u32 {
+    if card == 0 { (1u32 << 24) + 3 } else { 3u32 }
+}
+
+test "hy4p assign validates placement and scales" {
+    let p = hy4p_placement_new([1, 1], 4)
+    assert p.devices == 2 && p.cards.len() == 4
+    // cards for experts 0 and 1 under equal space:
+    // distribute alternates, expert 0 to one card
+    // and expert 1 to the other.
+    let e0 = p.cards[0]
+    let e1 = p.cards[1]
+    assert e0 != e1
+    let fixed: [Hy4pMats] = [
+        Hy4pMats { gpu: [.Some(hy4p_id_on(e0)), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+        Hy4pMats { gpu: [.Some(hy4p_id_on(e1)), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+    ]
+    let batches = hy4p_assign(p, [0, 1], fixed, 0)
+    if batches is .Some(bs) {
+        assert bs.len() == 2
+        assert bs[e0].slots == [0] && bs[e1].slots == [1]
+    } else {
+        assert false
+    }
+    // A matrix on the wrong card fails the run.
+    let wrong: [Hy4pMats] = [
+        Hy4pMats { gpu: [.Some(hy4p_id_off(e0)), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+        Hy4pMats { gpu: [.Some(DS_STAGED), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+    ]
+    assert hy4p_assign(p, [0, 1], wrong, 0) is .None
+    // A missing GPU id fails the run.
+    let missing: [Hy4pMats] = [
+        Hy4pMats { gpu: [.None, .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+        Hy4pMats { gpu: [.Some(DS_STAGED), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+    ]
+    assert hy4p_assign(p, [0, 1], missing, 0) is .None
+    // With k != 0 a non-unit scale fails the run;
+    // with k == 0 the same scales pass.
+    let scaled: [Hy4pMats] = [
+        Hy4pMats { gpu: [.Some(DS_STAGED), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [0.5, 1.0, 1.0] },
+        Hy4pMats { gpu: [.Some(DS_STAGED), .Some(DS_STAGED), .Some(DS_STAGED)], scale: [1.0, 1.0, 1.0] },
+    ]
+    assert hy4p_assign(p, [0, 1], scaled, 2) is .None
+    if hy4p_assign(p, [0, 1], scaled, 0) is .Some(bs) {
+        assert bs[e0].experts == [0]
+    } else {
+        assert false
+    }
+}
+
+test "hy4p decode jobs skip resident gates" {
+    let jobs = hy4p_decode_jobs([true, false])
+    assert jobs.len() == 5
+    assert jobs[0] == (0u64, 1u64) && jobs[1] == (0u64, 2u64)
+    assert jobs[2] == (1u64, 0u64) && jobs[3] == (1u64, 1u64) && jobs[4] == (1u64, 2u64)
+}

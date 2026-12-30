@@ -1,0 +1,212 @@
+// EmeraldStrata — emerald/src/hy4_warmup.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/hy4/warmup.rs (133 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 18): the HOST SURFACE is ported
+// completely.
+//   - hy4w_fits: the budget rule (the expert bytes
+//     plus a 6 GiB reserve must fit the RAM budget;
+//     zero bytes never fits), with the oracle's own
+//     test ported verbatim;
+//   - hy4w_plan: the range collection over a supplied
+//     Gguf — the routed-expert tensors ("blk." prefix,
+//     "_exps.weight" suffix) below the layer count,
+//     their (path, offset, byte length) from supplied
+//     shard paths and bases (the oracle's file_of),
+//     the checked byte total, the fits gate, the
+//     (path, offset, len) sort, and the network-fs
+//     refusal over supplied net flags. The oracle's
+//     early-outs arrive as parameters: weights::
+//     fits_ram, the STRATA_PRELOAD and
+//     STRATA_DS_NOPREFETCH env presence, and
+//     weights::ram_budget (an Option here, as there);
+//     a layer index that does not parse fails the
+//     whole plan, as the oracle's `?` does;
+//   - hy4w_read_ranges: read_ranges over caller-
+//     supplied file bytes (a Map from path to bytes):
+//     per-path groups in order, 1 MiB chunk steps,
+//     the stop flag consulted before every chunk, the
+//     oracle's two error kinds (Interrupted on stop,
+//     UnexpectedEof past the end; a missing path is
+//     NotFound, the oracle's open failure). Returns
+//     the bytes read. The oracle's second test is
+//     ported over an in-memory file of the same shape.
+//
+// NOT PORTED (declared): the Warmup struct's thread
+// (start spawns the "hy4-experts" reader thread; the
+// stop/ready atomics and Drop) — no thread or atomic
+// story in Blood 0.0.26 as used here. done() is the
+// ready flag the caller supplies to its own driver.
+// File IO itself: the bytes arrive as a parameter.
+
+namespace emeraldstrata
+
+pub enum Hy4wError {
+    Interrupted,
+    UnexpectedEof,
+    NotFound,
+}
+
+@derive(Eq, Show)
+pub struct Hy4wRange {
+    pub path: str,
+    pub off: u64,
+    pub len: u64,
+}
+
+// The oracle's fits(): the expert bytes plus 6 GiB
+// for the KV cache and the OS must fit the budget.
+pub fn hy4w_fits(bytes: u64, ram: u64) -> bool {
+    if bytes == 0 { return false }
+    let need = if bytes > std.u64.MAX - (6u64 << 30) { std.u64.MAX } else { bytes + (6u64 << 30) }
+    need <= ram
+}
+
+// The layer index of a "blk.<il>." tensor name (the
+// oracle's split('.').nth(1) parse).
+priv fn hy4w_layer_of(name: str) -> Option<u64> {
+    let parts = std.text.split(name.clone(), ".")
+    if parts.len() < 2 { return .None }
+    let s = parts[1]
+    if s.is_empty() { return .None }
+    let n = 0u64
+    for c in std.bytes.of_str(s.clone()) {
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+// Warmup::plan over supplied state. `paths` and
+// `bases` are the shard table indexed by a tensor's
+// file field (the oracle's Gguf.files: path and the
+// base added to every tensor offset); `net` is the
+// weights::net_fs answer per shard. Returns the
+// sorted ranges, or .None on any oracle early-out.
+pub fn hy4w_plan(g: Gguf, layers: u64, whole_fits_ram: bool, preload_set: bool, noprefetch_set: bool, ram: Option<u64>, paths: [str], bases: [u64], net: [bool]) -> Option<Vec<Hy4wRange>> {
+    if whole_fits_ram || preload_set || noprefetch_set { return .None }
+    let budget = ram?
+    let ranges: Vec<Hy4wRange> = Vec.new()
+    let bytes = 0u64
+    for k in g.tensors.keys_view() {
+        let t = g.tensors.lookup(k) ?? continue
+        if !t.name.ends_with("_exps.weight") || !t.name.starts_with("blk.") { continue }
+        let il = hy4w_layer_of(t.name.clone())?
+        if il >= layers { continue }
+        let ty = try {
+            ggml_from_u32(t.ty.to_u64())?
+        } catch {
+            QuantError.Msg { .. } => return .None,
+        }
+        let rows: u64 = 1
+        for d in t.dims[1..t.dims.len()] { rows = rows * d }
+        let len = ggml_row_bytes(ty, if t.dims.len() > 0 { t.dims[0] } else { 0 }) * rows
+        if bytes > std.u64.MAX - len { return .None }
+        bytes = bytes + len
+        ranges.push(Hy4wRange { path: paths[t.file].clone(), off: bases[t.file] + t.offset, len: len })
+    }
+    if !hy4w_fits(bytes, budget) { return .None }
+    ranges.sort_by({ (a, b) -> Ordering =>
+        if a.path != b.path { if a.path < b.path { .Less } else { .Greater } }
+        else if a.off != b.off { if a.off < b.off { .Less } else { .Greater } }
+        else if a.len != b.len { if a.len < b.len { .Less } else { .Greater } }
+        else { .Equal } })
+    // After the sort, equal paths are consecutive
+    // (the oracle's chunk_by groups).
+    let i = 0u64
+    while i < ranges.len() {
+        if net[ranges[i].file_index(paths)] { return .None }
+        let p = ranges[i].path.clone()
+        while i < ranges.len() && ranges[i].path == p { i = i + 1 }
+    }
+    .Some(ranges)
+}
+
+// The shard index of a path (the net flags ride with
+// the shard table, not the range).
+priv fn Hy4wRange.file_index(r: Hy4wRange, paths: [str]) -> u64 {
+    let i = 0u64
+    while i < paths.len() {
+        if paths[i] == r.path { return i }
+        i = i + 1
+    }
+    0
+}
+
+// read_ranges over supplied file bytes: groups of
+// consecutive same-path ranges share one open file;
+// each range is read in 1 MiB chunks with the stop
+// flag consulted before every chunk. Returns the
+// total bytes read.
+pub fn hy4w_read_ranges(files: Map<str, Vec<u8>>, ranges: [Hy4wRange], stop: bool) -> u64 fails { Hy4wError } {
+    let total = 0u64
+    let i = 0u64
+    while i < ranges.len() {
+        // One group: consecutive ranges on one path.
+        let path = ranges[i].path.clone()
+        let data = files.lookup(path.clone()) ?? fail .NotFound
+        while i < ranges.len() && ranges[i].path == path {
+            let r = ranges[i]
+            let at = r.off
+            let left = r.len
+            while left > 0 {
+                if stop { fail .Interrupted }
+                let n = if left < (1u64 << 20) { left } else { 1u64 << 20 }
+                if at + n > data.len() { fail .UnexpectedEof }
+                at = at + n
+                left = left - n
+                total = total + n
+            }
+            i = i + 1
+        }
+    }
+    total
+}
+
+test "hy4w budget leaves space for kv and the os" {
+    assert !hy4w_fits(44496322560, 30u64 << 30)
+    assert hy4w_fits(44496322560, 56u64 << 30)
+    assert !hy4w_fits(0, 64u64 << 30)
+}
+
+test "hy4w read ranges and cancellation" {
+    // The oracle reads the repo's Cargo.toml; the
+    // port reads an in-memory file of known length.
+    let data: Vec<u8> = Vec.new()
+    for i in 0..64u64 { data.push((i % 251).to_u8()) }
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("Cargo.toml", data)
+    let ok = try { hy4w_read_ranges(files.clone(), [Hy4wRange { path: "Cargo.toml", off: 1, len: 4 }, Hy4wRange { path: "Cargo.toml", off: 63, len: 1 }], false)? } catch { _ => 999u64 }
+    assert ok == 5
+    let past = try { hy4w_read_ranges(files.clone(), [Hy4wRange { path: "Cargo.toml", off: 64, len: 1 }], false)? } catch { Hy4wError.UnexpectedEof => 1u64, _ => 2u64 }
+    assert past == 1
+    let stopped = try { hy4w_read_ranges(files.clone(), [Hy4wRange { path: "Cargo.toml", off: 64, len: 1 }], true)? } catch { Hy4wError.Interrupted => 1u64, _ => 2u64 }
+    assert stopped == 1
+}
+
+test "hy4w plan collects expert ranges in order" {
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("blk.1.ffn_gate_exps.weight", TensorInfo { name: "blk.1.ffn_gate_exps.weight", dims: [16, 2], ty: 0, offset: 100, file: 0 })
+    tensors.insert("blk.0.ffn_up_exps.weight", TensorInfo { name: "blk.0.ffn_up_exps.weight", dims: [16, 1], ty: 0, offset: 40, file: 0 })
+    tensors.insert("blk.9.ffn_up_exps.weight", TensorInfo { name: "blk.9.ffn_up_exps.weight", dims: [16, 1], ty: 0, offset: 8, file: 0 })
+    tensors.insert("blk.0.attn_output.weight", TensorInfo { name: "blk.0.attn_output.weight", dims: [16, 1], ty: 0, offset: 4, file: 0 })
+    let g = Gguf { moe: moe_options_default(), meta: Map.new(), tensors: tensors, data: [], data_offset: 0 }
+    // F32 rows of 16: 64 bytes per row. Layer 9 is at
+    // or past the layer count and is skipped; the
+    // attention tensor is not an expert tensor.
+    let plan = hy4w_plan(g, 2, false, false, false, .Some(64u64 << 30), ["m.gguf"], [1000], [false])
+    if plan is .Some(rs) {
+        assert rs.len() == 2
+        assert rs[0].off == 1040 && rs[0].len == 64
+        assert rs[1].off == 1100 && rs[1].len == 128
+    } else {
+        assert false
+    }
+    // The env and fits early-outs.
+    assert hy4w_plan(g, 2, true, false, false, .Some(64u64 << 30), ["m.gguf"], [1000], [false]) is .None
+    assert hy4w_plan(g, 2, false, false, false, .None, ["m.gguf"], [1000], [false]) is .None
+    assert hy4w_plan(g, 2, false, false, false, .Some(64u64 << 30), ["m.gguf"], [1000], [true]) is .None
+}

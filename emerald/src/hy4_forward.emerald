@@ -1,0 +1,702 @@
+// EmeraldStrata — emerald/src/hy4_forward.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/hy4/forward.rs (1,138 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 18): the file's CONFIG
+// DERIVATIONS and PURE/HOST CORE are ported
+// completely; the device execution body is declared
+// at its exact stopping point.
+//   - hy4f_sigmoid / hy4f_silu / hy4f_act (the
+//     clamped form goes through the deepseek ops
+//     port's ds_swiglu_clamp, as the oracle goes
+//     through deepseek::ops), ENGRAM_EPS;
+//   - hy4f_route complete: sigmoid probabilities,
+//     selection by (prob + bias) descending with
+//     ties to the lower index (the oracle's
+//     select_nth + sort; a full stable sort here,
+//     same result), the exp_norm sum clamped below
+//     at 6.103515625e-5 (the smallest F16, as the
+//     oracle's comment says), weights prob / sum *
+//     exp_scale;
+//   - hy4f_head_mix: one head's softmax mix over
+//     supplied key rows, scalar form (the oracle's
+//     is the same math; the sink takes probability
+//     mass in the denominator and has no value);
+//   - hy4f_window_base / hy4f_window_trim and
+//     hy4f_key_rows complete, with the oracle's own
+//     test (sliding_cache_survives_chunk_
+//     boundaries) ported verbatim;
+//   - hy4f_key_row: the shared key/value row
+//     (normed compressed KV, then the rotated key
+//     part) over the deepseek ops port;
+//   - the hyper-connection surface over supplied
+//     Hcw data (hy4f_hcw): hy4f_hc_mixes (RMS norm,
+//     then the f matvec in host form), hy4f_hc_pre,
+//     hy4f_hc_post, and hy4f_hc_in_m (collapse
+//     through ds_hc_collapse);
+//   - hy4f_run_experts_host: run_experts in its
+//     sequential host form (per-expert gate/up
+//     matvecs, act, down matvec, weighted sum — the
+//     oracle's fallback loop, the same bits as its
+//     Mat::matvec dots through the deepseek mat
+//     port); the batched GPU round trips are
+//     declared below;
+//   - the kpool indexer core: hy4f_kpool_select
+//     (the state machine over caller-held open /
+//     pools buffers: the position's value|gate rows
+//     join the open group; a selection is made only
+//     once more than idx_top groups are complete,
+//     scored by the gate-weighted ReLU dot over the
+//     pooled keys with the query supplied by the
+//     caller — the oracle asks its qw closure only
+//     then; when the open group fills, its pooled
+//     key is the gate-softmax mix of the members'
+//     values, RMS-normed and rotated to the group's
+//     first position), with hy4f_kpool_scores and
+//     hy4f_kpool_top as its separable pieces (the
+//     top selection is a stable descending sort;
+//     the oracle's select_nth order within the
+//     selected prefix is unspecified, declared);
+//   - the Engram pure arithmetic: hy4f_engram_ids
+//     (the n-gram rolling hash over the config's
+//     multipliers, primes and offsets, with the
+//     pad id for context before the sequence start
+//     or without a compressed id; .None when the
+//     position's own token is unmapped) and
+//     hy4f_engram_apply (the per-stream gate math
+//     over supplied kv / table-normed signal rows:
+//     ENGRAM_EPS norms, the sign-preserving sqrt
+//     gate with the 1e-6 floor);
+//   - hy4f_share / hy4f_balance: the CPU share of
+//     VRAM-cache misses (the env-fixed value and
+//     the device presence arrive as parameters;
+//     balance moves the share toward the side that
+//     finished first), hy4f_grouped_experts (the
+//     env rule over supplied values), and
+//     hy4f_attn_device_ok + hy4f_attn_idx: the
+//     device attention gate's exact predicate and
+//     its index construction (the per-token group
+//     ranges, the 1..=2048 span break rule, the
+//     closing idx[nt] check) over supplied dims and
+//     env flags.
+//
+// NOT PORTED (declared, exact stopping point):
+// Hy4Model::new (weight loading, the layer split
+// over devices, cvec load), DeviceKeys::attention
+// and every Backend call in mix_attention's device
+// path (its gate predicate and index build ARE
+// ported above), the attention / attention_batch /
+// ffn / ffn_batch execution bodies (they run over
+// Mat device placements, the placement run, rayon
+// joins and the warmup / prefetch machinery —
+// their pure pieces are the ports above), engram's
+// model assembly (the kv matvec and table row
+// reads ride on hy4f_engram_ids / hy4f_engram_apply
+// here), prefill / prefill_chunk / step / step_opt
+// (the model loop, env reads, trace/dump IO, the
+// profiling counters), and the cvec application.
+
+namespace emeraldstrata
+
+// Epsilon of every Engram norm (FLT_EPSILON).
+pub const HY4F_ENGRAM_EPS: f32 = 1.1920929e-7
+
+pub fn hy4f_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+pub fn hy4f_silu(x: f32) -> f32 {
+    x * hy4f_sigmoid(x)
+}
+
+pub fn hy4f_act(gate: f32, up: f32, limit: f32) -> f32 {
+    if limit > 1e-6 { ds_swiglu_clamp(gate, up, limit) } else { hy4f_silu(gate) * up }
+}
+
+// The routed experts of one token and their
+// weights, best first.
+pub fn hy4f_route(logits: [f32], bias: [f32], n_used: u64, exp_norm: bool, exp_scale: f32) -> Vec<(u64, f32)> {
+    let probs: Vec<f32> = Vec.new()
+    for v in logits { probs.push(hy4f_sigmoid(v)) }
+    let sel: Vec<u64> = Vec.new()
+    for i in 0..probs.len() { sel.push(i) }
+    sel.sort_by({ (a, b) -> Ordering =>
+        if probs[b] + bias[b] > probs[a] + bias[a] { .Greater }
+        else if probs[b] + bias[b] < probs[a] + bias[a] { .Less }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let take = if n_used < sel.len() { n_used } else { sel.len() }
+    let sum = if exp_norm {
+        let s = 0.0f32
+        for k in 0..take { s = s + probs[sel[k]] }
+        std.f32.max(s, 6.103515625e-5)
+    } else { 1.0 }
+    let out: Vec<(u64, f32)> = Vec.new()
+    for k in 0..take {
+        let e = sel[k]
+        out.push((e, probs[e] / sum * exp_scale))
+    }
+    out
+}
+
+// One head's softmax mix of the compressed value
+// rows of `keys` (each row is [compressed | rotary]
+// and only the compressed part is a value), for the
+// query parts qa (against the compressed row) and
+// qp (rotary). Returns the output row (kr wide).
+pub fn hy4f_head_mix(keys: [Vec<f32>], qa: [f32], qp: [f32], sink: f32, scale: f32) -> Vec<f32> {
+    let kr = qa.len()
+    let sc: Vec<f32> = Vec.new()
+    for k in keys {
+        let a: Vec<f32> = Vec.new()
+        for j in 0..kr { a.push(k[j]) }
+        let b: Vec<f32> = Vec.new()
+        for j in kr..k.len() { b.push(k[j]) }
+        sc.push((hy4f_dot(a, qa) + hy4f_dot(b, qp)) * scale)
+    }
+    let mx = sink
+    for s in sc { mx = std.f32.max(mx, s) }
+    let z = std.f32.exp(sink - mx)
+    for i in 0..sc.len() {
+        sc[i] = std.f32.exp(sc[i] - mx)
+        z = z + sc[i]
+    }
+    let o: Vec<f32> = Vec.new()
+    for _ in 0..kr { o.push(0.0) }
+    for i in 0..keys.len() {
+        let p = sc[i] / z
+        for j in 0..kr { o[j] = o[j] + p * keys[i][j] }
+    }
+    o
+}
+
+priv fn hy4f_dot(a: [f32], b: [f32]) -> f32 {
+    let s = 0.0f32
+    for i in 0..a.len() { s = s + a[i] * b[i] }
+    s
+}
+
+// window_base: keep at least the previous window
+// for the first query of a chunk; returns the base
+// (the absolute position of the first kept row).
+// The keys arrive as a row count, not the buffer.
+pub fn hy4f_window_base(rows: u64, pos: u64, window: u64) -> u64 {
+    let kept = if rows >= 2 * window { window } else { rows }
+    pos - kept
+}
+
+// The mutating form over a moved key buffer.
+pub fn hy4f_window_trim(move keys: Vec<f32>, pos: u64, window: u64, width: u64) -> (Vec<f32>, u64) {
+    if keys.len() / width >= 2 * window {
+        let keep_from = keys.len() - window * width
+        let kept: Vec<f32> = Vec.new()
+        for i in keep_from..keys.len() { kept.push(keys[i]) }
+        keys = kept
+    }
+    (keys, pos - keys.len() / width)
+}
+
+// The key rows position `pos` attends: the
+// indexer's groups plus its own open group, or
+// every row from `w0`. Rows are copies here (the
+// oracle borrows them).
+pub fn hy4f_key_rows(all: [f32], sel: Option<[u64]>, pos: u64, w0: u64, kp: u64, kw: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.new()
+    if sel is .Some(groups) {
+        for g in groups {
+            for t in g * kp..(g + 1) * kp {
+                out.push(hy4f_row(all, t, kw))
+            }
+        }
+        for t in pos / kp * kp..pos + 1 {
+            out.push(hy4f_row(all, t, kw))
+        }
+    } else {
+        let rows = all.len() / kw
+        let upto = if pos + 1 < rows { pos + 1 } else { rows }
+        for t in w0..upto {
+            out.push(hy4f_row(all, t, kw))
+        }
+    }
+    out
+}
+
+priv fn hy4f_row(all: [f32], t: u64, kw: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.new()
+    for j in 0..kw { row.push(all[t * kw + j]) }
+    row
+}
+
+// The shared key/value row of a position from its
+// kv_a projection: normed compressed KV, then the
+// rotated key part.
+pub fn hy4f_key_row(kv: [f32], kv_a_norm: [f32], rope: DsRope, pos: u64, kr: u64, eps: f32) -> Vec<f32> {
+    let head: Vec<f32> = Vec.new()
+    for j in 0..kr { head.push(kv[j]) }
+    let normed = ds_rms_norm_w(head, kv_a_norm, eps)
+    let row: Vec<f32> = Vec.new()
+    for v in normed { row.push(v) }
+    for j in kr..kv.len() { row.push(kv[j]) }
+    ds_rope_apply(rope, row, pos, false)
+}
+
+// ---------------------------------------------------------------------------
+// The hyper-connection surface over supplied Hcw
+// data (the oracle's Hcw { f, base, scale }).
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct Hy4fHcw {
+    pub f: DsMat,
+    pub base: Vec<f32>,
+    pub scale: Vec<f32>,
+}
+
+// Hyper-connection mixes of the 4 streams: f on
+// the RMS-normed flat state (host matvec form).
+pub fn hy4f_hc_mixes(x: [f32], w: Hy4fHcw, eps: f32) -> Vec<f32> {
+    let flat = ds_rms_norm(x, eps)
+    ds_mat_matvec(w.f, flat, false)
+}
+
+// Reduce weights of a sublayer or of the output
+// head (`pre`).
+pub fn hy4f_hc_pre(mixes: [f32], w: Hy4fHcw, hc_eps: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        out[i] = hy4f_sigmoid(mixes[i] * w.scale[0] + w.base[i]) + hc_eps
+    }
+    out
+}
+
+// The per-stream gates the sublayer output is
+// written back with (hc_in_m's post).
+pub fn hy4f_hc_post(mixes: [f32], w: Hy4fHcw, hc_mag: f32, hc_eps: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        out[i] = hy4f_sigmoid(mixes[4 + i] * w.scale[1] + w.base[4 + i]) * hc_mag + hc_eps
+    }
+    out
+}
+
+// hc_in_m's arithmetic: (the collapsed input, the
+// post gates).
+pub fn hy4f_hc_in_m(x: [f32], w: Hy4fHcw, mixes: [f32], eps: f32, hc_mag: f32, hc_eps: f32) -> (Vec<f32>, [f32; 4]) {
+    let pre = hy4f_hc_pre(mixes, w, hc_eps)
+    let post = hy4f_hc_post(mixes, w, hc_mag, hc_eps)
+    (ds_hc_collapse(x, pre, x.len() / 4), post)
+}
+
+// run_experts in its sequential host form (see the
+// header). `list` entries are (gate, up, down,
+// weight); the output is nl wide.
+pub fn hy4f_run_experts_host(list: [Hy4fExpert], x: [f32], clamp: f32, nl: u64) -> Vec<f32> {
+    let mix: Vec<f32> = Vec.new()
+    for _ in 0..nl { mix.push(0.0) }
+    if list.is_empty() { return mix }
+    let nf = list[0].gate.rows
+    for e in list {
+        let gy = ds_mat_matvec(e.gate, x, false)
+        let uy = ds_mat_matvec(e.up, x, false)
+        let a: Vec<f32> = Vec.new()
+        for i in 0..nf { a.push(hy4f_act(gy[i], uy[i], clamp)) }
+        let dy = ds_mat_matvec(e.down, a, false)
+        for j in 0..nl { mix[j] = mix[j] + e.weight * dy[j] }
+    }
+    mix
+}
+
+@derive(Show)
+pub struct Hy4fExpert {
+    pub gate: DsMat,
+    pub up: DsMat,
+    pub down: DsMat,
+    pub weight: f32,
+}
+
+// ---------------------------------------------------------------------------
+// The kpool indexer core.
+// ---------------------------------------------------------------------------
+
+// The selection scores: per complete group, the
+// sum over heads of w * relu(dot(q_head, pool)).
+// `q` arrives already rotated per head (the
+// oracle rotates inside kpool_select before
+// scoring); n is the indexer width per head.
+pub fn hy4f_kpool_scores(q: [f32], w: [f32], pools: [f32], n: u64) -> Vec<f32> {
+    let groups = pools.len() / n
+    let heads = w.len()
+    let out: Vec<f32> = Vec.new()
+    for p in 0..groups {
+        let s = 0.0f32
+        for h in 0..heads {
+            let qh: Vec<f32> = Vec.new()
+            for j in 0..n { qh.push(q[h * n + j]) }
+            let pk: Vec<f32> = Vec.new()
+            for j in 0..n { pk.push(pools[p * n + j]) }
+            s = s + w[h] * std.f32.max(hy4f_dot(qh, pk), 0.0)
+        }
+        out.push(s)
+    }
+    out
+}
+
+// The idx_top best group indices by score,
+// descending; ties to the lower group index (the
+// oracle's select_nth prefix order is unspecified;
+// this port's order is the stable one, declared).
+pub fn hy4f_kpool_top(scores: [f32], idx_top: u64) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..scores.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering =>
+        if scores[b] > scores[a] { .Greater }
+        else if scores[b] < scores[a] { .Less }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let out: Vec<u64> = Vec.new()
+    let take = if idx_top < idx.len() { idx_top } else { idx.len() }
+    for k in 0..take { out.push(idx[k]) }
+    out
+}
+
+// The pooled key of a completed group: the
+// gate-softmax mix of the members' values (the
+// open group holds value|gate row pairs), RMS-
+// normed and rotated to the group's first
+// position. `ape` is the [kpool][n] positional
+// table; the group starts at absolute position
+// first_pos.
+pub fn hy4f_kpool_pool(open: [f32], ape: [f32], comp_norm: [f32], rope: DsRope, first_pos: u64, kp: u64, n: u64, eps: f32) -> Vec<f32> {
+    let pk: Vec<f32> = Vec.new()
+    for d in 0..n {
+        let lg: Vec<f32> = Vec.new()
+        for m in 0..kp { lg.push(open[m * 2 * n + n + d] + ape[m * n + d]) }
+        let mx = lg[0]
+        for v in lg { mx = std.f32.max(mx, v) }
+        let z = 0.0f32
+        for v in lg { z = z + std.f32.exp(v - mx) }
+        let o = 0.0f32
+        for m in 0..kp {
+            o = o + std.f32.exp(lg[m] - mx) / z * open[m * 2 * n + d]
+        }
+        pk.push(o)
+    }
+    let normed = ds_rms_norm_w(pk, comp_norm, eps)
+    ds_rope_apply(rope, normed, first_pos, false)
+}
+
+// kpool_select over caller-held buffers: appends
+// vg (the position's value|gate rows) to `open`,
+// makes the selection when more than idx_top
+// groups are complete (qw supplies the position's
+// unrotated indexer query and head weights, and is
+// only consulted then — pass .None when no
+// selection can be due), and pools the open group
+// when it fills. Returns (open, pools, selection).
+pub fn hy4f_kpool_select(move open: Vec<f32>, move pools: Vec<f32>, vg: [f32], pos: u64, qw: Option<(Vec<f32>, Vec<f32>)>, ape: [f32], comp_norm: [f32], rope: DsRope, kp: u64, idx_top: u64, eps: f32) -> (Vec<f32>, Vec<f32>, Option<Vec<u64>>) {
+    let n = comp_norm.len()
+    for v in vg { open.push(v) }
+    let sel: Option<Vec<u64>> = .None
+    if pools.len() / n > idx_top {
+        if qw is .Some((q_raw, w)) {
+            // Rotate each head's query at pos.
+            let q: Vec<f32> = Vec.new()
+            let heads = q_raw.len() / n
+            for h in 0..heads {
+                let qh: Vec<f32> = Vec.new()
+                for j in 0..n { qh.push(q_raw[h * n + j]) }
+                let r = ds_rope_apply(rope, qh, pos, false)
+                for v in r { q.push(v) }
+            }
+            sel = .Some(hy4f_kpool_top(hy4f_kpool_scores(q, w, pools, n), idx_top))
+        }
+    }
+    if open.len() == kp * 2 * n {
+        let pooled = hy4f_kpool_pool(open, ape, comp_norm, rope, pos + 1 - kp, kp, n, eps)
+        for v in pooled { pools.push(v) }
+        open = Vec.new()
+    }
+    (open, pools, sel)
+}
+
+// ---------------------------------------------------------------------------
+// The Engram pure arithmetic.
+// ---------------------------------------------------------------------------
+
+// The table row ids of one position, one per
+// (n-gram order, head) column, or .None when the
+// position's own token has no compressed id. `toks`
+// is the whole token sequence; context tokens
+// before the start or without a compressed id read
+// as the pad id, as the oracle's toks table does.
+pub fn hy4f_engram_ids(en: DsEngramConfig, e: u64, toks: [u32], pos: u64) -> Option<Vec<u64>> {
+    let c0 = hy4f_cid(en, toks[pos])
+    if c0 < 0 { return .None }
+    let (ng, nh) = (en.ngram, en.heads_per_ngram)
+    let ncol = (ng - 1) * nh
+    let ids: Vec<u64> = Vec.new()
+    // toks[0] is the position's own compressed id;
+    // toks[s] the id s steps back (pad by default).
+    let hist: Vec<u64> = Vec.new()
+    hist.push(c0.to_u64())
+    for _ in 1..ng { hist.push(en.token_map[en.pad_id].to_u64()) }
+    let send = if ng < pos + 1 { ng } else { pos + 1 }
+    for s in 1..send {
+        let c = hy4f_cid(en, toks[pos - s])
+        if c >= 0 { hist[s] = c.to_u64() }
+    }
+    let mult = en.multipliers[e * ng..(e + 1) * ng]
+    let rolling = std.u64.wrapping_mul(hist[0], mult[0])
+    for o in 1..ng {
+        rolling = rolling ^ std.u64.wrapping_mul(hist[o], mult[o])
+        for h in 0..nh {
+            let col = (o - 1) * nh + h
+            ids.push(rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col])
+        }
+    }
+    .Some(ids)
+}
+
+// The compressed id of a token, or -1.
+priv fn hy4f_cid(en: DsEngramConfig, t: u32) -> i64 {
+    if t.to_u64() < en.token_map.len() { en.token_map[t.to_u64()].to_i64() } else { -1 }
+}
+
+// The per-stream Engram gate math over supplied
+// rows: `signal` is the RMS-normed (pre_gamma)
+// value part of kv; kv's first 4n floats are the
+// four stream keys; x is the 4-stream state (4n).
+// Returns the updated state.
+pub fn hy4f_engram_apply(x: [f32], kv: [f32], signal: [f32], gate: [f32], hc_scale: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v) }
+    for s in 0..4u64 {
+        let xs: Vec<f32> = Vec.new()
+        for j in 0..n { xs.push(x[s * n + j]) }
+        let ks: Vec<f32> = Vec.new()
+        for j in 0..n { ks.push(kv[s * n + j]) }
+        let xn = ds_rms_norm(xs, HY4F_ENGRAM_EPS)
+        let kn = ds_rms_norm(ks, HY4F_ENGRAM_EPS)
+        let d0 = 0.0f32
+        for j in 0..n { d0 = d0 + xn[j] * kn[j] * gate[s * n + j] }
+        let d = d0 / std.f32.sqrt(n.to_f32())
+        let mag = std.f32.max(std.f32.abs(d), 1e-6)
+        let g = hy4f_sigmoid(std.f32.signum(d) * std.f32.sqrt(mag))
+        for j in 0..n { out[s * n + j] = out[s * n + j] + signal[j] * (g + hc_scale[s * n + j]) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The share / balance / grouped rules.
+// ---------------------------------------------------------------------------
+
+// share(): the env-fixed share wins; without a
+// device the CPU takes everything and the share is
+// fixed; otherwise the running share, clamped.
+pub fn hy4f_share(fixed: Option<f32>, cpu_share: f32, dev_present: bool) -> (f32, bool) {
+    if !dev_present { return (1.0, true) }
+    if fixed is .Some(v) { return (v, true) }
+    (std.f32.clamp(cpu_share, 0.0, 1.0), false)
+}
+
+// balance(): move the share toward the side that
+// finished first.
+pub fn hy4f_balance(cpu_share: f32, tg: f32, tc: f32) -> f32 {
+    if tg + tc > 0.0 {
+        std.f32.clamp(cpu_share + 0.1 * (tg - tc) / (tg + tc), 0.0, 1.0)
+    } else {
+        cpu_share
+    }
+}
+
+// grouped_experts over supplied env values:
+// enabled unless STRATA_HY4_GROUPED is "0" or
+// STRATA_LLAMA_NUMERICS is set.
+pub fn hy4f_grouped_experts(grouped_env: Option<str>, llama_numerics: bool) -> bool {
+    if llama_numerics { return false }
+    if grouped_env is .Some(v) { return v != "0" }
+    true
+}
+
+// The device-attention gate of mix_attention, as a
+// predicate over supplied dimensions and flags
+// (the oracle's condition, term for term).
+pub fn hy4f_attn_device_ok(kr: u64, kl: u64, kw: u64, nt: u64, nh: u64, kb_rows: u64, q_len: u64, sinks_len: u64, all_len: u64, p0: u64, llama_numerics: bool, attn_env_off: bool, dev_present: bool) -> bool {
+    (kr, kl, kw) == (512, 256, 576)
+        && nt >= 1 && nt <= 65535
+        && nh >= 1 && nh <= 65535
+        && kb_rows == nh * kr
+        && q_len == nt * nh * kl
+        && nt * nh * kr <= 2147483647
+        && sinks_len == nh
+        && all_len <= 4294967295
+        && (nt > 1 || p0 >= 256)
+        && !llama_numerics
+        && !attn_env_off
+        && dev_present
+}
+
+// mix_attention's device index construction: per
+// token, the attended row indices (the indexer's
+// groups plus its own open group, or the window
+// from the SWA start), with the CSR offsets in
+// idx[0..=nt]. A token span outside 1..=2048
+// breaks the build and the whole index is
+// rejected (the oracle's idx[nt] != 0 check).
+pub fn hy4f_attn_idx(sels: [Option<Vec<u64>>], p0: u64, kp: u64, n_swa: u64, swa: bool) -> Option<Vec<u64>> {
+    let nt = sels.len()
+    let rows: Vec<Vec<u64>> = Vec.new()
+    for t in 0..nt {
+        let pos = p0 + t
+        let r: Vec<u64> = Vec.new()
+        if sels[t] is .Some(groups) {
+            for g in groups {
+                for x in g * kp..(g + 1) * kp { r.push(x) }
+            }
+            for x in pos / kp * kp..pos + 1 { r.push(x) }
+        } else {
+            let start = if swa && pos + 1 >= n_swa { pos + 1 - n_swa } else { 0 }
+            for x in start..pos + 1 { r.push(x) }
+        }
+        if r.len() < 1 || r.len() > 2048 { return .None }
+        rows.push(r)
+    }
+    // The oracle's layout: the first nt + 1 entries
+    // are the offsets (idx[t] points at token t's
+    // rows inside the same vector, which starts at
+    // nt + 1), then the rows concatenated.
+    let out: Vec<u64> = Vec.new()
+    let off = nt + 1
+    for t in 0..nt {
+        out.push(off)
+        off = off + rows[t].len()
+    }
+    out.push(off)
+    for t in 0..nt {
+        for x in rows[t] { out.push(x) }
+    }
+    .Some(out)
+}
+
+test "hy4f sliding cache survives chunk boundaries" {
+    let keys: Vec<f32> = Vec.new()
+    let p = 0u64
+    for n in [511u64, 1, 1, 1024, 9, 512, 2048, 4096, 1] {
+        let (kept, base) = hy4f_window_trim(keys, p, 512, 2)
+        keys = kept
+        assert keys.len() < 2 * 1024
+        for i in p..p + n { keys.push(i.to_f32())
+            keys.push(0.0) }
+        for i in p..p + n {
+            let start = if i + 1 >= 512 { i + 1 - 512 } else { 0 }
+            let rows = hy4f_key_rows(keys, .None, i - base, start - base, 4, 2)
+            assert rows.len() == i + 1 - start
+            assert rows[0][0] == start.to_f32()
+            assert rows[rows.len() - 1][0] == i.to_f32()
+        }
+        p = p + n
+    }
+}
+
+test "hy4f route normalises and orders" {
+    // Equal logits and no bias: sigmoid ties break
+    // to the lower index; weights are prob / sum *
+    // scale with the sum over the selected probs.
+    let sel = hy4f_route([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 2, true, 1.0)
+    assert sel.len() == 2
+    assert sel[0].0 == 0 && sel[1].0 == 1
+    assert std.f32.abs(sel[0].1 - 0.5) < 1e-6
+    // A bias reorders: expert 2 first.
+    let sel2 = hy4f_route([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2, false, 2.0)
+    assert sel2[0].0 == 2 && sel2[1].0 == 0
+    assert std.f32.abs(sel2[0].1 - 1.0) < 1e-6
+    // The exp_norm floor: tiny probs clamp the sum.
+    let sel3 = hy4f_route([-30.0], [0.0], 1, true, 1.0)
+    let p = hy4f_sigmoid(-30.0)
+    assert std.f32.abs(sel3[0].1 - p / 6.103515625e-5) < 1e-3
+}
+
+test "hy4f head mix and activations" {
+    assert std.f32.abs(hy4f_sigmoid(0.0) - 0.5) < 1e-7
+    assert std.f32.abs(hy4f_silu(0.0)) < 1e-7
+    assert std.f32.abs(hy4f_act(0.0, 2.0, 0.0)) < 1e-7
+    // One key row, kr = 2, rotary part empty: the
+    // single row takes all the mass (the sink is 0
+    // and exp(0 - 0) cancels), output is the row.
+    let o = hy4f_head_mix([[3.0, 4.0]], [1.0, 0.0], [], -1e30, 1.0)
+    assert std.f32.abs(o[0] - 3.0) < 1e-5 && std.f32.abs(o[1] - 4.0) < 1e-5
+    // Two identical rows split the mass evenly.
+    let o2 = hy4f_head_mix([[1.0, 0.0], [0.0, 1.0]], [0.0, 0.0], [], -1e30, 1.0)
+    assert std.f32.abs(o2[0] - 0.5) < 1e-5 && std.f32.abs(o2[1] - 0.5) < 1e-5
+}
+
+test "hy4f share balance and grouped rule" {
+    let (s1, f1) = hy4f_share(.None, 0.5, false)
+    assert s1 == 1.0 && f1
+    let (s2, f2) = hy4f_share(.Some(0.25), 0.5, true)
+    assert s2 == 0.25 && f2
+    let (s3, f3) = hy4f_share(.None, 1.4, true)
+    assert s3 == 1.0 && !f3
+    assert std.f32.abs(hy4f_balance(0.5, 2.0, 1.0) - (0.5 + 0.1 / 3.0)) < 1e-6
+    assert hy4f_balance(0.5, 0.0, 0.0) == 0.5
+    assert hy4f_grouped_experts(.None, false)
+    assert !hy4f_grouped_experts(.Some("0"), false)
+    assert hy4f_grouped_experts(.Some("1"), false)
+    assert !hy4f_grouped_experts(.None, true)
+}
+
+test "hy4f kpool pools a completed group" {
+    // kp = 2, n = 1: two positions fill the group.
+    // ape is zero, comp_norm is [1], the rope at
+    // base 10000 with n_rot = 0 dims leaves a
+    // 1-wide row unchanged in shape; the pooled
+    // value is the gate-softmax mix.
+    let rope = ds_rope_new(10000.0, 1.0, 0.0, 0, 0, 0.0, 0.0)
+    let (open, pools, sel) = hy4f_kpool_select([], [], [2.0, 0.0], 0, .None, [0.0, 0.0], [1.0], rope, 2, 0, 1e-6)
+    assert sel is .None
+    assert open.len() == 2 && pools.is_empty()
+    let (open2, pools2, _) = hy4f_kpool_select(open, pools, [4.0, 0.0], 1, .None, [0.0, 0.0], [1.0], rope, 2, 0, 1e-6)
+    assert open2.is_empty() && pools2.len() == 1
+    // gates are both 0: the mix is the mean of the
+    // values, then RMS-normed with weight 1 (a
+    // 1-wide norm returns the value / |value| * 1,
+    // here positive so 1.0)... the norm divides by
+    // sqrt(mean(x^2)) = |3|, so the pooled key is 1.
+    assert std.f32.abs(pools2[0] - 1.0) < 1e-5
+    // Scores: one group, one head of weight 2.
+    let sc = hy4f_kpool_scores([1.0], [2.0], pools2, 1)
+    assert sc.len() == 1 && std.f32.abs(sc[0] - 2.0) < 1e-5
+    assert hy4f_kpool_top([0.5, 2.0, 1.0], 2) == [1, 2]
+}
+
+test "hy4f engram ids and device gate" {
+    let en = DsEngramConfig {
+        layers: [0],
+        ngram: 2,
+        heads_per_ngram: 1,
+        head_dim: 1,
+        multipliers: [3, 5],
+        offsets: [7],
+        primes: [101],
+        pad_id: 0,
+        token_map: [10, -1, 20],
+    }
+    // Position 1 (token 2 -> id 20), one step back
+    // token 0 -> id 10: rolling = 20*3 ^ 10*5 = 60
+    // ^ 50 = 14; id = 14 % 101 + 7 = 21.
+    let ids = hy4f_engram_ids(en, 0, [0, 2], 1)
+    assert ids == .Some([21])
+    // Position 0: the back token is the pad id
+    // (token_map[0] = 10): rolling = 10*3 ^ 10*5 =
+    // 30 ^ 50 = 44; id = 44 % 101 + 7 = 51.
+    assert hy4f_engram_ids(en, 0, [0, 2], 0) == .Some([51])
+    // An unmapped own token yields .None.
+    assert hy4f_engram_ids(en, 0, [1], 0) is .None
+    // The device gate predicate, term for term.
+    assert hy4f_attn_device_ok(512, 256, 576, 1, 8, 4096, 2048, 8, 1000, 256, false, false, true)
+    assert !hy4f_attn_device_ok(512, 256, 576, 1, 8, 4096, 2048, 8, 1000, 255, false, false, true)
+    assert !hy4f_attn_device_ok(256, 256, 576, 1, 8, 4096, 2048, 8, 1000, 256, false, false, true)
+    assert !hy4f_attn_device_ok(512, 256, 576, 1, 8, 4096, 2048, 8, 1000, 256, false, false, false)
+}

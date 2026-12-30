@@ -1,0 +1,769 @@
+// EmeraldStrata — emerald/src/hy4_chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/hy4/chat.rs (321 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 18): the PURE SURFACE is ported
+// completely.
+//   - the marker tags: both namespaces (OPEN
+//     "opensource" and ANGEL "6124c78e") built from
+//     the macro's literal left/right parts, and
+//     hy4c_tags_for over a supplied AngelSlim probe
+//     (the oracle asks the tokenizer whether the
+//     ANGEL start tag is a token);
+//   - hy4c_render complete: the implicit system turn
+//     with the mode line, the tools prompt over
+//     caller-supplied function dump texts (the
+//     oracle dumps each tool's "function" object;
+//     dump() itself is the chat module's JSON, not
+//     ported — declared), a leading system message's
+//     own tools prompt + content + mode, the
+//     assistant think split with the preserve rule
+//     (reasoning kept when thinking is on and either
+//     preserve holds or the message follows the last
+//     user turn), consecutive tool messages sharing
+//     one turn, and the generation prompt with the
+//     empty think block when thinking is off;
+//   - hy4c_parse_calls complete: parse_after_think's
+//     exact control flow (ported in hy4c_parse_
+//     calls), the call-block scan (a non-empty tail
+//     after the calls end tag fails the parse, an
+//     empty call list fails it), valid_tool_name,
+//     and the argument rule (a value that parses as
+//     JSON is that JSON, else a string) over the
+//     hand-rolled JSON reader below; the reply's
+//     arguments are re-emitted as compact JSON with
+//     sorted keys, as serde_json's Map does;
+//   - the serve/chat pure decisions: hy4c_keep (the
+//     KV prefix-reuse rule), hy4c_followup (the
+//     second-turn text: the end tag plus the render
+//     after its first end tag), hy4c_finish (the
+//     finish_reason choice).
+// Both of the oracle's host tests are ported
+// verbatim (template_and_calls,
+// angel_template_and_tools).
+//
+// NOT PORTED (declared): decode's loop and the
+// generate / chat / serve bodies (model stepping,
+// tokenizer, stdin/stdout, the HTTP/SSE runtime),
+// gpu_defaults (re-exported from deepseek::chat in
+// the oracle; its own port surface lives there),
+// and the grammar Constraint in decode (a supplied
+// flag everywhere in this rewrite). The oracle's
+// third test, angel_gguf_prompt_ids, needs the
+// author's local Hy4.1 GGUF (STRATA_HY41_MODEL) and
+// stays Rust-side. Declared differences: the JSON
+// reader/writer is hand-rolled (numbers carried as
+// their source text; object keys sorted on dump,
+// matching serde_json's default Map), and
+// valid_tool_name tests ASCII whitespace (the
+// oracle tests Unicode whitespace).
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// The marker tags.
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct Hy4Tags {
+    pub start_tag: str,
+    pub mid_tag: str,
+    pub end_tag: str,
+    pub think_tag: str,
+    pub think_end_tag: str,
+    pub calls_tag: str,
+    pub calls_end_tag: str,
+    pub call_tag: str,
+    pub call_end_tag: str,
+    pub key_tag: str,
+    pub key_end_tag: str,
+    pub val_tag: str,
+    pub val_end_tag: str,
+    pub mode_tag: str,
+    pub resp_tag: str,
+    pub resp_end_tag: str,
+}
+
+priv fn hy4c_tag(left: str, ns: str, right: str) -> str {
+    std.text.join([left.clone(), ns.clone(), right.clone()], "")
+}
+
+priv fn hy4c_tags(ns: str) -> Hy4Tags {
+    Hy4Tags {
+        start_tag: hy4c_tag("<｜hy_start:", ns, "｜>"),
+        mid_tag: hy4c_tag("<｜hy_middle:", ns, "｜>"),
+        end_tag: hy4c_tag("<｜hy_end:", ns, "｜>"),
+        think_tag: hy4c_tag("<think:", ns, ">"),
+        think_end_tag: hy4c_tag("</think:", ns, ">"),
+        calls_tag: hy4c_tag("<tool_calls:", ns, ">"),
+        calls_end_tag: hy4c_tag("</tool_calls:", ns, ">"),
+        call_tag: hy4c_tag("<tool_call:", ns, ">"),
+        call_end_tag: hy4c_tag("</tool_call:", ns, ">"),
+        key_tag: hy4c_tag("<arg_key:", ns, ">"),
+        key_end_tag: hy4c_tag("</arg_key:", ns, ">"),
+        val_tag: hy4c_tag("<arg_value:", ns, ">"),
+        val_end_tag: hy4c_tag("</arg_value:", ns, ">"),
+        mode_tag: hy4c_tag("<｜reasoning_mode:", ns, "｜>"),
+        resp_tag: hy4c_tag("<tool_response:", ns, ">"),
+        resp_end_tag: hy4c_tag("</tool_response:", ns, ">"),
+    }
+}
+
+pub fn hy4c_tags_open() -> Hy4Tags { hy4c_tags("opensource") }
+
+pub fn hy4c_tags_angel() -> Hy4Tags { hy4c_tags("6124c78e") }
+
+// tags(): the ANGEL set when the tokenizer knows
+// the ANGEL start tag, else the OPEN set.
+pub fn hy4c_tags_for(angel_present: bool) -> Hy4Tags {
+    if angel_present { hy4c_tags_angel() } else { hy4c_tags_open() }
+}
+
+// ---------------------------------------------------------------------------
+// Messages and calls.
+// ---------------------------------------------------------------------------
+
+pub struct Hy4Call {
+    pub name: str,
+    // (key, value) pairs in client order.
+    pub args: Vec<(str, Hy4Json)>,
+}
+
+pub struct Hy4Msg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<Hy4Call>,
+}
+
+pub fn hy4c_msg_new(role: str, content: str) -> Hy4Msg {
+    Hy4Msg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new() }
+}
+
+priv fn hy4c_cat(a: str, b: str) -> str { std.text.join([a.clone(), b.clone()], "") }
+
+priv fn hy4c_is_ws_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+priv fn hy4c_trim_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && hy4c_is_ws_byte(b[i]) { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn hy4c_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+priv fn hy4c_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if hy4c_find_from(s.clone(), needle.clone(), 0) is .Some(p) {
+        .Some((s[0..p].clone(), s[p + needle.len()..s.len()].clone()))
+    } else { .None }
+}
+
+priv fn hy4c_starts_with(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s[0..prefix.len()] == prefix
+}
+
+// ---------------------------------------------------------------------------
+// render
+// ---------------------------------------------------------------------------
+
+priv fn hy4c_tools_prompt(tags: Hy4Tags, tool_dumps: [str]) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    let td: Vec<str> = Vec.new()
+    for t in tool_dumps { td.push(t.clone()) }
+    parts.push(std.text.join(td, "\n"))
+    parts.push("\n</tools>\n\nFor function call returns, you should first print ")
+    parts.push(tags.calls_tag.clone())
+    parts.push("\nFor each function call, you should return object like:\n")
+    parts.push(tags.call_tag.clone())
+    parts.push("{function-name}")
+    parts.push(tags.key_tag.clone())
+    parts.push("{arg-key-1}")
+    parts.push(tags.key_end_tag.clone())
+    parts.push(tags.val_tag.clone())
+    parts.push("{arg-value-1}")
+    parts.push(tags.val_end_tag.clone())
+    parts.push(tags.key_tag.clone())
+    parts.push("{arg-key-2}")
+    parts.push(tags.key_end_tag.clone())
+    parts.push(tags.val_tag.clone())
+    parts.push("{arg-value-2}")
+    parts.push(tags.val_end_tag.clone())
+    parts.push("...")
+    parts.push(tags.call_end_tag.clone())
+    parts.push("\nAt the end of function call returns, you should print ")
+    parts.push(tags.calls_end_tag.clone())
+    std.text.join(parts, "")
+}
+
+// render_with over caller-supplied tool function
+// dumps. `preserve` absent: on when tools are given.
+pub fn hy4c_render(tags: Hy4Tags, msgs: [Hy4Msg], tool_dumps: [str], think: bool, preserve: Option<bool>) -> str {
+    let preserve = preserve ?? !tool_dumps.is_empty()
+    let mode = hy4c_cat(hy4c_cat(tags.mode_tag.clone(), "reasoning_effort:"), if think { "high" } else { "no_think" })
+    let parts: Vec<str> = Vec.new()
+    if msgs.is_empty() || msgs[0].role != "system" {
+        parts.push(tags.start_tag.clone())
+        parts.push("system")
+        parts.push(tags.mid_tag.clone())
+        if !tool_dumps.is_empty() { parts.push(hy4c_tools_prompt(tags, tool_dumps)) }
+        parts.push(mode.clone())
+        parts.push(tags.end_tag.clone())
+    }
+    let last_user: Option<u64> = .None
+    for i in 0..msgs.len() {
+        if msgs[i].role == "user" { last_user = .Some(i) }
+    }
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        let tool = m.role == "tool"
+        let prev_tool = i > 0 && msgs[i - 1].role == "tool"
+        let next_tool = i + 1 < msgs.len() && msgs[i + 1].role == "tool"
+        if !(tool && prev_tool) {
+            parts.push(tags.start_tag.clone())
+            parts.push(m.role.clone())
+            parts.push(tags.mid_tag.clone())
+        }
+        if m.role == "system" && i == 0 {
+            if !tool_dumps.is_empty() {
+                parts.push(hy4c_tools_prompt(tags, tool_dumps))
+                if !m.content.is_empty() { parts.push("\n\n") }
+            }
+            parts.push(m.content.clone())
+            parts.push(mode.clone())
+        } else if m.role == "assistant" {
+            let r = ""
+            if m.reasoning is .Some(x) {
+                if !x.is_empty() && think && (preserve || last_user is .None || i > (last_user ?? 0)) { r = x.clone() }
+            }
+            parts.push(tags.think_tag.clone())
+            parts.push(r)
+            parts.push(tags.think_end_tag.clone())
+            parts.push(m.content.clone())
+            if !m.calls.is_empty() {
+                parts.push(tags.calls_tag.clone())
+                for c in m.calls {
+                    parts.push(tags.call_tag.clone())
+                    parts.push(c.name.clone())
+                    for (k, v) in c.args {
+                        parts.push(tags.key_tag.clone())
+                        parts.push(k.clone())
+                        parts.push(tags.key_end_tag.clone())
+                        parts.push(tags.val_tag.clone())
+                        if v.as_str() is .Some(s) { parts.push(s) } else { parts.push(v.clone().dump()) }
+                        parts.push(tags.val_end_tag.clone())
+                    }
+                    parts.push(tags.call_end_tag.clone())
+                }
+                parts.push(tags.calls_end_tag.clone())
+            }
+        } else if tool {
+            parts.push(tags.resp_tag.clone())
+            parts.push(m.content.clone())
+            parts.push(tags.resp_end_tag.clone())
+        } else {
+            parts.push(m.content.clone())
+        }
+        if !(tool && next_tool) { parts.push(tags.end_tag.clone()) }
+    }
+    if msgs.is_empty() || msgs[msgs.len() - 1].role != "assistant" {
+        parts.push(tags.start_tag.clone())
+        parts.push("assistant")
+        parts.push(tags.mid_tag.clone())
+        parts.push(tags.think_tag.clone())
+        if !think { parts.push(tags.think_end_tag.clone()) }
+    }
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// The hand-rolled JSON reader/writer (the argument
+// rule of parse_calls; see the header).
+// ---------------------------------------------------------------------------
+
+pub enum Hy4Json {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<Hy4Json>),
+    Obj(Vec<(str, Hy4Json)>),
+}
+
+pub fn Hy4Json.as_str(v: Hy4Json) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn hy4c_json_ws(b: [u8], p: u64) -> u64 {
+    let q = p
+    while q < b.len() && hy4c_is_ws_byte(b[q]) { q = q + 1 }
+    q
+}
+
+priv fn hy4c_json_value(b: [u8], p0: u64) -> Option<(Hy4Json, u64)> {
+    let p = hy4c_json_ws(b, p0)
+    if p >= b.len() { return .None }
+    let ch = b[p]
+    if ch == 123 {
+        let q = hy4c_json_ws(b, p + 1)
+        let pairs: Vec<(str, Hy4Json)> = Vec.new()
+        if q < b.len() && b[q] == 125 {
+            return .Some((.Obj(pairs), q + 1))
+        }
+        let at = q
+        loop {
+            let (k, q1) = hy4c_json_string(b, at)?
+            let q2 = hy4c_json_ws(b, q1)
+            if q2 >= b.len() || b[q2] != 58 { return .None }
+            let (v, q3) = hy4c_json_value(b, q2 + 1)?
+            pairs.push((k, v))
+            let q4 = hy4c_json_ws(b, q3)
+            if q4 >= b.len() { return .None }
+            if b[q4] == 44 {
+                at = hy4c_json_ws(b, q4 + 1)
+                continue
+            }
+            if b[q4] == 125 {
+                return .Some((.Obj(pairs), q4 + 1))
+            }
+            return .None
+        }
+    }
+    if ch == 91 {
+        let q = hy4c_json_ws(b, p + 1)
+        let items: Vec<Hy4Json> = Vec.new()
+        if q < b.len() && b[q] == 93 {
+            return .Some((.Arr(items), q + 1))
+        }
+        let at = q
+        loop {
+            let (v, q1) = hy4c_json_value(b, at)?
+            items.push(v)
+            let q2 = hy4c_json_ws(b, q1)
+            if q2 >= b.len() { return .None }
+            if b[q2] == 44 {
+                at = q2 + 1
+                continue
+            }
+            if b[q2] == 93 {
+                return .Some((.Arr(items), q2 + 1))
+            }
+            return .None
+        }
+    }
+    if ch == 34 {
+        let (text, q) = hy4c_json_string(b, p)?
+        return .Some((.Str(text), q))
+    }
+    if ch == 116 {
+        if b.len() - p >= 4 && b[p..p + 4] == std.bytes.of_str("true") {
+            return .Some((.Bool(true), p + 4))
+        }
+        return .None
+    }
+    if ch == 102 {
+        if b.len() - p >= 5 && b[p..p + 5] == std.bytes.of_str("false") {
+            return .Some((.Bool(false), p + 5))
+        }
+        return .None
+    }
+    if ch == 110 {
+        if b.len() - p >= 4 && b[p..p + 4] == std.bytes.of_str("null") {
+            return .Some((.Null, p + 4))
+        }
+        return .None
+    }
+    // A number: carried as its source text.
+    let q = p
+    if ch == 45 { q = q + 1 }
+    let digits = 0u64
+    while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+        q = q + 1
+        digits = digits + 1
+    }
+    if digits == 0 { return .None }
+    if q < b.len() && b[q] == 46 {
+        q = q + 1
+        let frac = 0u64
+        while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+            q = q + 1
+            frac = frac + 1
+        }
+        if frac == 0 { return .None }
+    }
+    if q < b.len() && (b[q] == 101 || b[q] == 69) {
+        q = q + 1
+        if q < b.len() && (b[q] == 43 || b[q] == 45) { q = q + 1 }
+        let exp = 0u64
+        while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+            q = q + 1
+            exp = exp + 1
+        }
+        if exp == 0 { return .None }
+    }
+    .Some((.Num(std.text.from_utf8_lossy(b[p..q])), q))
+}
+
+priv fn hy4c_json_string(b: [u8], p0: u64) -> Option<(str, u64)> {
+    let p = hy4c_json_ws(b, p0)
+    if p >= b.len() || b[p] != 34 { return .None }
+    let q = p + 1
+    let out: Vec<u8> = Vec.new()
+    loop {
+        if q >= b.len() { return .None }
+        let ch = b[q]
+        if ch == 34 {
+            return .Some((std.text.from_utf8_lossy(out), q + 1))
+        }
+        if ch == 92 {
+            let e = if q + 1 < b.len() { b[q + 1] } else { return .None }
+            q = q + 2
+            if e == 34 { out.push(34) }
+            else if e == 92 { out.push(92) }
+            else if e == 47 { out.push(47) }
+            else if e == 98 { out.push(8) }
+            else if e == 102 { out.push(12) }
+            else if e == 110 { out.push(10) }
+            else if e == 114 { out.push(13) }
+            else if e == 116 { out.push(9) }
+            else if e == 117 {
+                let (cp, np) = hy4c_hex4(b, q)?
+                q = np
+                let scalar = cp
+                if cp >= 55296 && cp <= 56319 {
+                    // A high surrogate: a low one must
+                    // follow.
+                    if q + 1 < b.len() && b[q] == 92 && b[q + 1] == 117 {
+                        let (lo, np2) = hy4c_hex4(b, q + 2)?
+                        q = np2
+                        if lo < 56320 || lo > 57343 { return .None }
+                        scalar = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                    } else {
+                        return .None
+                    }
+                }
+                if scalar >= 55296 && scalar <= 57343 { return .None }
+                hy4c_push_utf8(mut out, scalar)
+            } else {
+                return .None
+            }
+            continue
+        }
+        if ch < 32 { return .None }
+        out.push(ch)
+        q = q + 1
+    }
+}
+
+priv fn hy4c_hex4(b: [u8], p: u64) -> Option<(u64, u64)> {
+    if p + 4 > b.len() { return .None }
+    let n = 0u64
+    for i in 0..4u64 {
+        let ch = b[p + i]
+        let d = if ch >= 48 && ch <= 57 { (ch - 48).to_u64() }
+            else if ch >= 97 && ch <= 102 { (ch - 87).to_u64() }
+            else if ch >= 65 && ch <= 70 { (ch - 55).to_u64() }
+            else { return .None }
+        n = n * 16 + d
+    }
+    .Some((n, p + 4))
+}
+
+priv fn hy4c_push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192 + cp / 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else {
+        out.push((240 + cp / 262144).to_u8())
+        out.push((128 + (cp / 4096) % 64).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    }
+}
+
+// Parse a complete JSON text; trailing content
+// fails, as serde_json::from_str does.
+pub fn hy4c_json_parse(s: str) -> Option<Hy4Json> {
+    let b = std.bytes.of_str(s.clone())
+    let (v, q) = hy4c_json_value(b, 0)?
+    if hy4c_json_ws(b, q) != b.len() { return .None }
+    .Some(v)
+}
+
+priv fn hy4c_json_escape(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("\"")
+    for ch in std.bytes.of_str(s.clone()) {
+        if ch == 34 { parts.push("\\\"") }
+        else if ch == 92 { parts.push("\\\\") }
+        else if ch == 10 { parts.push("\\n") }
+        else if ch == 13 { parts.push("\\r") }
+        else if ch == 9 { parts.push("\\t") }
+        else if ch == 8 { parts.push("\\b") }
+        else if ch == 12 { parts.push("\\f") }
+        else if ch < 32 {
+            parts.push("\\u00")
+            parts.push(std.text.join([hy4c_hex2(ch)], ""))
+        } else {
+            parts.push(std.text.from_utf8_lossy([ch]))
+        }
+    }
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+priv fn hy4c_hex2(c: u8) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    std.text.from_utf8_lossy([digits[(c / 16).to_u64()], digits[(c % 16).to_u64()]])
+}
+
+pub fn Hy4Json.dump(move v: Hy4Json) -> str {
+    if v is .Null { return "null" }
+    if v is .Bool(b) { return if b { "true" } else { "false" } }
+    if v is .Num(text) { return text.clone() }
+    if v is .Str(s) { return hy4c_json_escape(s) }
+    if v is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for it in items {
+            if !parts.is_empty() { parts.push(",") }
+            parts.push(it.clone().dump())
+        }
+        return hy4c_cat(hy4c_cat("[", std.text.join(parts, "")), "]")
+    }
+    if v is .Obj(pairs) {
+        // serde_json's default Map is key-sorted.
+        let order: Vec<u64> = Vec.new()
+        for i in 0..pairs.len() { order.push(i) }
+        order.sort_by({ (a, b) -> Ordering =>
+            if pairs[a].0 < pairs[b].0 { .Less } else if pairs[a].0 > pairs[b].0 { .Greater } else { .Equal } })
+        let parts: Vec<str> = Vec.new()
+        for oi in order {
+            let (k, val) = pairs[oi]
+            if !parts.is_empty() { parts.push(",") }
+            parts.push(hy4c_json_escape(k))
+            parts.push(":")
+            parts.push(val.clone().dump())
+        }
+        return hy4c_cat(hy4c_cat("{", std.text.join(parts, "")), "}")
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// parse_calls
+// ---------------------------------------------------------------------------
+
+pub fn hy4c_valid_tool_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in std.bytes.of_str(name.clone()) {
+        if hy4c_is_ws_byte(c) || c == 60 || c == 62 { return false }
+    }
+    true
+}
+
+// The block scan of parse_with from a start
+// offset: (call block start, call block end,
+// (text before the block trimmed, calls)).
+priv fn hy4c_parse_block(tags: Hy4Tags, text: str, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let rel = hy4c_find_from(text.clone(), tags.calls_tag.clone(), from)?
+    let start = rel
+    let after = text[start + tags.calls_tag.len()..text.len()]
+    let (body, tail) = hy4c_split_once(after.clone(), tags.calls_end_tag.clone())?
+    if !std.text.trim(tail.clone()).is_empty() { return .None }
+    let end = text.len() - tail.len()
+    let calls: Vec<(str, str)> = Vec.new()
+    let rest = body
+    loop {
+        rest = hy4c_trim_start(rest.clone())
+        if rest.is_empty() { break }
+        if !hy4c_starts_with(rest.clone(), tags.call_tag.clone()) { return .None }
+        let stripped = rest[tags.call_tag.len()..rest.len()].clone()
+        let (c, next) = hy4c_split_once(stripped, tags.call_end_tag.clone())?
+        rest = next
+        let at = hy4c_find_from(c.clone(), tags.key_tag.clone(), 0) ?? c.len()
+        let name = std.text.trim(c[0..at].clone())
+        if !hy4c_valid_tool_name(name.clone()) { return .None }
+        let a = c[at..c.len()].clone()
+        let args: Vec<(str, Hy4Json)> = Vec.new()
+        let a_rest = a
+        while !hy4c_trim_start(a_rest.clone()).is_empty() {
+            let t1 = hy4c_trim_start(a_rest.clone())
+            if !hy4c_starts_with(t1.clone(), tags.key_tag.clone()) { return .None }
+            let s1 = t1[tags.key_tag.len()..t1.len()].clone()
+            let (k, x) = hy4c_split_once(s1, tags.key_end_tag.clone())?
+            let t2 = hy4c_trim_start(x)
+            if !hy4c_starts_with(t2.clone(), tags.val_tag.clone()) { return .None }
+            let s2 = t2[tags.val_tag.len()..t2.len()].clone()
+            let (v, x2) = hy4c_split_once(s2, tags.val_end_tag.clone())?
+            a_rest = x2
+            let value = hy4c_json_parse(v.clone()) ?? .Str(v)
+            args.push((k, value))
+        }
+        calls.push((name, Hy4Json.dump(.Obj(args))))
+    }
+    if calls.is_empty() { return .None }
+    .Some((start, end, (std.text.trim(text[from..start].clone()), calls)))
+}
+
+// parse_after_think's control flow with
+// hy4c_parse_block as the parse step.
+pub fn hy4c_parse_calls(tags: Hy4Tags, text: str) -> Option<(str, Vec<(str, str)>)> {
+    let open = tags.think_tag.clone()
+    let close = tags.think_end_tag.clone()
+    let open_match: Option<u64> = if hy4c_starts_with(text.clone(), open.clone()) {
+        .Some(open.len())
+    } else {
+        let trimmed = hy4c_trim_start(text.clone())
+        if hy4c_starts_with(trimmed.clone(), open.clone()) {
+            .Some(text.len() - trimmed.len() + open.len())
+        } else {
+            .None
+        }
+    }
+    if open_match is .Some(after_open) {
+        let close_rel = hy4c_find_from(text.clone(), close.clone(), after_open)?
+        let from = close_rel + close.len()
+        let (_, _, v) = hy4c_parse_block(tags, text.clone(), from)?
+        return .Some(v)
+    }
+    if hy4c_find_from(text.clone(), close.clone(), 0) is .Some(close_pos) {
+        if hy4c_parse_block(tags, text.clone(), 0) is .Some((s, e, v)) {
+            if s < close_pos && close_pos + close.len() <= e { return .Some(v) }
+        }
+        let from = close_pos + close.len()
+        let (_, _, v) = hy4c_parse_block(tags, text.clone(), from)?
+        return .Some(v)
+    }
+    let (_, _, v) = hy4c_parse_block(tags, text.clone(), 0)?
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// The serve/chat pure decisions.
+// ---------------------------------------------------------------------------
+
+// serve's keep: the cached prefix length when the
+// new prompt extends the cached sequence, else 0
+// (after a reset).
+pub fn hy4c_keep(toks: [u32], ids: [u32]) -> u64 {
+    if toks.len() < ids.len() {
+        let extends = true
+        for i in 0..toks.len() {
+            if ids[i] != toks[i] { extends = false }
+        }
+        if extends { return toks.len() }
+    }
+    0
+}
+
+// chat's later-turn text: the end tag, then the
+// fresh render after its first end tag.
+pub fn hy4c_followup(tags: Hy4Tags, rendered: str) -> Option<str> {
+    let (_, rest) = hy4c_split_once(rendered, tags.end_tag.clone())?
+    .Some(hy4c_cat(tags.end_tag.clone(), rest))
+}
+
+// The finish_reason of a served reply.
+pub fn hy4c_finish(has_calls: bool, stopped: bool, hold_stopped: bool) -> str {
+    if has_calls { "tool_calls" } else if stopped || hold_stopped { "stop" } else { "length" }
+}
+
+test "hy4c template and calls" {
+    let user = [hy4c_msg_new("user", "hi")]
+    assert hy4c_render(hy4c_tags_open(), user, [], false, .None) == "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>"
+    let reply = "<think:opensource>plan</think:opensource>ok<tool_calls:opensource><tool_call:opensource>get<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Kyiv</arg_value:opensource><arg_key:opensource>n</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+    let parsed = hy4c_parse_calls(hy4c_tags_open(), reply)
+    if parsed is .Some((text, calls)) {
+        assert text == "ok"
+        assert calls.len() == 1
+        assert calls[0].0 == "get"
+        assert calls[0].1 == "{\"city\":\"Kyiv\",\"n\":3}"
+    } else {
+        assert false
+    }
+}
+
+test "hy4c angel template and tools" {
+    let user = [hy4c_msg_new("user", "literal <think:opensource>")]
+    let prompt = hy4c_render(hy4c_tags_angel(), user, [], true, .None)
+    assert prompt == "<｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜><｜reasoning_mode:6124c78e｜>reasoning_effort:high<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>literal <think:opensource><｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e>"
+    let reply = "ok<tool_calls:6124c78e><tool_call:6124c78e>get<arg_key:6124c78e>n</arg_key:6124c78e><arg_value:6124c78e>3</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>"
+    let parsed = hy4c_parse_calls(hy4c_tags_angel(), reply)
+    if parsed is .Some((text, calls)) {
+        assert text == "ok"
+        assert calls.len() == 1
+        assert calls[0].0 == "get"
+        assert calls[0].1 == "{\"n\":3}"
+    } else {
+        assert false
+    }
+}
+
+test "hy4c render tools and reasoning rules" {
+    // A system message first: tools prompt, then
+    // content, then the mode line, no implicit turn.
+    let sys = hy4c_msg_new("system", "be terse")
+    let user = hy4c_msg_new("user", "hi")
+    let out = hy4c_render(hy4c_tags_open(), [sys, user], ["{\"name\":\"get\"}"], true, .None)
+    assert out.starts_with("<｜hy_start:opensource｜>system<｜hy_middle:opensource｜># Tools\n")
+    assert out.contains("be terse<｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜>")
+    // Reasoning shows only after the last user turn
+    // (or with preserve), and only when thinking.
+    let a1 = Hy4Msg { role: "assistant", content: "one", reasoning: .Some("old"), calls: Vec.new() }
+    let u2 = hy4c_msg_new("user", "again")
+    let a2 = Hy4Msg { role: "assistant", content: "two", reasoning: .Some("new"), calls: Vec.new() }
+    let hist = hy4c_render(hy4c_tags_open(), [a1.clone(), u2.clone(), a2.clone()], [], true, .None)
+    assert hist.contains("<think:opensource></think:opensource>one")
+    assert hist.contains("<think:opensource>new</think:opensource>two")
+    let kept = hy4c_render(hy4c_tags_open(), [a1, u2, a2], [], true, .Some(true))
+    assert kept.contains("<think:opensource>old</think:opensource>one")
+}
+
+test "hy4c json reader and dump" {
+    let v = hy4c_json_parse("{\"b\": [1, 2.5, true, null], \"a\": \"x\\ny\"}") ?? .Null
+    assert v.dump() == "{\"a\":\"x\\ny\",\"b\":[1,2.5,true,null]}"
+    assert (hy4c_json_parse("3") ?? .Null).dump() == "3"
+    assert hy4c_json_parse("Kyiv") is .None
+    assert hy4c_json_parse("{\"a\":}") is .None
+    assert hy4c_json_parse("[1,") is .None
+    if hy4c_json_parse("\"\\u00e9\"") is .Some(.Str(s)) {
+        assert s == "é"
+    } else {
+        assert false
+    }
+}
+
+test "hy4c serve decisions" {
+    assert hy4c_keep([1, 2], [1, 2, 3]) == 2
+    assert hy4c_keep([1, 2], [1, 9, 3]) == 0
+    assert hy4c_keep([1, 2], [1, 2]) == 0
+    assert hy4c_finish(true, false, false) == "tool_calls"
+    assert hy4c_finish(false, true, false) == "stop"
+    assert hy4c_finish(false, false, true) == "stop"
+    assert hy4c_finish(false, false, false) == "length"
+    let tags = hy4c_tags_open()
+    let rendered = hy4c_render(tags, [hy4c_msg_new("user", "hi")], [], false, .None)
+    let f = hy4c_followup(tags, rendered)
+    if f is .Some(s) {
+        assert s.starts_with("<｜hy_end:opensource｜><｜hy_start:opensource｜>user")
+    } else {
+        assert false
+    }
+}
