@@ -47,14 +47,23 @@
 // generate, chat and serve (the interactive / server
 // bodies: tokenizer, model and IO bound), decode_greedy
 // and ctx_limit (they run the forward model of
-// glm/forward.rs, its own row), and the chat template
-// family — chat_prompt, chat_prompt_tools and
-// parse_calls, with the oracle's three chat_tests:
-// they build on src/chat.rs's Msg / Json types and the
-// author's llama.cpp reference JSON files
-// (tools/glm_ref/*.json), and belong with the chat
-// surface; the three tests stay Rust-side (parity gap
-// stated in the spec, as with gemma4's GGUF test).
+// glm/forward.rs, its own row).
+//
+// Phase 21 re-examination: the chat template family
+// this header originally declared — chat_prompt,
+// chat_prompt_tools and parse_calls (glm/mod.rs
+// lines 269-343; there is no src/glm/chat.rs) — is
+// pure over caller-supplied message data and is
+// ported in glm_chat.emerald, including the oracle's
+// parses_calls test verbatim. The other two
+// chat_tests (template_matches_llama,
+// tools_match_llama) stay Rust-side: their expected
+// strings and tool cases are read at compile time
+// from the author's files tools/glm_ref/
+// llama_tok.json and tools/glm_ref/tpl_tools.json
+// via include_str!, and tools_match_llama also
+// builds its request through serve::chat_request;
+// neither dependency exists on the Emerald side.
 
 namespace emeraldstrata
 

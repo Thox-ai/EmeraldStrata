@@ -1,0 +1,582 @@
+// EmeraldStrata — emerald/src/glm_chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of the GLM chat
+// template surface of upstream RustingStrata src/glm/mod.rs
+// (535 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0): chat_prompt,
+// chat_prompt_tools and parse_calls (lines 269-343 of the
+// oracle file). The Phase 20 glm_mod port declared this
+// family unported; this file is the re-examination the
+// Phase 21 brief asked for. The template logic is pure
+// over caller-supplied message data, so it is ported; the
+// parts that genuinely stay Rust-side are named exactly
+// below.
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 21): PURE TEMPLATE SURFACE complete.
+//   - glm_chat_prompt_tools: the GLM-5.3 template in full
+//     — the [gMASK]<sop> head with the Reasoning Effort:
+//     Max system block, the tools header (the tools
+//     themselves arrive as caller-supplied dump texts, the
+//     raon_chat precedent: Json::dump of the function
+//     object has no Blood equivalent), the per-role blocks
+//     (user; assistant with the reasoning split — explicit
+//     reasoning kept, else the content's last <think>
+//     segment before </think>, the answer trimmed — and
+//     its calls rendered with (key, rendered value)
+//     argument pairs, the caller rendering v.as_str() or
+//     v.dump() per value as the oracle does; tool messages
+//     grouped under one <|observation|> per run; every
+//     other role, system included, in the <|system|> form),
+//     and the closing <|assistant|><think> open.
+//   - glm_chat_prompt: the plain (role, content) form over
+//     the same builder, as in the oracle.
+//   - glm_parse_calls: complete — parse_after_think's
+//     exact control flow (open-match, close-span filter,
+//     after-close scan) over the <tool_call> block scanner
+//     with the oracle's hard-fail semantics (any malformed
+//     block fails the whole parse), valid_tool_name, and
+//     the schema-aware argument typing: a value is a JSON
+//     string when the tool's schema calls the property a
+//     string, else the parsed JSON when it parses, else a
+//     string — emitted with Json::tool_args' formatting
+//     (", " / ": " separators, numbers at full precision).
+//     The tool schemas arrive as (name, (property, type)
+//     pairs), the reduction of the oracle's
+//     function/parameters/properties lookup chain.
+//     Declared differences (the raon_chat precedents): a
+//     value that parses as JSON is kept as its source text
+//     where serde would re-emit it normalised (nested
+//     separators and number spellings can differ in edge
+//     cases; the pinned oracle cases print identically),
+//     the hand-rolled JSON validator does not model
+//     serde_json's recursion limit, and the whitespace
+//     tests in the trims are ASCII (the oracle's are
+//     Unicode).
+//
+// Tests: the oracle's parses_calls test is ported
+// VERBATIM — all of its fixtures are inline in the test
+// text. The other two oracle chat tests stay Rust-side
+// for one exact reason: template_matches_llama and
+// tools_match_llama take their expected strings and case
+// data from the author's llama.cpp reference files
+// (tools/glm_ref/llama_tok.json and tpl_tools.json,
+// include_str!'d into the test module), not from the test
+// text; tools_match_llama additionally needs
+// serve::chat_request (the serve surface, unported). The
+// template tests below are the port's own, with
+// expectations derived character-by-character from the
+// template code in src/glm/mod.rs (the definition), the
+// Phase 16/18 fixture rule.
+//
+// NOT PORTED (declared): generate / chat / serve and
+// decode_greedy (in glm_mod's NOT PORTED list; they run
+// the forward model, the tokenizer and IO), and
+// src/chat.rs's Msg/Json types themselves as a shared
+// surface (each family port carries its own reduction;
+// Json::dump's C-%g number formatting is the caller's
+// side of the dump-text boundary, as in raon_chat).
+
+namespace emeraldstrata
+
+@derive(Show)
+pub struct GlmCall {
+    pub name: str,
+    // (key, rendered value) pairs in client order: the
+    // oracle renders v.as_str() when the value is a JSON
+    // string, else v.dump(); the caller supplies the
+    // rendered text (see the header).
+    pub args: Vec<(str, str)>,
+}
+
+@derive(Show)
+pub struct GlmMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<GlmCall>,
+}
+
+pub fn glm_msg_new(role: str, content: str) -> GlmMsg {
+    GlmMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new() }
+}
+
+// One tool's schema reduced to what parse_calls reads:
+// its name and its properties' (key, type) pairs.
+@derive(Show)
+pub struct GlmTool {
+    pub name: str,
+    pub props: Vec<(str, str)>,
+}
+
+priv fn glm_cat(a: str, b: str) -> str { std.text.join([a.clone(), b.clone()], "") }
+
+priv fn glm_is_ws_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+priv fn glm_trim_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && glm_is_ws_byte(b[i]) { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn glm_trim_end(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let j = b.len()
+    while j > 0 && glm_is_ws_byte(b[j - 1]) { j = j - 1 }
+    s[0..j].clone()
+}
+
+priv fn glm_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+priv fn glm_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if glm_find_from(s.clone(), needle.clone(), 0) is .Some(p) {
+        .Some((s[0..p].clone(), s[p + needle.len()..s.len()].clone()))
+    } else { .None }
+}
+
+// The text after the last occurrence of `needle`, or the
+// whole string when it does not occur (rsplit(needle)
+// .next() in the oracle's assistant split).
+priv fn glm_after_last(s: str, needle: str) -> str {
+    let at: Option<u64> = .None
+    let from = 0u64
+    while glm_find_from(s.clone(), needle.clone(), from) is .Some(p) {
+        at = .Some(p)
+        from = p + 1
+    }
+    if at is .Some(p) { s[p + needle.len()..s.len()].clone() } else { s.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// render
+// ---------------------------------------------------------------------------
+
+// The GLM-5.3 chat template with tools (the tools arrive
+// as their function dump texts, in order; see the
+// header), assistant calls and tool messages. Matches
+// llama.cpp /apply-template.
+pub fn glm_chat_prompt_tools(msgs: [GlmMsg], tool_dumps: [str]) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("[gMASK]<sop><|system|>Reasoning Effort: Max")
+    if !tool_dumps.is_empty() {
+        parts.push("<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>")
+        for t in tool_dumps {
+            parts.push("\n")
+            parts.push(t.clone())
+        }
+        parts.push("\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>")
+    }
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == "user" {
+            parts.push("<|user|>")
+            parts.push(m.content.clone())
+        } else if m.role == "assistant" {
+            let r = ""
+            let a = m.content.clone()
+            if m.reasoning is .Some(rr) {
+                r = rr.clone()
+            } else if glm_split_once(m.content.clone(), "</think>") is .Some((r0, a0)) {
+                r = glm_after_last(r0, "<think>")
+                a = a0
+            }
+            parts.push("<|assistant|><think>")
+            parts.push(r.clone())
+            parts.push("</think>")
+            parts.push(std.text.trim(a))
+            for call in m.calls {
+                parts.push("<tool_call>")
+                parts.push(call.name.clone())
+                for kv in call.args {
+                    parts.push("<arg_key>")
+                    parts.push(kv.0.clone())
+                    parts.push("</arg_key><arg_value>")
+                    parts.push(kv.1.clone())
+                    parts.push("</arg_value>")
+                }
+                parts.push("</tool_call>")
+            }
+        } else if m.role == "tool" {
+            if i == 0 || msgs[i - 1].role != "tool" { parts.push("<|observation|>") }
+            parts.push("<tool_response>")
+            parts.push(m.content.clone())
+            parts.push("</tool_response>")
+        } else {
+            parts.push("<|system|>")
+            parts.push(m.content.clone())
+        }
+    }
+    parts.push("<|assistant|><think>")
+    std.text.join(parts, "")
+}
+
+// The template for plain text messages (no tools):
+// (role, content) pairs with role system|user|assistant.
+pub fn glm_chat_prompt(msgs: [(str, str)]) -> str {
+    let ms: Vec<GlmMsg> = Vec.new()
+    for p in msgs { ms.push(glm_msg_new(p.0, p.1)) }
+    glm_chat_prompt_tools(ms.view_of(), [])
+}
+
+// ---------------------------------------------------------------------------
+// JSON value handling for parse_calls (see the header)
+// ---------------------------------------------------------------------------
+
+priv fn glm_json_ws(b: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i = i + 1 }
+    i
+}
+
+priv fn glm_json_hex(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn glm_json_string_end(b: [u8], i0: u64) -> Option<u64> {
+    if i0 >= b.len() || b[i0] != 34 { return .None }
+    let j = i0 + 1
+    while j < b.len() {
+        let c = b[j]
+        if c == 34 { return .Some(j + 1) }
+        if c == 92 {
+            if j + 1 >= b.len() { return .None }
+            let e = b[j + 1]
+            if e == 117 {
+                if j + 5 >= b.len() { return .None }
+                for t in 0..4 { if !glm_json_hex(b[j + 2 + t]) { return .None } }
+                j = j + 6
+            } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                j = j + 2
+            } else { return .None }
+        } else if c < 32 { return .None } else { j = j + 1 }
+    }
+    .None
+}
+
+priv fn glm_json_number_end(b: [u8], i0: u64) -> Option<u64> {
+    let j = i0
+    if j < b.len() && b[j] == 45 { j = j + 1 }
+    if j >= b.len() { return .None }
+    if b[j] == 48 {
+        j = j + 1
+    } else if b[j] >= 49 && b[j] <= 57 {
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    } else { return .None }
+    if j < b.len() && b[j] == 46 {
+        j = j + 1
+        if j >= b.len() || !(b[j] >= 48 && b[j] <= 57) { return .None }
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    }
+    if j < b.len() && (b[j] == 101 || b[j] == 69) {
+        j = j + 1
+        if j < b.len() && (b[j] == 43 || b[j] == 45) { j = j + 1 }
+        if j >= b.len() || !(b[j] >= 48 && b[j] <= 57) { return .None }
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    }
+    .Some(j)
+}
+
+priv fn glm_json_kw_end(b: [u8], i0: u64, word: str) -> Option<u64> {
+    let w = std.bytes.of_str(word)
+    if i0 + w.len() > b.len() { return .None }
+    for t in 0..w.len() { if b[i0 + t] != w[t] { return .None } }
+    .Some(i0 + w.len())
+}
+
+priv fn glm_json_value_end(b: [u8], i0: u64) -> Option<u64> {
+    let i = glm_json_ws(b, i0)
+    if i >= b.len() { return .None }
+    let c = b[i]
+    if c == 123 {
+        let j = glm_json_ws(b, i + 1)
+        if j < b.len() && b[j] == 125 { return .Some(j + 1) }
+        let cur = j
+        let done = false
+        while !done {
+            let se = glm_json_string_end(b, cur)?
+            let j2 = glm_json_ws(b, se)
+            if j2 >= b.len() || b[j2] != 58 { return .None }
+            let ve = glm_json_value_end(b, j2 + 1)?
+            let j3 = glm_json_ws(b, ve)
+            if j3 < b.len() && b[j3] == 44 {
+                cur = glm_json_ws(b, j3 + 1)
+            } else if j3 < b.len() && b[j3] == 125 {
+                return .Some(j3 + 1)
+            } else { return .None }
+        }
+        .None
+    } else if c == 91 {
+        let j = glm_json_ws(b, i + 1)
+        if j < b.len() && b[j] == 93 { return .Some(j + 1) }
+        let cur = j
+        let done = false
+        while !done {
+            let ve = glm_json_value_end(b, cur)?
+            let j3 = glm_json_ws(b, ve)
+            if j3 < b.len() && b[j3] == 44 {
+                cur = glm_json_ws(b, j3 + 1)
+            } else if j3 < b.len() && b[j3] == 93 {
+                return .Some(j3 + 1)
+            } else { return .None }
+        }
+        .None
+    } else if c == 34 {
+        glm_json_string_end(b, i)
+    } else if c == 116 {
+        glm_json_kw_end(b, i, "true")
+    } else if c == 102 {
+        glm_json_kw_end(b, i, "false")
+    } else if c == 110 {
+        glm_json_kw_end(b, i, "null")
+    } else {
+        glm_json_number_end(b, i)
+    }
+}
+
+// Whether the whole text is one JSON value (the oracle's
+// serde_json::from_str success test in parse_calls).
+pub fn glm_json_valid(s: str) -> bool {
+    let b = std.bytes.of_str(s.clone())
+    if glm_json_value_end(b.view_of(), 0) is .Some(e) {
+        glm_json_ws(b.view_of(), e) == b.len()
+    } else { false }
+}
+
+priv fn glm_hex_digit(v: u8) -> str {
+    let digits: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    digits[v.to_u64()].clone()
+}
+
+// serde_json::to_string for a string value: quotes, the
+// short escapes, \u00XX for other control bytes, non-ASCII
+// kept raw (flushed as whole runs of the source text so
+// UTF-8 sequences stay intact).
+pub fn glm_json_quote(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let parts: Vec<str> = Vec.new()
+    parts.push("\"")
+    let run = 0u64
+    for i in 0..b.len() {
+        let c = b[i]
+        let esc = if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else if c == 10 { "\\n" } else if c == 13 { "\\r" } else if c == 9 { "\\t" } else if c == 8 { "\\b" } else if c == 12 { "\\f" } else { "" }
+        if !esc.is_empty() {
+            if i > run { parts.push(s[run..i].clone()) }
+            parts.push(esc)
+            run = i + 1
+        } else if c < 32 {
+            if i > run { parts.push(s[run..i].clone()) }
+            parts.push("\\u00")
+            parts.push(glm_hex_digit(c >> 4))
+            parts.push(glm_hex_digit(c & 15))
+            run = i + 1
+        }
+    }
+    if b.len() > run { parts.push(s[run..b.len()].clone()) }
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+// One argument value as tool_args stores it: a JSON
+// string when the schema says string; else the parsed
+// JSON kept as its source text when it parses, else a
+// JSON string (see the header for the declared
+// differences).
+priv fn glm_arg_render(v: str, is_string: bool) -> str {
+    if is_string { return glm_json_quote(v) }
+    if glm_json_valid(v.clone()) { v.clone() } else { glm_json_quote(v) }
+}
+
+// Json::Obj(args).tool_args(): the object text with
+// ", " and ": " separators, keys in insertion order.
+priv fn glm_tool_args(pairs: [(str, str)]) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("{")
+    for n in 0..pairs.len() {
+        if n > 0 { parts.push(", ") }
+        parts.push(glm_json_quote(pairs[n].0.clone()))
+        parts.push(": ")
+        parts.push(pairs[n].1.clone())
+    }
+    parts.push("}")
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// parse_calls
+// ---------------------------------------------------------------------------
+
+pub fn glm_valid_tool_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b = std.bytes.of_str(name.clone())
+    for c in b {
+        if glm_is_ws_byte(c) || c == 60 || c == 62 { return false }
+    }
+    true
+}
+
+priv fn glm_prop_type(tools: [GlmTool], name: str, key: str) -> str {
+    for t in tools {
+        if t.name == name {
+            for p in t.props {
+                if p.0 == key { return p.1.clone() }
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+// The block scanner of parse_calls' closure: scans
+// <tool_call> blocks from byte offset `from`; returns
+// (first block start, last block end, (text before the
+// first block, trimmed at the end, calls)). Every
+// malformed block fails the whole scan (the oracle's
+// `?`s), as does a scan with no block at all.
+priv fn glm_scan_calls(text: str, tools: [GlmTool], from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let start = glm_find_from(text.clone(), "<tool_call>", from)?
+    let rest = text[start..text.len()].clone()
+    let calls: Vec<(str, str)> = Vec.new()
+    let end = start
+    while !glm_trim_start(rest.clone()).is_empty() {
+        let trimmed = glm_trim_start(rest.clone())
+        if !trimmed.starts_with("<tool_call>") { return .None }
+        let after_open = trimmed[11..trimmed.len()].clone()
+        let (inner, tail) = glm_split_once(after_open, "</tool_call>")?
+        end = text.len() - tail.len()
+        rest = tail
+        let p = if glm_find_from(inner.clone(), "<arg_key>", 0) is .Some(x) { x } else { inner.len() }
+        let name = std.text.trim(inner[0..p].clone())
+        if !glm_valid_tool_name(name.clone()) { return .None }
+        let a = inner[p..inner.len()].clone()
+        let args: Vec<(str, str)> = Vec.new()
+        while a.starts_with("<arg_key>") {
+            let x = a[9..a.len()].clone()
+            let (k, x2) = glm_split_once(x, "</arg_key>")?
+            if !x2.starts_with("<arg_value>") { return .None }
+            let x3 = x2[11..x2.len()].clone()
+            let (v, x4) = glm_split_once(x3, "</arg_value>")?
+            a = x4
+            let is_string = glm_prop_type(tools, name.clone(), k.clone()) == "string"
+            args.push((k, glm_arg_render(v, is_string)))
+        }
+        if !a.is_empty() { return .None }
+        calls.push((name, glm_tool_args(args.view_of())))
+    }
+    if calls.is_empty() { return .None }
+    .Some((start, end, (glm_trim_end(text[0..start].clone()), calls)))
+}
+
+// Tool calls in a reply (after its think block): the text
+// before them and each call's name and JSON arguments.
+// None when there is no call or one is malformed.
+pub fn glm_parse_calls(text: str, tools: [GlmTool]) -> Option<(str, Vec<(str, str)>)> {
+    let trimmed0 = glm_trim_start(text.clone())
+    let open_pos: Option<u64> = if text.starts_with("<think>") {
+        .Some(7)
+    } else if trimmed0.starts_with("<think>") {
+        .Some(text.len() - trimmed0.len() + 7)
+    } else { .None }
+    if open_pos is .Some(pos) {
+        let after = text[pos..text.len()].clone()
+        if glm_find_from(after, "</think>", 0) is .Some(rel) {
+            if glm_scan_calls(text.clone(), tools, pos + rel + 8) is .Some(r) { return .Some(r.2) }
+        }
+        return .None
+    }
+    if glm_find_from(text.clone(), "</think>", 0) is .Some(close_pos) {
+        if glm_scan_calls(text.clone(), tools, 0) is .Some(r) {
+            if r.0 < close_pos && close_pos + 8 <= r.1 { return .Some(r.2) }
+        }
+        if glm_scan_calls(text.clone(), tools, close_pos + 8) is .Some(r2) { return .Some(r2.2) }
+        return .None
+    }
+    if glm_scan_calls(text.clone(), tools, 0) is .Some(r) { return .Some(r.2) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's parses_calls test verbatim (its
+// fixtures are inline), plus the port's own template
+// tests with expectations derived from the template code
+// in src/glm/mod.rs (see the header for why the two
+// llama-reference tests stay Rust-side).
+// ---------------------------------------------------------------------------
+
+priv fn glm_test_tools() -> Vec<GlmTool> {
+    [GlmTool { name: "f", props: [("s", "string"), ("lat", "number")] }]
+}
+
+test "glm parses calls" {
+    let tools = glm_test_tools()
+    let t1 = "<think>a <tool_call> b</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value><arg_key>n</arg_key><arg_value>[1, 2]</arg_value></tool_call>"
+    if glm_parse_calls(t1, tools.view_of()) is .Some(pr) {
+        assert pr.0 == "<think>a <tool_call> b</think>ok"
+        assert pr.1 == [("f", "{\"s\": \"12\", \"n\": [1, 2]}")]
+    } else { assert false }
+    let t2 = "<tool_call>f<arg_key>lat</arg_key><arg_value>37.7749295</arg_value></tool_call>"
+    if glm_parse_calls(t2, tools.view_of()) is .Some(pr2) {
+        // The oracle parses the arguments back and compares
+        // lat as f64; the port's text is the full-precision
+        // form the oracle emits.
+        assert pr2.1 == [("f", "{\"lat\": 37.7749295}")]
+    } else { assert false }
+    assert glm_parse_calls("plain", tools.view_of()) is .None
+    let with_close = "<think>plan</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call>"
+    if glm_parse_calls(with_close, tools.view_of()) is .Some(pr3) {
+        assert pr3 == ("<think>plan</think>ok", [("f", "{\"s\": \"a</think>b\"}")])
+    } else { assert false }
+    assert glm_parse_calls("<think>plan <tool_call>f</tool_call>", tools.view_of()) is .None
+    assert glm_parse_calls("<tool_call></tool_call>", tools.view_of()) is .None
+    let multi = "<tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call><tool_call>g</tool_call>"
+    if glm_parse_calls(multi, tools.view_of()) is .Some(pr4) {
+        assert pr4 == ("", [("f", "{\"s\": \"a</think>b\"}"), ("g", "{}")])
+    } else { assert false }
+    let prompt_tag = "a <tool_call> b</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value></tool_call>"
+    if glm_parse_calls(prompt_tag, tools.view_of()) is .Some(pr5) {
+        assert pr5 == ("a <tool_call> b</think>ok", [("f", "{\"s\": \"12\"}")])
+    } else { assert false }
+}
+
+test "glm template plain messages" {
+    // Expectations derived from the template code (the
+    // oracle's byte-exact forms live in its llama.cpp
+    // reference file; see the header).
+    assert glm_chat_prompt([("user", "Hello")]) == "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hello<|assistant|><think>"
+    let m: Vec<(str, str)> = [("system", "Be brief."), ("user", "Hi"), ("assistant", "Hey"), ("user", "Bye")]
+    assert glm_chat_prompt(m.view_of()) == "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>Be brief.<|user|>Hi<|assistant|><think></think>Hey<|user|>Bye<|assistant|><think>"
+}
+
+test "glm template think splits" {
+    let embedded: Vec<GlmMsg> = [glm_msg_new("assistant", "<think>plan</think>Answer")]
+    assert glm_chat_prompt_tools(embedded.view_of(), []) == "[gMASK]<sop><|system|>Reasoning Effort: Max<|assistant|><think>plan</think>Answer<|assistant|><think>"
+    let explicit = glm_msg_new("assistant", "Done")
+    explicit.reasoning = .Some("deep")
+    assert glm_chat_prompt_tools([explicit], []) == "[gMASK]<sop><|system|>Reasoning Effort: Max<|assistant|><think>deep</think>Done<|assistant|><think>"
+    // The kept reasoning is the segment after the LAST
+    // <think> before </think> (the oracle's rsplit).
+    let double: Vec<GlmMsg> = [glm_msg_new("assistant", "x<think>y</think>z")]
+    assert glm_chat_prompt_tools(double.view_of(), []) == "[gMASK]<sop><|system|>Reasoning Effort: Max<|assistant|><think>y</think>z<|assistant|><think>"
+}
+
+test "glm template tools header" {
+    let msgs: Vec<GlmMsg> = [glm_msg_new("user", "Hi")]
+    let want = "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"f\"}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Hi<|assistant|><think>"
+    assert glm_chat_prompt_tools(msgs.view_of(), ["{\"name\": \"f\"}"]) == want
+}
+
+test "glm template calls and tool grouping" {
+    let call = GlmCall { name: "f", args: [("s", "12")] }
+    let am = glm_msg_new("assistant", "")
+    am.calls.push(call)
+    let msgs: Vec<GlmMsg> = [glm_msg_new("user", "q"), am, glm_msg_new("tool", "r1"), glm_msg_new("tool", "r2"), glm_msg_new("user", "next")]
+    let want = "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>q<|assistant|><think></think><tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value></tool_call><|observation|><tool_response>r1</tool_response><tool_response>r2</tool_response><|user|>next<|assistant|><think>"
+    assert glm_chat_prompt_tools(msgs.view_of(), []) == want
+}
