@@ -1,0 +1,364 @@
+// EmeraldStrata — emerald/src/inkling2_mod.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/inkling2/mod.rs (133 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 12): the family's CONFIG surface is ported
+// completely — the two architecture strings (ARCH / ARCH_RUNS,
+// read from the oracle source: "inkling2_loop" and "inkling2"),
+// is_arch, the full Inkling2Config value, ink_config_from_gguf
+// (both layouts: the loop.* keys of inkling2_loop files and the
+// loop.core_* / num_loops keys of the llama.cpp PR #32695 runs
+// layout, with the run-count derivation of n_layer, the
+// sliding-window pattern length check and its drain of the extra
+// core passes, the per-layer head-count uniformity rule, and
+// every closing validation, with the oracle's error strings), and
+// ink_n_slot (layer runs per token). The oracle module has no
+// Rust tests; the tests below are the port's own, built over
+// in-memory Gguf fixtures in the deepseek_mod port's style, and
+// they cover both layouts, the drain, n_slot, and the rejection
+// paths.
+//
+// Declared differences (honest, not silent):
+//   - anyhow::Result becomes `fails { InkError }` with the
+//     oracle's message text carried in Msg (the config ports'
+//     convention); a missing or mistyped key fails with the key
+//     name, as the oracle's with_context does. Message numbers
+//     are rendered with std.text.show (Blood Show), where the
+//     oracle's Display of an f32 (the qk_clip message) may differ
+//     in trailing-zero style; the numeric checks are exact.
+//   - n_ctx is the trained context_length: crate::ctx_limit's
+//     --ctx global override is a process-global the CLI sets, so
+//     it is ported separately as ink_ctx_limit for the caller to
+//     apply, exactly as deepseek_chat ports ctx_limit's inputs.
+//   - The submodule declarations (chat, dspark, forward) are
+//     family wiring, not values: the ported family modules live
+//     flat in emerald/src. inkling2/chat, inkling2/dspark and
+//     inkling2/forward are NOT PORTED yet (SERVER and
+//     HOST+DEVICE / DEVICE; see the spec's family inventory).
+
+namespace emeraldstrata
+
+pub enum InkError {
+    Msg { msg: str },
+}
+
+// GGUF architecture of the looped text model (llama.cpp naming).
+pub const INK_ARCH: str = "inkling2_loop"
+// The same model in the layout of llama.cpp PR #32695: the keys
+// and the loop tensors have other names, and the per-layer arrays
+// have one entry per layer run.
+pub const INK_ARCH_RUNS: str = "inkling2"
+
+pub fn ink_is_arch(arch: str) -> bool {
+    arch == INK_ARCH || arch == INK_ARCH_RUNS
+}
+
+@derive(Show)
+pub struct Inkling2Config {
+    // Layers in the file. The core layers loop_start..loop_end
+    // run loop_count times.
+    pub n_layer: u64,
+    // Prompt plus reply limit (trained context; see header for
+    // the --ctx global).
+    pub n_ctx: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_expert: u64,
+    pub n_used: u64,
+    pub n_ff_exp: u64,
+    // Logits kept: the vocabulary without the padding rows.
+    pub n_vocab: u64,
+    pub eps: f32,
+    pub n_swa: u64,
+    // Per layer: sliding-window attention.
+    pub swa: Vec<bool>,
+    pub n_conv: u64,
+    pub exp_scale: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    // A layer whose index is a multiple of this starts a new
+    // residual stream.
+    pub block_size: u64,
+    pub softcap: f32,
+    pub n_rel: u64,
+    pub rel_extent: u64,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub loop_start: u64,
+    pub loop_end: u64,
+    pub loop_count: u64,
+    // The model's native context length.
+    pub ctx: u64,
+}
+
+priv fn ink_key(arch: str, s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(arch.clone())
+    parts.push(".")
+    parts.push(s.clone())
+    std.text.join(parts, "")
+}
+
+priv fn ink_u(g: Gguf, arch: str, s: str) -> u64 fails { InkError } {
+    let key = ink_key(arch, s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn ink_f(g: Gguf, arch: str, s: str) -> f32 fails { InkError } {
+    let key = ink_key(arch, s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn ink_arr_u(g: Gguf, arch: str, s: str) -> Vec<u64> fails { InkError } {
+    let key = ink_key(arch, s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<u64> = Vec.new()
+            for x in a {
+                if x.as_u64() is .Some(n) { out.push(n) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+// The file stores the head counts per layer; the forward needs
+// one value for all layers.
+priv fn ink_same(g: Gguf, arch: str, s: str) -> u64 fails { InkError } {
+    let v = ink_arr_u(g, arch, s)?
+    let key = ink_key(arch, s)
+    let parts: Vec<str> = Vec.new()
+    parts.push(key.clone())
+    parts.push(": layers differ")
+    let msg = std.text.join(parts, "")
+    if v.is_empty() { fail .Msg { msg: msg } }
+    for x in v {
+        if x != v[0] { fail .Msg { msg: msg } }
+    }
+    v[0]
+}
+
+// crate::ctx_limit: the --ctx global (0 = unset) wins over the
+// trained context.
+pub fn ink_ctx_limit(global_override: u64, trained: u64) -> u64 {
+    if global_override != 0 { global_override } else { trained }
+}
+
+pub fn ink_config_from_gguf(g: Gguf) -> Inkling2Config fails { InkError } {
+    let arch_meta = if g.meta.lookup("general.architecture") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let runs = arch_meta == INK_ARCH_RUNS
+    let arch = if runs { INK_ARCH_RUNS } else { INK_ARCH }
+    let (loop_start, loop_end, loop_count) = if runs {
+        let ls = ink_u(g, arch, "loop.core_start")?
+        let le = ink_u(g, arch, "loop.core_end")?
+        let lc = if g.meta.lookup(ink_key(arch, "num_loops")) is .Some(v) {
+            if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: "inkling2 files without a looped core are not supported" } }
+        } else { fail .Msg { msg: "inkling2 files without a looped core are not supported" } }
+        (ls, le, lc)
+    } else {
+        (ink_u(g, arch, "loop.start")?, ink_u(g, arch, "loop.end")?, ink_u(g, arch, "loop.count")?)
+    }
+    if !(loop_start < loop_end && loop_count >= 1) { fail .Msg { msg: "bad loop range" } }
+    // `runs`: the file counts layer runs, and the later passes of
+    // the core sit between the core and the rest.
+    let extra = if runs {
+        let span = loop_end - loop_start
+        if loop_count - 1 > std.u64.MAX / span { fail .Msg { msg: "bad loop range" } }
+        (loop_count - 1) * span
+    } else { 0 }
+    let block_count = ink_u(g, arch, "block_count")?
+    if block_count < extra { fail .Msg { msg: "block_count is below the layer runs of the loop" } }
+    let n_layer = block_count - extra
+    let swa_raw = ink_arr_u(g, arch, "attention.sliding_window_pattern")?
+    if swa_raw.len() != n_layer + extra {
+        let parts: Vec<str> = Vec.new()
+        parts.push("sliding_window_pattern: ")
+        parts.push(std.text.show(swa_raw.len()))
+        parts.push(" entries for ")
+        parts.push(std.text.show(n_layer + extra))
+        parts.push(" layers")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    if loop_end > n_layer { fail .Msg { msg: "bad loop range" } }
+    // Drop the extra core passes' entries (drain).
+    let swa: Vec<bool> = Vec.new()
+    for i in 0..swa_raw.len() {
+        if i >= loop_end && i < loop_end + extra { continue }
+        swa.push(swa_raw[i] != 0)
+    }
+    let n_head = ink_same(g, arch, "attention.head_count")?
+    let n_head_kv = ink_same(g, arch, "attention.head_count_kv")?
+    let head_dim = ink_u(g, arch, "attention.key_length")?
+    let n_vocab = try { ink_u(g, arch, "vocab_size_unpadded")? } catch { _ => ink_u(g, arch, "vocab_size")? }
+    let qk_clip = ink_f(g, arch, "attention.qk_clip")?
+    let cfg = Inkling2Config {
+        n_layer: n_layer,
+        n_ctx: ink_u(g, arch, "context_length")?,
+        n_embd: ink_u(g, arch, "embedding_length")?,
+        n_head: n_head,
+        n_head_kv: n_head_kv,
+        head_dim: head_dim,
+        n_expert: ink_u(g, arch, "expert_count")?,
+        n_used: ink_u(g, arch, "expert_used_count")?,
+        n_ff_exp: ink_u(g, arch, "expert_feed_forward_length")?,
+        n_vocab: n_vocab,
+        eps: ink_f(g, arch, "attention.layer_norm_rms_epsilon")?,
+        n_swa: ink_u(g, arch, "attention.sliding_window")?,
+        swa: swa,
+        n_conv: ink_u(g, arch, "shortconv.l_cache")?,
+        exp_scale: ink_f(g, arch, "expert_weights_scale")?,
+        situ_beta: ink_f(g, arch, "activation.situ_beta")?,
+        situ_linear_beta: ink_f(g, arch, "activation.situ_linear_beta")?,
+        block_size: ink_u(g, arch, "attn_res.block_size")?,
+        softcap: ink_f(g, arch, "final_logit_softcapping")?,
+        n_rel: ink_u(g, arch, "attention.relative_length")?,
+        rel_extent: ink_u(g, arch, "attention.relative_extent")?,
+        qk_clip: qk_clip,
+        rel_clip: ink_f(g, arch, "attention.relative_clip")?,
+        log_floor: ink_u(g, arch, "attention.log_scale_floor")?.to_f32(),
+        log_alpha: ink_f(g, arch, "attention.log_scale_alpha")?,
+        loop_start: loop_start,
+        loop_end: loop_end,
+        loop_count: loop_count,
+        ctx: if g.meta.lookup(ink_key(arch, "context_length")) is .Some(v) { v.as_u64() ?? 262144 } else { 262144 },
+    }
+    if cfg.n_head % cfg.n_head_kv != 0 {
+        let parts: Vec<str> = Vec.new()
+        parts.push("head_count ")
+        parts.push(std.text.show(cfg.n_head))
+        parts.push(" is not a multiple of head_count_kv ")
+        parts.push(std.text.show(cfg.n_head_kv))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    if cfg.loop_end > cfg.n_layer { fail .Msg { msg: "bad loop range" } }
+    if !(cfg.n_conv >= 2 && cfg.block_size >= 1 && cfg.rel_extent >= 1 && cfg.n_swa >= 1) { fail .Msg { msg: "bad shortconv, block or window size" } }
+    if ink_u(g, arch, "attention.value_length")? != cfg.head_dim { fail .Msg { msg: "key and value head widths differ" } }
+    if !(cfg.qk_clip > 0.0) {
+        let parts: Vec<str> = Vec.new()
+        parts.push("attention.qk_clip must be positive (got ")
+        parts.push(std.text.show(cfg.qk_clip))
+        parts.push(")")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    let varying = if g.meta.lookup(ink_key(arch, "loop.varying")) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    if varying != 0 { fail .Msg { msg: "loop.varying is not supported" } }
+    cfg
+}
+
+// Layer runs per token: every pass of the core keeps its own
+// attention rows and convolution state.
+pub fn ink_n_slot(c: Inkling2Config) -> u64 {
+    c.n_layer + (c.loop_count - 1) * (c.loop_end - c.loop_start)
+}
+
+// A complete fixture for one layout. `runs` selects the arch and
+// its loop keys; the caller supplies the loop geometry and the
+// sliding-window pattern (one entry per layer run).
+priv fn ink_test_gguf(runs: bool, ls: u64, le: u64, lc: u64, blocks: u64, pattern: [u64], heads: [u64]) -> Gguf {
+    let arch = if runs { INK_ARCH_RUNS } else { INK_ARCH }
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str(arch.clone()))
+    let k = ink_key(arch, "block_count")
+    meta.insert(k, .U64(blocks))
+    if runs {
+        meta.insert(ink_key(arch, "loop.core_start"), .U64(ls))
+        meta.insert(ink_key(arch, "loop.core_end"), .U64(le))
+        meta.insert(ink_key(arch, "num_loops"), .U64(lc))
+    } else {
+        meta.insert(ink_key(arch, "loop.start"), .U64(ls))
+        meta.insert(ink_key(arch, "loop.end"), .U64(le))
+        meta.insert(ink_key(arch, "loop.count"), .U64(lc))
+    }
+    meta.insert(ink_key(arch, "context_length"), .U64(8192))
+    meta.insert(ink_key(arch, "embedding_length"), .U64(64))
+    let hv: Vec<Value> = Vec.new()
+    for n in heads { hv.push(.U64(n)) }
+    meta.insert(ink_key(arch, "attention.head_count"), .Arr(hv))
+    let kv: Vec<Value> = Vec.new()
+    for _ in heads { kv.push(.U64(1)) }
+    meta.insert(ink_key(arch, "attention.head_count_kv"), .Arr(kv))
+    meta.insert(ink_key(arch, "attention.key_length"), .U64(16))
+    meta.insert(ink_key(arch, "attention.value_length"), .U64(16))
+    meta.insert(ink_key(arch, "expert_count"), .U64(4))
+    meta.insert(ink_key(arch, "expert_used_count"), .U64(2))
+    meta.insert(ink_key(arch, "expert_feed_forward_length"), .U64(32))
+    meta.insert(ink_key(arch, "vocab_size_unpadded"), .U64(100))
+    meta.insert(ink_key(arch, "attention.layer_norm_rms_epsilon"), .F32(0.00001))
+    meta.insert(ink_key(arch, "attention.sliding_window"), .U64(128))
+    let pv: Vec<Value> = Vec.new()
+    for n in pattern { pv.push(.U64(n)) }
+    meta.insert(ink_key(arch, "attention.sliding_window_pattern"), .Arr(pv))
+    meta.insert(ink_key(arch, "shortconv.l_cache"), .U64(4))
+    meta.insert(ink_key(arch, "expert_weights_scale"), .F32(1.0))
+    meta.insert(ink_key(arch, "activation.situ_beta"), .F32(0.5))
+    meta.insert(ink_key(arch, "activation.situ_linear_beta"), .F32(0.25))
+    meta.insert(ink_key(arch, "attn_res.block_size"), .U64(2))
+    meta.insert(ink_key(arch, "final_logit_softcapping"), .F32(30.0))
+    meta.insert(ink_key(arch, "attention.relative_length"), .U64(8))
+    meta.insert(ink_key(arch, "attention.relative_extent"), .U64(4))
+    meta.insert(ink_key(arch, "attention.qk_clip"), .F32(10.0))
+    meta.insert(ink_key(arch, "attention.relative_clip"), .F32(5.0))
+    meta.insert(ink_key(arch, "attention.log_scale_floor"), .U64(1))
+    meta.insert(ink_key(arch, "attention.log_scale_alpha"), .F32(0.5))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+test "inkling2 loop layout config" {
+    assert ink_is_arch("inkling2_loop") && ink_is_arch("inkling2") && !ink_is_arch("deepseek41")
+    let g = ink_test_gguf(false, 1, 3, 2, 4, [1, 0, 1, 0], [2, 2, 2, 2])
+    let c = ink_config_from_gguf(g)?
+    assert c.n_layer == 4 && c.loop_start == 1 && c.loop_end == 3 && c.loop_count == 2
+    assert c.n_head == 2 && c.n_head_kv == 1 && c.head_dim == 16 && c.n_vocab == 100
+    assert c.swa == [true, false, true, false]
+    assert c.n_ctx == 8192 && c.ctx == 8192 && c.log_floor == 1.0 && c.qk_clip == 10.0
+    assert ink_n_slot(c) == 6
+    assert ink_ctx_limit(0, 8192) == 8192 && ink_ctx_limit(4096, 8192) == 4096
+}
+
+test "inkling2 runs layout derives layers and drains extra passes" {
+    // block_count counts layer runs: 4 real layers, core 1..3 run
+    // 3 times, so 8 run entries and 4 extra pattern entries.
+    let g = ink_test_gguf(true, 1, 3, 3, 8, [1, 0, 1, 0, 0, 0, 0, 1], [2, 2, 2, 2, 2, 2, 2, 2])
+    let c = ink_config_from_gguf(g)?
+    assert c.n_layer == 4
+    assert c.swa == [true, false, true, true]
+    assert ink_n_slot(c) == 8
+}
+
+test "inkling2 config rejects differing head counts and bad loops" {
+    let g = ink_test_gguf(false, 1, 3, 2, 4, [1, 0, 1, 0], [2, 3, 2, 2])
+    let bad = try { ink_config_from_gguf(g)?; false } catch { _ => true }
+    assert bad
+    let g2 = ink_test_gguf(false, 3, 3, 2, 4, [1, 0, 1, 0], [2, 2, 2, 2])
+    let bad2 = try { ink_config_from_gguf(g2)?; false } catch { _ => true }
+    assert bad2
+}
+
+test "inkling2 config rejects short pattern and runs without loops" {
+    let g = ink_test_gguf(false, 1, 3, 2, 4, [1, 0, 1], [2, 2, 2, 2])
+    let bad = try { ink_config_from_gguf(g)?; false } catch { _ => true }
+    assert bad
+    // A runs-layout file whose pattern counts real layers only is
+    // short by the extra passes and is rejected on length.
+    let g2 = ink_test_gguf(true, 1, 3, 3, 8, [1, 0, 1, 0], [2, 2, 2, 2])
+    let bad2 = try { ink_config_from_gguf(g2)?; false } catch { _ => true }
+    assert bad2
+}
