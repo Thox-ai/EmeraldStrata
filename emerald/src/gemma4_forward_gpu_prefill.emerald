@@ -1,0 +1,318 @@
+// EmeraldStrata — emerald/src/gemma4_forward_gpu_prefill.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gemma4/forward/gpu_prefill.rs (323 lines, v1.9.1, upstream
+// HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 17): the file's PURE ARITHMETIC /
+// GEOMETRY surface is ported completely; the device
+// body is declared at its exact stopping point. The
+// oracle file has no Rust tests; the tests below are
+// the port's own, with expected values derived from
+// the oracle's formulas (traced in the test comments).
+//   - The constants: G4PF_SWA_KEY_STEP (128),
+//     G4PF_ATT_ROWS (32), G4PF_STAGE (16),
+//     G4PF_STAGE_GROUPS (3), G4PF_GEMM_BM (128, the
+//     backend constant the tile math uses);
+//   - g4pf_k_lo (the sliding-window key start of a
+//     chunk: (p0 + 1).saturating_sub(window) rounded
+//     down to a SWA_KEY_STEP multiple) and the two
+//     step values the chunk header derives from it
+//     (g4pf_step_rel, g4pf_step_kv);
+//   - the chunk loop geometry: g4pf_effective_chunk
+//     (chunk.min(scratch).max(1)) and
+//     g4pf_chunk_ranges (the (a, b) token ranges of
+//     GpuG4::prefill);
+//   - the scratch geometry of Pf::new as data:
+//     G4PfSizes with every buffer's element count from
+//     the oracle's formulas (part rows capped at
+//     ATT_ROWS, tiles = 2 * (c * k / GEMM_BM +
+//     max(n_expert, 1)), staging section
+//     STAGE * (gub + db), staging total
+//     max(STAGE_GROUPS * sec, 16)) and g4pf_pf_bytes
+//     (the byte total of Pf::bytes over f32 buffers,
+//     the i32/u64 buffers at their own widths and the
+//     u8 staging);
+//   - the routed-expert grouping of experts():
+//     g4pf_expert_grouping (per-expert counts, the
+//     resident/missed partition in expert order, the
+//     start offsets in resident-then-missed order,
+//     and the xrow / inv slot maps, exactly as the
+//     oracle builds them), g4pf_staged_groups (the
+//     missed experts in STAGE-sized groups, group j
+//     in staging section j % STAGE_GROUPS) and
+//     g4pf_resident_parts (the resident experts split
+//     into ns parts of about equal rows).
+//
+// NOT PORTED (declared, exact stopping point): every
+// Backend call of prefill / prefill_chunk / experts
+// (gemm_dense / rope_pairs / kv_store /
+// attn_prefill_m / attn_decode_gq / router_topk /
+// gemm_grouped / moe_combine_seq, the beside overlap
+// protocol and the staging copies), and Pf's device
+// allocation itself. They stay declared until a GPU
+// host and the Blood FFI story exist. No device
+// execution is claimed.
+
+namespace emeraldstrata
+
+// Rows a sliding-window layer's keys start on: a
+// multiple of this, so the kernel's key tiles stay
+// aligned.
+pub const G4PF_SWA_KEY_STEP: u64 = 128
+// Query rows a full-attention call takes.
+pub const G4PF_ATT_ROWS: u64 = 32
+// Experts staged per group; staging holds
+// STAGE_GROUPS groups.
+pub const G4PF_STAGE: u64 = 16
+pub const G4PF_STAGE_GROUPS: u64 = 3
+// The backend's GEMM tile height (src/backend.rs).
+pub const G4PF_GEMM_BM: u64 = 128
+
+// The first key a sliding-window layer reads for a
+// chunk at p0: the window start rounded down to a
+// SWA_KEY_STEP multiple.
+pub fn g4pf_k_lo(p0: u64, window: u64) -> u64 {
+    let start = if p0 + 1 > window { p0 + 1 - window } else { 0 }
+    start / G4PF_SWA_KEY_STEP * G4PF_SWA_KEY_STEP
+}
+
+// step_rel: the chunk's first position relative to
+// the first key a sliding-window layer reads.
+pub fn g4pf_step_rel(p0: u64, window: u64) -> u64 { p0 - g4pf_k_lo(p0, window) }
+
+// step_kv: the cache row of the chunk's first token
+// in a compacted sliding-window cache.
+pub fn g4pf_step_kv(p0: u64, drop: u64) -> u64 { p0 - drop }
+
+// The chunk a prefill call runs: at most the
+// scratch's, at least 1.
+pub fn g4pf_effective_chunk(chunk: u64, scratch_c: u64) -> u64 {
+    let c = if chunk < scratch_c { chunk } else { scratch_c }
+    if c < 1 { 1 } else { c }
+}
+
+// The (a, b) token ranges of GpuG4::prefill for `nt`
+// tokens in chunks of `c`.
+pub fn g4pf_chunk_ranges(nt: u64, c: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let a = 0u64
+    while a < nt {
+        let b = if a + c < nt { a + c } else { nt }
+        out.push((a, b))
+        a = b
+    }
+    out
+}
+
+// The scratch element counts of Pf::new, as data.
+// Buffer widths: f32 unless noted (ids/ints i32,
+// tiles u64, staging u8).
+@derive(Show)
+pub struct G4PfSizes {
+    // c * n each: x, xn, tmp, tmp2, mlp, m1, m2, rt,
+    // mi, moe (10 buffers).
+    pub cn_buffers: u64,
+    pub cn: u64,
+    // c * nh * hd_max each: q, q2, ao.
+    pub q_buffers: u64,
+    pub q: u64,
+    // c * kvw_max each: k, k2, v, v2.
+    pub k_buffers: u64,
+    pub k: u64,
+    // min(c, ATT_ROWS) * nh * ATT_SPLITS * (hd_max + 2).
+    pub part: u64,
+    // c * nff_max each: g, u.
+    pub g: u64,
+    // c * max(n_expert, 1).
+    pub logits_r: u64,
+    // c * k (i32).
+    pub ids: u64,
+    // c * k: wts.
+    pub wts: u64,
+    // c * k * 2 * nf.
+    pub ge: u64,
+    // c * k * n.
+    pub ye: u64,
+    // i32 pairs: step 2, steps 2c, step_rel 2,
+    // step_kv 2.
+    pub steps: u64,
+    // 2 * c * k (i32).
+    pub ints: u64,
+    // 2 * n_tiles (u64).
+    pub tiles: u64,
+    // STAGE * (gub + db) bytes a section.
+    pub sec: u64,
+    // max(STAGE_GROUPS * sec, 16) bytes.
+    pub staging: u64,
+}
+
+pub fn g4pf_sizes(c: u64, n: u64, nh: u64, hd_max: u64, kvw_max: u64, nff_max: u64, nf0: u64, n_expert: u64, k: u64, gub: u64, db: u64) -> G4PfSizes {
+    let nf = if nf0 < 1 { 1 } else { nf0 }
+    let ne = if n_expert < 1 { 1 } else { n_expert }
+    let part_rows = if c < G4PF_ATT_ROWS { c } else { G4PF_ATT_ROWS }
+    let n_tiles = 2 * (c * k / G4PF_GEMM_BM + ne)
+    let sec = G4PF_STAGE * (gub + db)
+    let staging0 = G4PF_STAGE_GROUPS * sec
+    G4PfSizes {
+        cn_buffers: 10, cn: c * n,
+        q_buffers: 3, q: c * nh * hd_max,
+        k_buffers: 4, k: c * kvw_max,
+        part: part_rows * nh * ATT_SPLITS * (hd_max + 2),
+        g: c * nff_max,
+        logits_r: c * ne,
+        ids: c * k,
+        wts: c * k,
+        ge: c * k * 2 * nf,
+        ye: c * k * n,
+        steps: 2 + 2 * c + 2 + 2,
+        ints: 2 * c * k,
+        tiles: 2 * n_tiles,
+        sec: sec,
+        staging: if staging0 < 16 { 16 } else { staging0 },
+    }
+}
+
+// The byte total of Pf::bytes: f32 buffers at 4
+// bytes, ids/steps/ints (i32) at 4, tiles (u64) at
+// 8, staging (u8) at 1. `g` counts two buffers.
+pub fn g4pf_pf_bytes(s: G4PfSizes) -> u64 {
+    let f32s = s.cn_buffers * s.cn + s.q_buffers * s.q + s.k_buffers * s.k + s.part + 2 * s.g + s.logits_r + s.wts + s.ge + s.ye
+    4 * f32s + 4 * (s.ids + s.steps + s.ints) + 8 * s.tiles + s.staging
+}
+
+// The routed-expert grouping of experts(): `ids` is
+// the t * k router output in token order, `slots`
+// the pool slot of each expert (-1 when missed).
+// Returns (starts, xrow, inv, resident, missed):
+// starts[e] is expert e's first slot in
+// resident-then-missed order; xrow[s] the token of
+// slot s; inv[i] the slot of pick i.
+pub fn g4pf_expert_grouping(ids: [u64], k: u64, n_expert: u64, slots: [i64]) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let cnt: Vec<u64> = Vec.new()
+    for _ in 0..n_expert { cnt.push(0) }
+    for e in ids { cnt[e] = cnt[e] + 1 }
+    let res: Vec<u64> = Vec.new()
+    let missed: Vec<u64> = Vec.new()
+    for e in 0..n_expert {
+        if cnt[e] > 0 {
+            if slots[e] >= 0 { res.push(e) } else { missed.push(e) }
+        }
+    }
+    let starts: Vec<u64> = Vec.new()
+    for _ in 0..n_expert { starts.push(0) }
+    let at = 0u64
+    for e in res { starts[e] = at; at = at + cnt[e] }
+    for e in missed { starts[e] = at; at = at + cnt[e] }
+    let fill: Vec<u64> = Vec.new()
+    for v in starts { fill.push(v) }
+    let xrow: Vec<u64> = Vec.new()
+    let inv: Vec<u64> = Vec.new()
+    for _ in 0..ids.len() { xrow.push(0); inv.push(0) }
+    for i in 0..ids.len() {
+        let e = ids[i]
+        let s = fill[e]
+        xrow[s] = i / k
+        inv[i] = s
+        fill[e] = s + 1
+    }
+    (starts, xrow, inv, res, missed)
+}
+
+// The missed experts in STAGE-sized groups; group j
+// stages in section j % STAGE_GROUPS.
+pub fn g4pf_staged_groups(missed: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.new()
+    let i = 0u64
+    while i < missed.len() {
+        let g: Vec<u64> = Vec.new()
+        let end = if i + G4PF_STAGE < missed.len() { i + G4PF_STAGE } else { missed.len() }
+        for j in i..end { g.push(missed[j]) }
+        out.push(g)
+        i = end
+    }
+    out
+}
+
+pub fn g4pf_group_section(j: u64) -> u64 { j % G4PF_STAGE_GROUPS }
+
+// The resident experts split into `ns` parts of
+// about equal rows: expert e (in order) joins part
+// (rows before it * ns / total), clamped to ns - 1.
+pub fn g4pf_resident_parts(res: [u64], cnt: [u64], ns: u64) -> Vec<Vec<u64>> {
+    let parts: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..ns { parts.push(Vec.new()) }
+    let total0 = 0u64
+    for e in res { total0 = total0 + cnt[e] }
+    let total = if total0 < 1 { 1 } else { total0 }
+    let acc = 0u64
+    for e in res {
+        let p0 = acc * ns / total
+        let p = if p0 < ns - 1 { p0 } else { ns - 1 }
+        parts[p].push(e)
+        acc = acc + cnt[e]
+    }
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the port's own (the oracle file has none),
+// expected values traced from the oracle formulas.
+// ---------------------------------------------------------------------------
+
+test "gemma4 prefill k lo and steps" {
+    // (100 + 1 - 512) saturates to 0.
+    assert g4pf_k_lo(100, 512) == 0
+    // 2000 + 1 - 512 = 1489, rounded down to 1408.
+    assert g4pf_k_lo(2000, 512) == 1408
+    assert g4pf_step_rel(2000, 512) == 592
+    assert g4pf_step_kv(2000, 256) == 1744
+    assert g4pf_effective_chunk(256, 128) == 128 && g4pf_effective_chunk(0, 128) == 1 && g4pf_effective_chunk(64, 128) == 64
+    assert g4pf_chunk_ranges(300, 128) == [(0, 128), (128, 256), (256, 300)]
+    assert g4pf_chunk_ranges(0, 128).is_empty()
+}
+
+test "gemma4 prefill scratch geometry" {
+    // c 256, n 8, nh 2, hd_max 4, kvw 8, nff 16,
+    // nf 4, n_expert 8, k 2, no experts staged.
+    let s = g4pf_sizes(256, 8, 2, 4, 8, 16, 4, 8, 2, 0, 0)
+    assert s.cn == 2048 && s.q == 2048 && s.k == 2048
+    // part: min(256, 32) * 2 * 32 * (4 + 2) = 12288.
+    assert s.part == 12288
+    assert s.g == 4096 && s.logits_r == 2048 && s.ids == 512 && s.ge == 4096 && s.ye == 4096
+    assert s.steps == 518 && s.ints == 1024
+    // tiles: 2 * 2 * (256 * 2 / 128 + 8) = 48.
+    assert s.tiles == 48
+    assert s.sec == 0 && s.staging == 16
+    // f32 elements: 10*2048 + 3*2048 + 4*2048 + 12288
+    // + 2*4096 + 2048 + 512(wts) + 4096 + 4096.
+    let bytes = g4pf_pf_bytes(s)
+    assert bytes == 4 * (20480 + 6144 + 8192 + 12288 + 8192 + 2048 + 512 + 4096 + 4096) + 4 * (512 + 518 + 1024) + 8 * 48 + 16
+    // With experts: sec = 16 * (100 + 50) = 2400,
+    // staging = 7200.
+    let s2 = g4pf_sizes(256, 8, 2, 4, 8, 16, 4, 8, 2, 100, 50)
+    assert s2.sec == 2400 && s2.staging == 7200
+}
+
+test "gemma4 prefill expert grouping" {
+    // ids in token order (k = 2): t0 picks e0, e2;
+    // t1 picks e2, e0. cnt = [2, 0, 2]; e0 resident,
+    // e2 missed. starts: e0 at 0, e2 at 2.
+    // fill walk: i0 e0 -> slot 0 (token 0); i1 e2 ->
+    // slot 2 (token 0); i2 e2 -> slot 3 (token 1);
+    // i3 e0 -> slot 1 (token 1).
+    let (starts, xrow, inv, res, missed) = g4pf_expert_grouping([0, 2, 2, 0], 2, 3, [0, -1, -1])
+    assert starts == [0, 0, 2]
+    assert xrow == [0, 1, 0, 1]
+    assert inv == [0, 2, 3, 1]
+    assert res == [0] && missed == [2]
+    let groups = g4pf_staged_groups(missed.view_of())
+    assert groups.len() == 1 && groups[0] == [2]
+    assert g4pf_group_section(0) == 0 && g4pf_group_section(3) == 0 && g4pf_group_section(4) == 1
+    // Resident split: e0 has 3 rows, e1 has 1, ns 2:
+    // e0 joins part 0 (0 * 2 / 4), e1 part 1
+    // (3 * 2 / 4 = 1).
+    let parts = g4pf_resident_parts([0, 1], [3, 1], 2)
+    assert parts.len() == 2 && parts[0] == [0] && parts[1] == [1]
+}

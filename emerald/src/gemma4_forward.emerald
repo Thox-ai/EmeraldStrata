@@ -1,0 +1,355 @@
+// EmeraldStrata — emerald/src/gemma4_forward.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gemma4/forward.rs (736 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 17): the file's PURE/HOST CORE is
+// ported completely; the model execution bodies are
+// declared at their exact stopping point.
+//   - g4f_gelu (the tanh approximation, oracle formula),
+//     g4f_rope_table / g4f_rope_by (NEOX rope: pairs
+//     (i, i + n_rot/2), theta = pos * base^(-2i/n_rot),
+//     divided by the proportional-rope factor when the
+//     layer has one), with the oracle's
+//     rope_pos0_is_identity test ported verbatim;
+//   - g4f_route complete (softmax over all experts,
+//     top k by probability, ties to the lower index,
+//     weights normalised by the sum clamped below at
+//     6.1035156e-5), with the oracle's
+//     route_normalises_top_k test ported verbatim;
+//   - g4f_attn_core: the attention math of `attn` over
+//     caller-supplied cache rows, scalar form (the
+//     oracle's is the same math in par_chunks): per-head
+//     RMS norm + rope are the caller's supplied rows
+//     here (they ride in already normed/roped, as the
+//     oracle's heads() pass produces them); GQA group
+//     rep = nh / nkv, the sliding-window lo bound
+//     (pos + 1).saturating_sub(window), stable softmax
+//     per head, V accumulation in position order;
+//   - the PLE pure math: g4f_ple_combine (the
+//     ple_inputs slice combine: proj scaled by
+//     1/sqrt(n_embd), RMS-normed with the proj norm,
+//     plus emb * sqrt(n_embd_pl), all times
+//     1/sqrt(2)) and g4f_ple_gate (the ple_layer gate:
+//     gelu(gate row) * per-layer input, elementwise);
+//   - g4f_geglu (the FFN activation gelu(g) * up over
+//     supplied gate/up rows), g4f_router_input (the
+//     router's unweighted RMS norm scaled by
+//     1/sqrt(n_embd) and the learned router scale),
+//     g4f_softcap (the output head's cap * tanh(l/cap)
+//     when cap > 0), g4f_embed_scale (sqrt(n_embd)),
+//     g4f_n_run (the STRATA_G4_LAYERS derivation over a
+//     caller-parsed value) and the layer-loading
+//     presence rules (g4f_k_norm_present,
+//     g4f_attn_k_required).
+//
+// NOT PORTED (declared, exact stopping point):
+// Gemma4Model::new (Mat weight loading from the mapped
+// file), the matvec execution of attn / ffn /
+// ffn_chunk / prefill_chunk / forward_in (deepseek::mat
+// matvecs incl. their GPU forms and the rayon joins),
+// cpu_experts (the cpu_moe integer-dot paths over Mat
+// rows), the resident GPU dispatch (GpuG4::step /
+// prefill — the device bodies of the gpu group, see
+// gemma4_forward_gpu*), the cvec application, and the
+// STRATA_G4_* env reads and trace/dump file IO. The
+// oracle's third test, chunked_prefill_matches_
+// token_by_token, loads real GGUF models from the
+// author's machine and skips without them; it is a
+// model-execution test and is NOT ported (parity gap
+// recorded in the spec). No device execution is
+// claimed.
+
+namespace emeraldstrata
+
+pub fn g4f_gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + std.f32.tanh(0.7978846 * x * (1.0 + 0.044715 * x * x)))
+}
+
+// (sin, cos) of each pair's angle at `pos`: theta =
+// pos * base^(-2i/n_rot), divided by factors[i] when
+// the layer carries proportional-rope factors.
+pub fn g4f_rope_table(pos: u64, n_rot: u64, base: f32, factors: Option<Vec<f32>>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.new()
+    for i in 0..n_rot / 2 {
+        let theta = pos.to_f32() * std.f32.pow(base, -2.0 * i.to_f32() / n_rot.to_f32())
+        let th = if factors is .Some(f) { theta / f[i] } else { theta }
+        let (s, c) = std.f32.sin_cos(th)
+        out.push((s, c))
+    }
+    out
+}
+
+// NEOX rope in place over one head row: pairs
+// (i, i + table.len()). Mutates through the borrow,
+// as the oracle's &mut slice does.
+pub fn g4f_rope_by(mut x: Vec<f32>, table: [(f32, f32)]) {
+    let h = table.len()
+    for i in 0..h {
+        let (s, c) = table[i]
+        let (a, b) = (x[i], x[i + h])
+        x[i] = a * c - b * s
+        x[i + h] = a * s + b * c
+    }
+}
+
+// softmax over all experts, top `k` by probability
+// (ties to the lower index), weights = their probs
+// normalised by the sum (clamped like ggml).
+pub fn g4f_route(logits: [f32], k: u64) -> Vec<(u64, f32)> {
+    let mx = std.f32.NEG_INFINITY
+    for l in logits { if l > mx { mx = l } }
+    let p: Vec<f32> = Vec.new()
+    let s = 0.0f32
+    for l in logits { let e = std.f32.exp(l - mx); p.push(e); s = s + e }
+    for i in 0..p.len() { p[i] = p[i] / s }
+    // Selection in the oracle's sort order: descending
+    // probability, ties to the lower index.
+    let used: Vec<bool> = Vec.new()
+    for _ in 0..p.len() { used.push(false) }
+    let idx: Vec<u64> = Vec.new()
+    for _ in 0..k {
+        let best = std.u64.MAX
+        for i in 0..p.len() {
+            if used[i] { continue }
+            if best == std.u64.MAX || p[i] > p[best] { best = i }
+        }
+        if best == std.u64.MAX { break }
+        used[best] = true
+        idx.push(best)
+    }
+    let sum0 = 0.0f32
+    for i in idx { sum0 = sum0 + p[i] }
+    let sum = if sum0 > 6.1035156e-5 { sum0 } else { 6.1035156e-5 }
+    let out: Vec<(u64, f32)> = Vec.new()
+    for i in idx { out.push((i, p[i] / sum)) }
+    out
+}
+
+// The sliding-window lower bound of the keys a query
+// at `pos` reads; 0 for a full-attention layer.
+pub fn g4f_attn_lo(pos: u64, swa: bool, window: u64) -> u64 {
+    if swa { if pos + 1 > window { pos + 1 - window } else { 0 } } else { 0 }
+}
+
+priv fn g4f_dot(a: [f32], a0: u64, b: [f32], b0: u64, n: u64) -> f32 {
+    let s = 0.0f32
+    for j in 0..n { s = s + a[a0 + j] * b[b0 + j] }
+    s
+}
+
+// The attention core of `attn` for `nt` tokens at
+// positions p0.. over supplied cache rows: `q` is
+// nt * nh * hd (already normed and roped), `ck`/`cv`
+// are the source layer's cache rows in position order
+// ((pos * nkv + kvh) * hd a head row). Returns
+// nt * nh * hd, before the output projection.
+pub fn g4f_attn_core(q: [f32], ck: [f32], cv: [f32], p0: u64, nt: u64, nh: u64, nkv: u64, hd: u64, swa: bool, window: u64) -> Vec<f32> {
+    let rep = nh / nkv
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..nt * nh * hd { out.push(0.0) }
+    for t in 0..nt {
+        let pos = p0 + t
+        let lo = g4f_attn_lo(pos, swa, window)
+        let np = pos + 1 - lo
+        for kvh in 0..nkv {
+            // scores of this key head's `rep` query heads
+            let sc: Vec<f32> = Vec.new()
+            for _ in 0..rep * np { sc.push(0.0) }
+            for i in 0..np {
+                let koff = (lo + i) * nkv * hd + kvh * hd
+                for r in 0..rep {
+                    let qoff = t * nh * hd + (kvh * rep + r) * hd
+                    sc[r * np + i] = g4f_dot(q, qoff, ck, koff, hd)
+                }
+            }
+            for r in 0..rep {
+                let mx = std.f32.NEG_INFINITY
+                for i in 0..np { if sc[r * np + i] > mx { mx = sc[r * np + i] } }
+                let sum = 0.0f32
+                for i in 0..np { sc[r * np + i] = std.f32.exp(sc[r * np + i] - mx); sum = sum + sc[r * np + i] }
+                for i in 0..np { sc[r * np + i] = sc[r * np + i] / sum }
+                let ooff = t * nh * hd + (kvh * rep + r) * hd
+                for i in 0..np {
+                    let voff = (lo + i) * nkv * hd + kvh * hd
+                    let w = sc[r * np + i]
+                    for j in 0..hd { out[ooff + j] = out[ooff + j] + w * cv[voff + j] }
+                }
+            }
+        }
+    }
+    out
+}
+
+// One per-layer-embedding slice combine of
+// ple_inputs: (rms_norm_w(proj * 1/sqrt(n_embd)) +
+// emb * sqrt(n_embd_pl)) * 1/sqrt(2), per element.
+pub fn g4f_ple_combine(proj: [f32], emb: [f32], norm_w: [f32], n_embd: u64, eps: f32) -> Vec<f32> {
+    let npl = proj.len()
+    let ps = 1.0 / std.f32.sqrt(n_embd.to_f32())
+    let es = std.f32.sqrt(npl.to_f32())
+    let sc: Vec<f32> = Vec.new()
+    for v in proj { sc.push(v * ps) }
+    let nr = ds_rms_norm_w(sc.view_of(), norm_w, eps)
+    let c = 1.0 / std.f32.sqrt(2.0)
+    let out: Vec<f32> = Vec.new()
+    for j in 0..npl { out.push((nr[j] + emb[j] * es) * c) }
+    out
+}
+
+// The ple_layer gate over supplied rows:
+// gelu(gate row) * per-layer input, elementwise.
+pub fn g4f_ple_gate(gate_row: [f32], inp: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for j in 0..gate_row.len() { out.push(g4f_gelu(gate_row[j]) * inp[j]) }
+    out
+}
+
+// The FFN activation over a [gate; up] row pair.
+pub fn g4f_geglu(gu: [f32], w: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for j in 0..w { out.push(g4f_gelu(gu[j]) * gu[w + j]) }
+    out
+}
+
+// The router input of `ffn`: the unweighted RMS norm
+// of x scaled by 1/sqrt(n_embd) and the router scale.
+pub fn g4f_router_input(x: [f32], router_scale: [f32], eps: f32) -> Vec<f32> {
+    let t = ds_rms_norm(x, eps)
+    let s = 1.0 / std.f32.sqrt(x.len().to_f32())
+    let out: Vec<f32> = Vec.new()
+    for j in 0..t.len() { out.push(t[j] * s * router_scale[j]) }
+    out
+}
+
+// The output head's logit softcap, in place, applied
+// only when cap > 0.
+pub fn g4f_softcap(mut logits: Vec<f32>, cap: f32) {
+    if cap > 0.0 {
+        for i in 0..logits.len() { logits[i] = cap * std.f32.tanh(logits[i] / cap) }
+    }
+}
+
+// The input row scale of `embed`: sqrt(n_embd).
+pub fn g4f_embed_scale(n_embd: u64) -> f32 { std.f32.sqrt(n_embd.to_f32()) }
+
+// Layers a token runs through: the caller-parsed
+// STRATA_G4_LAYERS value or all, clamped to n_layer.
+pub fn g4f_n_run(env_layers: Option<u64>, n_layer: u64) -> u64 {
+    let v = if env_layers is .Some(n) { n } else { n_layer }
+    if v < n_layer { v } else { n_layer }
+}
+
+// The layer-loading presence rules of
+// Gemma4Model::new: the K norm vector is loaded only
+// before the shared-KV layers, and a layer at or
+// after kv_from needs no attn_k tensor of its own.
+pub fn g4f_k_norm_present(il: u64, kv_from: u64) -> bool { il < kv_from }
+pub fn g4f_attn_k_required(il: u64, kv_from: u64, has_attn_k: bool) -> bool {
+    il >= kv_from || has_attn_k
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle file's two portable tests ported
+// verbatim, plus the port's own tests over the pure
+// helpers (expected values derived from the oracle
+// definitions, not hand-computed decimals). The
+// oracle's chunked_prefill test needs real model
+// files and is not ported (see the header).
+// ---------------------------------------------------------------------------
+
+test "gemma4 forward route normalises top k" {
+    let r = g4f_route([0.0, 2.0, 1.0, 2.0], 2)
+    assert r.len() == 2 && r[0].0 == 1 && r[1].0 == 3
+    let s = r[0].1 + r[1].1
+    assert std.f32.abs(s - 1.0) < 0.000001
+}
+
+test "gemma4 forward rope pos0 is identity" {
+    let x: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    g4f_rope_by(mut x, g4f_rope_table(0, 4, 10000.0, .None).view_of())
+    assert x == [1.0, 2.0, 3.0, 4.0]
+}
+
+test "gemma4 forward rope table factors" {
+    // theta0 = 1 * 10000^0 / 2 = 0.5; theta1 =
+    // 10000^(-1/2) / 4.
+    let t = g4f_rope_table(1, 4, 10000.0, .Some([2.0, 4.0]))
+    assert std.f32.abs(t[0].0 - std.f32.sin(0.5)) < 0.000001 && std.f32.abs(t[0].1 - std.f32.cos(0.5)) < 0.000001
+    let th1 = std.f32.pow(10000.0, -0.5) / 4.0
+    assert std.f32.abs(t[1].0 - std.f32.sin(th1)) < 0.000001 && std.f32.abs(t[1].1 - std.f32.cos(th1)) < 0.000001
+    // Without factors the second pair turns by the
+    // plain power.
+    let t2 = g4f_rope_table(2, 4, 10000.0, .None)
+    let th = 2.0 * std.f32.pow(10000.0, -0.5)
+    assert std.f32.abs(t2[1].0 - std.f32.sin(th)) < 0.000001
+}
+
+test "gemma4 forward gelu shape" {
+    assert g4f_gelu(0.0) == 0.0
+    assert g4f_gelu(1.0) > 0.83 && g4f_gelu(1.0) < 0.85
+    assert g4f_gelu(10.0) > 9.99 && g4f_gelu(-10.0) < 0.001 && g4f_gelu(-10.0) > -0.001
+    let gu = g4f_geglu([0.0, 1.0, 2.0, 3.0], 2)
+    assert gu[0] == 0.0 && std.f32.abs(gu[1] - g4f_gelu(1.0) * 3.0) < 0.000001
+}
+
+test "gemma4 forward attn core single key" {
+    // One cached position: softmax is 1, every head
+    // reads the V row.
+    let q: Vec<f32> = [1.0, 0.0, 0.0, 1.0]
+    let ck: Vec<f32> = [1.0, 0.0]
+    let cv: Vec<f32> = [3.0, 4.0]
+    let o = g4f_attn_core(q.view_of(), ck.view_of(), cv.view_of(), 0, 1, 2, 1, 2, false, 0)
+    assert o == [3.0, 4.0, 3.0, 4.0]
+}
+
+test "gemma4 forward attn core window" {
+    assert g4f_attn_lo(3, true, 2) == 2 && g4f_attn_lo(3, false, 2) == 0 && g4f_attn_lo(0, true, 512) == 0
+    // hd 1, one head: positions 0..3 cached, query at
+    // pos 3 with window 2 reads only positions 2, 3.
+    let q: Vec<f32> = [1.0]
+    let ck: Vec<f32> = [100.0, 100.0, 1.0, 2.0]
+    let cv: Vec<f32> = [10.0, 20.0, 30.0, 40.0]
+    let o = g4f_attn_core(q.view_of(), ck.view_of(), cv.view_of(), 3, 1, 1, 1, 1, true, 2)
+    let e1 = std.f32.exp(1.0)
+    let e2 = std.f32.exp(2.0)
+    let want = (e1 * 30.0 + e2 * 40.0) / (e1 + e2)
+    assert std.f32.abs(o[0] - want) < 0.00001
+    // Full attention reads all four.
+    let o2 = g4f_attn_core(q.view_of(), ck.view_of(), cv.view_of(), 3, 1, 1, 1, 1, false, 0)
+    assert o2[0] > 10.0 && o2[0] < 20.0 + 0.00001
+}
+
+test "gemma4 forward ple and router math" {
+    let z: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let ones: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    let c = g4f_ple_combine(z.view_of(), z.view_of(), ones.view_of(), 16, 0.000001)
+    assert c == [0.0, 0.0, 0.0, 0.0]
+    // emb-only: (0 + e * sqrt(4)) / sqrt(2) = e * sqrt(2).
+    let e: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let c2 = g4f_ple_combine(z.view_of(), e.view_of(), ones.view_of(), 16, 0.000001)
+    assert std.f32.abs(c2[1] - 2.0 * std.f32.sqrt(2.0)) < 0.00001
+    let g = g4f_ple_gate([0.0, 1.0], [5.0, 2.0])
+    assert g[0] == 0.0 && std.f32.abs(g[1] - g4f_gelu(1.0) * 2.0) < 0.000001
+    // Router input of a constant row: rms_norm gives
+    // sign * 1 (eps negligible), scaled by 1/sqrt(4).
+    let ri = g4f_router_input([2.0, 2.0, 2.0, 2.0], ones.view_of(), 0.000001)
+    assert std.f32.abs(ri[0] - 0.5) < 0.001
+    assert g4f_embed_scale(16) == 4.0
+    assert g4f_n_run(.None, 30) == 30 && g4f_n_run(.Some(5), 30) == 5 && g4f_n_run(.Some(99), 30) == 30
+    assert g4f_k_norm_present(1, 4) && !g4f_k_norm_present(4, 4)
+    assert g4f_attn_k_required(4, 4, false) && !g4f_attn_k_required(2, 4, false) && g4f_attn_k_required(2, 4, true)
+}
+
+test "gemma4 forward softcap" {
+    let l: Vec<f32> = [30.0, -30.0, 0.0]
+    g4f_softcap(mut l, 30.0)
+    assert std.f32.abs(l[0] - 30.0 * std.f32.tanh(1.0)) < 0.001
+    assert std.f32.abs(l[1] + 30.0 * std.f32.tanh(1.0)) < 0.001
+    assert l[2] == 0.0
+    let l2: Vec<f32> = [5.0]
+    g4f_softcap(mut l2, 0.0)
+    assert l2 == [5.0]
+}

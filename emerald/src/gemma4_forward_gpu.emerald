@@ -1,0 +1,266 @@
+// EmeraldStrata — emerald/src/gemma4_forward_gpu.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gemma4/forward/gpu.rs (589 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 17): the file's CAPABILITY /
+// DISPATCH surface is ported as data + pure functions,
+// per the cuda_caps / vulkan_caps pattern; the device
+// bodies are declared at their exact stopping point.
+//   - The sliding-window cache planner complete:
+//     G4_GPU_SWA_DROP_STEP (= SWA_KEY_STEP of the
+//     prefill file), g4gpu_swa_cap_for and
+//     g4gpu_swa_plan with the oracle's two error
+//     strings, and g4gpu_swa_shift_pieces (the copy
+//     plan of swa_shift: pieces of d rows from the
+//     front, as (src, dst, bytes) triples over a
+//     supplied row size). The oracle's
+//     swa_plan_keeps_the_window_of_the_first_query
+//     test is ported verbatim in substance, incl. its
+//     long-run simulation over chunks and its exact
+//     cap / plan values;
+//   - the oracle's kv_row_bytes_divide_the_cache test
+//     ported against the cuda_caps port's
+//     cu_kv_mode_words / cu_kv_turbo (the same
+//     cross-check the oracle runs against
+//     crate::cuda);
+//   - GpuG4::open's pure gates as data:
+//     g4gpu_resident_reject (the env conflict, the
+//     32-experts cap, the E-model exclusion, the
+//     rope_freqs length, in oracle order, with the
+//     oracle's message texts), g4gpu_rope_rot /
+//     g4gpu_rope_proportional (the proportional-rope
+//     property: leading 1.0 factors, then all >=
+//     1e20), g4gpu_ctx (the 4096 cap when no global
+//     --ctx is set), g4gpu_vram_margin (the 3 GiB
+//     default), g4gpu_expert_half (the gate_up data
+//     split of G4Experts::expert: [gate; up] halves of
+//     nf rows each), g4gpu_host_combine (G4Host::one's
+//     weighted sum over supplied expert rows) and
+//     g4gpu_adapt_due (the adapt cadence over the
+//     oracle's env defaults 8 / 64, parsed by the
+//     caller).
+//
+// NOT PORTED (declared, exact stopping point): every
+// Backend call — GpuG4::open's uploads and slot pool,
+// run's per-layer op chain (rms_norm / gemv /
+// rope_pairs / kv_store / attn_decode_gq / geglu /
+// moe_route / moe_gemv / moe_combine on device
+// buffers), step's worker mailbox protocol and retry
+// loop, the Drop profile save, and the env reads
+// themselves. They stay declared until a GPU host and
+// the Blood FFI story exist. No device execution is
+// claimed.
+
+namespace emeraldstrata
+
+// Rows a sliding-window cache is compacted in, so
+// every row's position keeps its alignment
+// (= SWA_KEY_STEP of gpu_prefill).
+pub const G4_GPU_SWA_DROP_STEP: u64 = 128
+
+// Rows a sliding-window layer's cache holds: the
+// window, the largest prefill chunk and one drop step
+// of slack, rounded to the drop step, and never more
+// than the context.
+pub fn g4gpu_swa_cap_for(window: u64, chunk_max: u64, ctx: u64) -> u64 {
+    let x = window + chunk_max + G4_GPU_SWA_DROP_STEP
+    let rounded = (x + G4_GPU_SWA_DROP_STEP - 1) / G4_GPU_SWA_DROP_STEP * G4_GPU_SWA_DROP_STEP
+    if rounded < ctx { rounded } else { ctx }
+}
+
+// The number of leading positions to discard for a
+// forward of `t` tokens at `p0`: `drop` when they all
+// fit in `cap` rows, else the front rounded up to
+// SWA_DROP_STEP. Fails when the rows needed would
+// pass the window of the forward's first query.
+pub fn g4gpu_swa_plan(drop: u64, p0: u64, t: u64, cap: u64, window: u64) -> u64 fails { Gemma4Error } {
+    if p0 < drop {
+        fail .Msg { msg: "SWA cache: position ${std.text.show(p0)} is before the ${std.text.show(drop)} dropped rows" }
+    }
+    if p0 + t - drop <= cap { return drop }
+    let to = (p0 + t - cap + G4_GPU_SWA_DROP_STEP - 1) / G4_GPU_SWA_DROP_STEP * G4_GPU_SWA_DROP_STEP
+    let k_lo = if p0 + 1 > window { p0 + 1 - window } else { 0 }
+    if to > k_lo {
+        fail .Msg { msg: "SWA cache: no room for positions up to ${std.text.show(p0 + t)} (cap ${std.text.show(cap)}, window ${std.text.show(window)}, drop ${std.text.show(drop)}, would drop ${std.text.show(to)})" }
+    }
+    to
+}
+
+// The copy plan of swa_shift over a buffer of rows of
+// `row` bytes: move the first `used` rows down by `d`
+// rows in pieces of `d` rows from the front, as
+// (src byte, dst byte, byte count) triples.
+pub fn g4gpu_swa_shift_pieces(row: u64, d: u64, used: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = Vec.new()
+    let i = d
+    while i < used {
+        let n = if d < used - i { d } else { used - i }
+        out.push((i * row, (i - d) * row, n * row))
+        i = i + n
+    }
+    out
+}
+
+// Leading rope factors equal to 1.0 (the pairs that
+// turn); the rest are so large they are the identity.
+pub fn g4gpu_rope_rot(freqs: [f32]) -> u64 {
+    let n = 0u64
+    for f in freqs { if f == 1.0 { n = n + 1 } else { break } }
+    n
+}
+
+pub fn g4gpu_rope_proportional(freqs: [f32]) -> bool {
+    let rot = g4gpu_rope_rot(freqs)
+    for i in rot..freqs.len() { if freqs[i] < 1e20 { return false } }
+    true
+}
+
+// GpuG4::open's pure rejection gates, in oracle
+// order, over supplied values (the env reads and the
+// cvec check are the caller's): Some(message) when
+// the resident path refuses, None when it may open.
+// `ctx_global` is crate::CTX (0 = unset).
+pub fn g4gpu_resident_reject(cpu_set: bool, n_used: u64, n_embd_pl: u64, kv_from: u64, n_layer: u64, rope_freqs: [f32], hd_full: u64) -> Option<str> {
+    if cpu_set { return .Some("STRATA_G4_RESIDENT and STRATA_G4_CPU are both set") }
+    if n_used > 32 { return .Some("STRATA_G4_RESIDENT: ${std.text.show(n_used)} experts per token, at most 32 supported") }
+    if !(n_embd_pl == 0 && kv_from == n_layer) { return .Some("STRATA_G4_RESIDENT: the E models (PLE, shared K/V) are not supported") }
+    if rope_freqs.len() != hd_full / 2 {
+        return .Some("rope_freqs has ${std.text.show(rope_freqs.len())} entries for head size ${std.text.show(hd_full)}")
+    }
+    if !g4gpu_rope_proportional(rope_freqs) { return .Some("rope_freqs is not 1 up to a pair and huge after it") }
+    .None
+}
+
+// The resident context: `--ctx` when a global value
+// is set, else the load's ctx capped at 4096.
+pub fn g4gpu_ctx(ctx_global: u64, ctx: u64) -> u64 {
+    if ctx_global != 0 { ctx } else if ctx < 4096 { ctx } else { 4096 }
+}
+
+// The VRAM margin: dev_margin, or 3 GiB when unset.
+pub fn g4gpu_vram_margin(dev_margin: u64) -> u64 {
+    if dev_margin == 0 { 3221225472 } else { dev_margin }
+}
+
+// The gate_up data split of G4Experts::expert: the
+// byte offset where the up half starts (half the
+// data), each half holding nf rows.
+pub fn g4gpu_expert_half(data_len: u64) -> u64 { data_len / 2 }
+
+// G4Host::one's combine over supplied rows: each
+// missed expert's down row scaled by its routed
+// weight and its down_scale, summed.
+pub fn g4gpu_host_combine(rows: [Vec<f32>], sel: [(u64, f32)], down_scale: [f32]) -> Vec<f32> {
+    let n = if rows.is_empty() { 0 } else { rows[0].len() }
+    let y: Vec<f32> = Vec.new()
+    for _ in 0..n { y.push(0.0) }
+    for s in 0..sel.len() {
+        let (e, w) = sel[s]
+        let sc = w * down_scale[e]
+        for j in 0..n { y[j] = y[j] + sc * rows[s][j] }
+    }
+    y
+}
+
+// The adapt cadence: swaps run between tokens when
+// tokens % adapt_every == 0 (env defaults 8 and 64,
+// adapt_every at least 1, parsed by the caller).
+pub fn g4gpu_adapt_due(tokens: u64, adapt_every: u64) -> bool {
+    let every = if adapt_every < 1 { 1 } else { adapt_every }
+    tokens % every == 0
+}
+pub const G4_GPU_ADAPT_EVERY_DEFAULT: u64 = 8
+pub const G4_GPU_ADAPT_SWAPS_DEFAULT: u64 = 64
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle file's two tests ported (the
+// swa_plan simulation verbatim in substance; the
+// kv-row test against the cuda_caps port), plus the
+// port's own gate tests.
+// ---------------------------------------------------------------------------
+
+test "gemma4 gpu swa plan keeps window of first query" {
+    let cases: Vec<(u64, u64, u64)> = [(1024, 256, 4096), (1024, 512, 16384), (1024, 1, 2048), (512, 256, 512)]
+    for case in cases {
+        let (window, chunk0, ctx) = case
+        let chunk = if chunk0 < ctx { chunk0 } else { ctx }
+        let cap = g4gpu_swa_cap_for(window, chunk, ctx)
+        assert cap >= window + chunk || cap == ctx
+        assert cap % G4_GPU_SWA_DROP_STEP == 0
+        let drop = 0u64
+        let p0 = 0u64
+        let last_shift: Option<u64> = .None
+        while p0 + chunk <= ctx {
+            if p0 == 0 { drop = 0 }
+            let t = if chunk < ctx - p0 { chunk } else { ctx - p0 }
+            let next = g4gpu_swa_plan(drop, p0, t, cap, window)?
+            if next != drop {
+                assert next % G4_GPU_SWA_DROP_STEP == 0 && next > drop
+                let k_lo = if p0 + 1 > window { p0 + 1 - window } else { 0 }
+                assert next <= k_lo
+                if last_shift is .Some(prev) { assert p0 - prev >= G4_GPU_SWA_DROP_STEP }
+                last_shift = .Some(p0)
+            }
+            drop = next
+            assert p0 + t - drop <= cap
+            p0 = p0 + t
+        }
+        let bad = try { g4gpu_swa_plan(0, 0, cap + 1, cap, window)?; false } catch { _ => true }
+        assert bad
+    }
+    assert g4gpu_swa_cap_for(1024, 256, 4096) == 1408
+    assert g4gpu_swa_cap_for(1024, 256, 1024) == 1024
+    assert g4gpu_swa_plan(0, 100, 1, 1408, 1024)? == 0
+    let bad2 = try { g4gpu_swa_plan(0, 0, 1409, 1408, 1024)?; false } catch { _ => true }
+    assert bad2
+    assert g4gpu_swa_plan(0, 1500, 1, 1408, 1024)? == 128
+}
+
+test "gemma4 gpu kv row bytes divide the cache" {
+    for mode in [0u32, 1, 2, 3, 4, 5, 6, 7] {
+        if cu_kv_turbo(mode) { continue }
+        for pair in [(8u64, 256u64), (2, 512), (4, 128)] {
+            let (nkv, hd) = pair
+            let rows = 1408u64
+            let words = cu_kv_mode_words(mode, rows * nkv * hd, hd)
+            let per_row = cu_kv_mode_words(mode, nkv * hd, hd)
+            assert words == rows * per_row
+        }
+    }
+}
+
+test "gemma4 gpu swa shift pieces" {
+    // d = 128 rows of 8 bytes, 300 used: pieces of
+    // 128 then 44 rows from the front.
+    let p = g4gpu_swa_shift_pieces(8, 128, 300)
+    assert p.len() == 2
+    assert p[0] == (1024, 0, 1024) && p[1] == (2048, 1024, 352)
+    assert g4gpu_swa_shift_pieces(8, 128, 128).is_empty()
+}
+
+test "gemma4 gpu open gates" {
+    let freqs: Vec<f32> = [1.0, 1.0, 1e30, 1e30]
+    assert g4gpu_rope_rot(freqs.view_of()) == 2 && g4gpu_rope_proportional(freqs.view_of())
+    assert !g4gpu_rope_proportional([1.0, 5.0, 1e30])
+    assert g4gpu_resident_reject(false, 8, 0, 30, 30, freqs.view_of(), 8) is .None
+    assert g4gpu_resident_reject(true, 8, 0, 30, 30, freqs.view_of(), 8) is .Some("STRATA_G4_RESIDENT and STRATA_G4_CPU are both set")
+    assert g4gpu_resident_reject(false, 33, 0, 30, 30, freqs.view_of(), 8) is .Some("STRATA_G4_RESIDENT: 33 experts per token, at most 32 supported")
+    assert g4gpu_resident_reject(false, 8, 256, 30, 30, freqs.view_of(), 8) is .Some("STRATA_G4_RESIDENT: the E models (PLE, shared K/V) are not supported")
+    assert g4gpu_resident_reject(false, 8, 0, 28, 30, freqs.view_of(), 8) is .Some("STRATA_G4_RESIDENT: the E models (PLE, shared K/V) are not supported")
+    assert g4gpu_ctx(0, 8192) == 4096 && g4gpu_ctx(0, 2048) == 2048 && g4gpu_ctx(1, 8192) == 8192
+    assert g4gpu_vram_margin(0) == 3221225472 && g4gpu_vram_margin(7) == 7
+    assert g4gpu_expert_half(1000) == 500
+    assert g4gpu_adapt_due(16, 8) && !g4gpu_adapt_due(15, 8) && g4gpu_adapt_due(3, 0)
+}
+
+test "gemma4 gpu host combine" {
+    let rows: Vec<Vec<f32>> = [[1.0, 2.0], [3.0, 4.0]]
+    let y = g4gpu_host_combine(rows, [(0, 0.5), (1, 2.0)], [2.0, 0.25])
+    // e0: 0.5 * 2 = 1 -> [1, 2]; e1: 2 * 0.25 = 0.5
+    // -> [1.5, 2]; total [2.5, 4].
+    assert y == [2.5, 4.0]
+    assert g4gpu_host_combine([], [], [1.0]).is_empty()
+}
