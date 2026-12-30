@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 13 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 14 rewrite lane.
 
 ## Status
 
@@ -113,6 +113,18 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 13 rewrite lane.
   - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 305 picked, 305 passed, 0 failed (285 prior + 4 pool + 3 worker + 3 dspark + 5 chat + 5 forward_core), fresh verdicts (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only.
   - Parity: Rust oracle on the Mac clone - `cargo test --release inkling2::` 15 passed / 0 failed (chat 4, forward 10 incl. pool 1, dspark 1, mod 0), unchanged from the Phase 12 baseline, now cross-checked per file: chat 4/4 ported, pool 1/1, dspark 1/1, forward 4/9 (the rest device/SIMD/DraftGate-bound, listed in the spec).
   - Coverage: 32/138 fully ported, 25 core-ported, 80 untouched, main CLI surface only. Inkling 2 is complete at the pure/host-runnable boundary except forward/device.rs (2,788, DEVICE entire). Next in Phase 5 family order: the remaining families per the spec inventory.
+
+- Phase 14 (2026-12-29, this pass):
+  - `nemochonk_mod.emerald` NEW: `src/nemochonk/mod.rs` CONFIG COMPLETE (320 Emerald LOC vs 185 oracle LOC, 2 tests — both oracle tests ported over an in-memory Gguf fixture with the oracle's exact metadata values). ARCH `nemochonk`, HOUSEHOLDER 3, RELU_CLAMP 16.0; nemo_config_from_gguf in full (prism.hadamard rejection, MTP block exclusion truncating per-layer arrays to n_layer, scalar-broadcast arrays, d_value = inner/group, optional decay_min, all closing validations with oracle error strings), nemo_recurrent, nemo_ctx_limit.
+  - `nemochonk_chat.emerald` NEW: `src/nemochonk/chat.rs` PURE SURFACE (1,149 vs 959, 10 tests). Markers, nemo_effort COMPLETE, nemo_render COMPLETE over caller-supplied tool dump texts (compact()/dump NOT PORTED, declared), nemo_parse_calls over a hand-rolled JSON validator (tool names supplied as a list, declared), the Parts state machine over supplied token ids and caller-decoded buffer text, Steer pure forcing (grammar Constraint install points as flags; think_or_grammar NOT PORTED), nemo_request_sampler (deterministic seed cases ported), the checkpoint policy COMPLETE (nemo_thin condition read verbatim from the oracle source; CKPT_CAP 8 / MIN_STEP 8192 / MIN_PIECE 64). NOT PORTED (declared): gpu_defaults, generate/chat/serve, decode/feed, read/open_model, tokenizer-bound tests.
+  - `nemochonk_dev.emerald` NEW: `src/nemochonk/dev.rs` HOST-SIDE SURFACE (157 vs 379, 2 tests, the port's own — no oracle tests in the file). CTX 2048, ROWS 2, DevHc offsets, ChunkDev::bytes, zeros threshold, residency predicate, ffn_in split, head/mix/moe_route_ahead gates. Device body NOT PORTED, declared.
+  - `nemochonk_forward_core.emerald` NEW: `src/nemochonk/forward.rs` PURE/HOST CORE (488 vs 3,052, 7 tests — all 7 oracle tests ported verbatim). Chunk option COMPLETE, stage tables + fallback predicates, layer_norm/l2_norm/top_experts/softplus/relu_sqr/dot, gpu_ok, the router (select with the 6.103515625e-5 weights_norm floor read from source, by_expert, count_uses), scan_rows at runtime lane width (the oracle W=1 vs W=32 test ported), stream read/write host forms, att_widths, card_key, moe_finish host form. NOT PORTED (declared, exact stopping points): NemoModel and the device forward entire, env/global reads.
+  - `nemochonk_mtp.emerald` NEW: `src/nemochonk/forward/mtp.rs` PURE SURFACE (187 vs 291, 3 tests, the port's own — no oracle tests in the file). Policy defaults (min_ctx 0, min_p 0.7; env reads declared), mtp_ready, attach_mtp pure gates with oracle messages, the draft probability gate, head_back truncation arithmetic, head_catch_up batching, verify CHECK relative error, drafts counters. head_run/verify/rollback bodies model-bound, declared.
+  - NemoChonk family close-out: complete at the pure/host-runnable boundary; the device forward body and MTP model-bound bodies stay declared.
+  - Fixture discipline: one test expectation was first transcribed from memory (a dropped trailing </s>) and failed against the oracle test text; the port was right, the fixture was corrected from source.
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 329 picked, 329 passed, 0 failed (305 prior + 2 mod + 2 dev + 10 chat + 7 forward_core + 3 mtp), fresh verdicts (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only.
+  - Parity: Rust oracle on the Mac clone — `cargo test --release --lib nemochonk::` 22 passed / 0 failed: mod 2/2 ported, chat 13 (10 ported full or reduced-faithful as declared; grammar + 2 tokenizer-bound tests stay Rust-side), forward 7/7 ported, dev 0, mtp 0 (no oracle tests).
+  - Coverage: 33/138 fully ported, 29 core-ported, 75 untouched, main CLI surface only. Next in Phase 5 family order: Muse Glimmer, then Raon, then Gemma 4.
 
 ## Key files
 
