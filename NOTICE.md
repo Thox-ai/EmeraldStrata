@@ -28,6 +28,14 @@ Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, C
    - `emerald/src/quant.emerald` — (Phase 3) complete port of `src/quant/mod.rs`, including every dequantizer and the oracle's test cases.
    - `emerald/src/quant_tables.emerald` — (Phase 3) complete port of `src/quant/tables.rs` and `src/quant/tq_lut.rs` (quantization data tables, converted value-for-value).
    - `emerald/src/weights.emerald` — (Phase 3) pure-core port of `src/weights.rs`; OS facilities (memory pinning, preload threads) are loud NOT PORTED stubs, listed in the file header.
+   - `emerald/src/ops.emerald` — (Phase 4) complete port of `src/ops.rs`, including the full Sampler.
+   - `emerald/src/ops_reductions.emerald` — (Phase 4) complete port of `src/ops/reductions.rs` (FP64-accumulation reductions).
+   - `emerald/src/model.emerald` — (Phase 4) pure-core port of `src/model.rs`; the Model forward is a loud NOT PORTED stub, listed in the file header.
+   - `emerald/src/model_cpu_kv.emerald` — (Phase 5) complete port of `src/model/cpu_kv.rs` (KV cache storage, F32/F16).
+   - `emerald/src/model_swa.emerald` — (Phase 5) complete port of `src/model/swa.rs` (sliding-window ring index/storage logic).
+   - `emerald/src/model_delta.emerald` — (Phase 5) scalar-equivalent port of `src/model/delta_avx2.rs` (the AVX2 kernel itself is not ported; the port is its scalar reference math, bit-exact against the oracle's own test reference).
+   - `emerald/src/model_rollback.emerald` — (Phase 5) port of `src/model/rollback.rs` save/restore/rollback logic; the Model-stepping verify/replay paths are loud NOT PORTED stubs, listed in the file header. `model.emerald`'s State now carries the real snapshot/journal payloads.
+   - `emerald/src/model_flash_attention.emerald` — (Phase 5) pure-math-core port of `src/model/flash_attention.rs` (blocked online softmax); the SIMD kernels, Rayon parallelism and the env gate are loud NOT PORTED stubs/absent, listed in the file header.
    - `emerald/src/ops.emerald` — (Phase 4) complete port of `src/ops.rs`: scalar ops, the RoPE family, packed grouped attention, top_k/argmax and the full Sampler, with the oracle's 13 test cases; the grammar-constraint field, clock seeding and the DRY breaker table builder are loud NOT PORTED stubs, listed in the file header.
    - `emerald/src/ops_reductions.emerald` — (Phase 4) complete port of `src/ops/reductions.rs`: precision-selectable FP64-accumulation RMSNorm/softmax reductions, with the oracle's 10 test cases.
    - `emerald/src/model.emerald` — (Phase 4) pure-core port of `src/model.rs`: LoRA types and the adapter parser, rope_cs_slice, select_experts, push_qsa_key, and State construction with the oracle's size math; the Model forward implementation, rollback and KV-buffer storage are loud NOT PORTED stubs, listed in the file header.
