@@ -1,0 +1,299 @@
+// EmeraldStrata — emerald/src/mellum_cpu.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/mellum/cpu.rs (489 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// The router reference the oracle file documents is
+// llama.cpp 7b923e60af99239b876f33c192b736623ab573cf
+// (ggml, MIT License, Copyright (c) 2023-2026 The ggml
+// authors), quoted in the oracle's own header.
+//
+// Port status (Phase 21): PURE/HOST SURFACE complete.
+//   - The policy selectors, in full: mellum_uses_flash_
+//     attn (Mellum opts into blocked CPU flash attention),
+//     mellum_kquant_policy (SimdFma for Mellum, the
+//     kquant default otherwise) and mellum_reduction_
+//     policy (FP64_ACCUM for Mellum, FP32 otherwise) —
+//     each the oracle's one-line rule over
+//     cfg.mellum_rope's presence.
+//   - The router: mellum_router_dot_portable (the
+//     portable dot in the oracle's exact accumulation
+//     form: 32 FMA lanes, the (j, j+16) + (j+8, j+24)
+//     lane fold, the sequential tail), mellum_router_
+//     projection (the gate projection over supplied F32
+//     rows, one portable dot per row), mellum_route_
+//     logits (router_softmax's portable path — the ops
+//     reductions FP64 softmax — then ops top_k, then
+//     weight normalisation) and mellum_normalize_weights
+//     (the f64 sum, the 6.103515625e-5 divisor clamp, the
+//     scale applied only when it is neither 0 nor 1).
+//   - MellumProfiles: mellum_profiles_from_config (the
+//     local NeoX profile on rope.freq_base_swa and the
+//     global YaRN profile on rope.freq_base with the
+//     config's scaling block, both over n_rot) and
+//     mellum_profiles_select.
+//   The ARCH re-export of the oracle file is
+//   config.emerald's MELLUM_ARCH, already ported.
+//
+// Tests: the oracle's router_matches_pinned_cpu_reference
+// in its portable form — the logits and portable-dot bit
+// patterns are asserted on every platform in the oracle;
+// the probs / route bit patterns inside it are
+// #[cfg(target_arch = "x86_64")] AVX2 assertions and stay
+// Rust-side (declared below). router_ties_and_clamped_
+// weights is ported verbatim. rope_profile_selection_
+// and_non_mellum_isolation and mellum_policies_isolated_
+// from_non_mellum_defaults are ported in adapted form:
+// the oracle builds a qwen3 GGUF through testutil and
+// mutates its config; the port takes the Mellum-Tiny
+// header fixture (mellum_gguf) for the Mellum config and
+// clears mellum_rope for the non-Mellum one — the values
+// asserted are the tiny fixture's (n_rot 64, original
+// context 256), the gains and policy outcomes are the
+// oracle's. q8o_and_partial_block_eligibility is ported
+// in its eligibility half (the Mellum expert geometries
+// against the cpu_moe ports); its MvCache / MmCache
+// accuracy half stays Rust-side because the caches are
+// NOT PORTED in the cpu_moe_q8o port (declared there).
+//
+// NOT PORTED (declared): the router_x86 module entire —
+// the AVX/FMA dot and the AVX2 softmax_exp with ggml's
+// exp approximation are SIMD kernels and are not faked;
+// the portable forms above are the oracle's own non-SIMD
+// paths. Tensor / matvec_with machinery (the weights
+// port owns it; the projection here runs over supplied
+// F32 rows). The x86-gated bit assertions named above.
+
+namespace emeraldstrata
+
+// Mellum uses blocked CPU Flash Attention on compatible
+// CPU paths; non-Mellum models stay behind the explicit
+// STRATA_CPU_FLASH_ATTN=1 opt-in.
+pub fn mellum_uses_flash_attn(c: ModelConfig) -> bool {
+    c.mellum_rope.is_some()
+}
+
+// Mellum opts into KQuantAccumPolicy::SimdFma; non-Mellum
+// models keep kquant_fma::default_policy().
+pub fn mellum_kquant_policy(c: ModelConfig) -> KQuantAccumPolicy {
+    if c.mellum_rope.is_some() { .SimdFma } else { kquant_policy_default() }
+}
+
+// Mellum opts into ReductionPolicy::FP64_ACCUM for
+// RMSNorm and attention softmax; non-Mellum models keep
+// ReductionPolicy::FP32.
+pub fn mellum_reduction_policy(c: ModelConfig) -> ReductionPolicy {
+    if c.mellum_rope.is_some() { reduction_policy_fp64_accum() } else { reduction_policy_default() }
+}
+
+// The portable router dot: 32 FMA lanes over 32-element
+// chunks, folded (j + (j+16)) + ((j+8) + (j+24)) into 4
+// lanes, summed pairwise, then the sequential tail with
+// plain multiply-add (the oracle's dot_tail).
+pub fn mellum_router_dot_portable(a: [f32], b: [f32]) -> f32 {
+    let acc: Vec<f32> = Vec.new()
+    for _ in 0..32 { acc.push(0.0) }
+    let end = a.len() / 32 * 32
+    let bi = 0u64
+    while bi < end {
+        for i in 0..32 { acc[i] = std.f32.fma(a[bi + i], b[bi + i], acc[i]) }
+        bi = bi + 32
+    }
+    let lane0 = (acc[0] + acc[16]) + (acc[8] + acc[24])
+    let lane1 = (acc[1] + acc[17]) + (acc[9] + acc[25])
+    let lane2 = (acc[2] + acc[18]) + (acc[10] + acc[26])
+    let lane3 = (acc[3] + acc[19]) + (acc[11] + acc[27])
+    let lane4 = (acc[4] + acc[20]) + (acc[12] + acc[28])
+    let lane5 = (acc[5] + acc[21]) + (acc[13] + acc[29])
+    let lane6 = (acc[6] + acc[22]) + (acc[14] + acc[30])
+    let lane7 = (acc[7] + acc[23]) + (acc[15] + acc[31])
+    let sum = ((lane0 + lane4) + (lane1 + lane5)) + ((lane2 + lane6) + (lane3 + lane7))
+    let s2 = sum
+    for i in end..a.len() { s2 = s2 + a[i] * b[i] }
+    s2
+}
+
+// The router projection over supplied F32 gate rows
+// (rows laid flat, `cols` per row): one portable dot
+// per row. The oracle's form is Tensor::matvec_with
+// with the portable dot on non-AVX hosts.
+pub fn mellum_router_projection(rows: [f32], cols: u64, input: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let n = rows.len() / cols
+    for r in 0..n {
+        out.push(mellum_router_dot_portable(rows[r * cols..(r + 1) * cols], input))
+    }
+    out
+}
+
+// Weight normalisation: divide by the f64 sum of the
+// weights clamped below at 6.103515625e-5, then apply
+// the scale when it is neither 0 nor 1.
+pub fn mellum_normalize_weights(route: [(u64, f32)], scale: f32) -> Vec<(u64, f32)> {
+    let sum = 0.0f64
+    for p in route { sum = sum + p.1.to_f64() }
+    let divisor = std.f32.max(sum.to_f32(), 6.103515625e-5)
+    let out: Vec<(u64, f32)> = Vec.new()
+    for p in route {
+        let w = p.1 / divisor
+        out.push((p.0, if scale != 0.0 && scale != 1.0 { w * scale } else { w }))
+    }
+    out
+}
+
+// Route from logits: the FP64 softmax (router_softmax's
+// portable path), ops top_k (lower ids win exact ties,
+// including at the cutoff), then normalisation.
+pub fn mellum_route_logits(move logits: Vec<f32>, k: u64, scale: f32) -> Vec<(u64, f32)> {
+    let ls = logits
+    softmax_fp64(mut ls)
+    let ids = top_k(ls.view_of(), k)
+    let route: Vec<(u64, f32)> = Vec.new()
+    for id in ids { route.push((id, ls[id])) }
+    mellum_normalize_weights(route.view_of(), scale)
+}
+
+// Precomputed RoPE frequency profiles for Mellum's
+// local SWA and global full-attention layers.
+pub struct MellumProfiles {
+    pub swa: RopeFreq,
+    pub yarn: RopeFreq,
+}
+
+pub fn mellum_profiles_from_config(c: ModelConfig) -> Option<MellumProfiles> {
+    if c.mellum_rope is .Some(r) {
+        .Some(MellumProfiles {
+            swa: rope_freq_neox(c.n_rot, r.local_base),
+            yarn: rope_freq_yarn(c.n_rot, c.rope_base, r.original_context, r.factor, r.beta_fast, r.beta_slow, r.attention_factor),
+        })
+    } else { .None }
+}
+
+// The local NeoX profile on sliding-window layers, the
+// global YaRN profile on full-attention layers.
+pub fn mellum_profiles_select(move p: MellumProfiles, is_swa: bool) -> RopeFreq {
+    if is_swa { p.swa } else { p.yarn }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (see the header for provenance per test).
+// ---------------------------------------------------------------------------
+
+// The oracle test's LCG sample: seed advances first,
+// then ((seed >> 16) - 32768) * scale.
+priv fn mellum_sample(seed: u64, scale: f32) -> (u64, f32) {
+    let s = (seed * 1664525 + 1013904223) & 4294967295
+    (s, ((s >> 16).to_f32() - 32768.0) * scale)
+}
+
+test "mellum router matches pinned cpu reference portable" {
+    // COLS 2304, ROWS 17; the expected logits are the
+    // oracle test's bit patterns, asserted there on
+    // every platform for the projection and the portable
+    // dot. The AVX2 probs/route assertions in the same
+    // oracle test stay Rust-side (see the header).
+    let expected: Vec<Vec<u32>> = [
+        [0x40c4525a, 0xc07d4c86, 0x40241f89, 0xc08364e4, 0xbffacf77, 0xbf8da14d,
+         0x3fca4fd4, 0xc0b31839, 0x405157e6, 0xbe87f914, 0xbf1c4c50, 0xc0d27a90,
+         0x4092c01b, 0x3f8aae7f, 0x3f5b34cf, 0xc04dff43, 0xbf6d89ab],
+        [0xc030414e, 0x421d87a9, 0x41083fdc, 0xc181a4ae, 0x420acbf6, 0xc2825fcc,
+         0x413611f7, 0x424309e1, 0xc26f66ee, 0x42795123, 0xc1836a46, 0x4238d9e1,
+         0xc20c69d0, 0x3dbd7900, 0xc1c60aba, 0x42274cc5, 0xc1020620],
+    ]
+    let seed = 0x7b923e6u64
+    let weights: Vec<f32> = Vec.new()
+    for _ in 0..2304 * 17 {
+        let (s2, v) = mellum_sample(seed, 1.0 / 262144.0)
+        seed = s2
+        weights.push(v)
+    }
+    let scales: Vec<f32> = [1.0 / 16384.0, 1.0 / 2048.0]
+    for t in 0..2 {
+        let input: Vec<f32> = Vec.new()
+        for _ in 0..2304 {
+            let (s2, v) = mellum_sample(seed, scales[t])
+            seed = s2
+            input.push(v)
+        }
+        let logits = mellum_router_projection(weights.view_of(), 2304, input.view_of())
+        for i in 0..17 { assert std.f32.to_bits(logits[i]) == expected[t][i] }
+        for r in 0..17 {
+            let row = weights[r * 2304..(r + 1) * 2304]
+            assert std.f32.to_bits(mellum_router_dot_portable(row, input.view_of())) == expected[t][r]
+        }
+    }
+}
+
+test "mellum router ties and clamped weights" {
+    let route = mellum_route_logits([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 8, -0.0)
+    assert route.len() == 8
+    for i in 0..8 {
+        assert route[i].0 == i && route[i].1 == 0.125
+    }
+    // ggml_sum_rows followed by ggml_clamp and ggml_div
+    // on these same weights (the oracle's comment).
+    let tiny: Vec<(u64, f32)> = Vec.new()
+    for i in 0..8 { tiny.push((i, (i + 1).to_f32() / 4194304.0)) }
+    let normed = mellum_normalize_weights(tiny.view_of(), 0.0)
+    let want: Vec<u32> = [0x3b800000, 0x3c000000, 0x3c400000, 0x3c800000, 0x3ca00000, 0x3cc00000, 0x3ce00000, 0x3d000000]
+    for i in 0..8 { assert std.f32.to_bits(normed[i].1) == want[i] }
+}
+
+test "mellum rope profiles and policies" {
+    // Adapted form of the oracle's rope_profile_
+    // selection_and_non_mellum_isolation and
+    // mellum_policies_isolated_from_non_mellum_defaults
+    // (see the header).
+    let cfg = mlg_config_of_cpu(mellumgguf_tiny_headers([])) ?? fail GgufError.Truncated
+    assert mellum_uses_flash_attn(cfg.clone())
+    assert mellum_reduction_policy(cfg.clone()) == reduction_policy_fp64_accum()
+    assert mellum_kquant_policy(cfg.clone()) == .SimdFma
+    let profiles = mellum_profiles_from_config(cfg.clone()) ?? fail GgufError.Truncated
+    assert mellum_profiles_select(profiles.clone(), true).gain == 1.0
+    assert std.f32.abs(mellum_profiles_select(profiles.clone(), false).gain - 1.2772589) < 0.000001
+    let local_cs = rope_cs_slice(.Some(mellum_profiles_select(profiles.clone(), true)), 33) ?? fail GgufError.Truncated
+    let global_cs = rope_cs_slice(.Some(mellum_profiles_select(profiles, false)), 33) ?? fail GgufError.Truncated
+    assert local_cs.len() == 32
+    assert global_cs.len() == 32
+    assert local_cs != global_cs
+    // The non-Mellum side: no profiles, default policies.
+    let plain = cfg
+    plain.mellum_rope = .None
+    assert !mellum_uses_flash_attn(plain.clone())
+    assert mellum_reduction_policy(plain.clone()) == reduction_policy_default()
+    assert mellum_kquant_policy(plain.clone()) == kquant_policy_default()
+    assert mellum_profiles_from_config(plain) is .None
+}
+
+// model_config_from_gguf over the tiny header fixture,
+// as an Option (the config port's error type stays
+// inside this helper).
+priv fn mlg_config_of_cpu(g: Gguf) -> Option<ModelConfig> {
+    try {
+        .Some(model_config_from_gguf(g)?)
+    } catch {
+        ConfigError.Unsupported { .. } => .None,
+        ConfigError.Missing { .. } => .None,
+    }
+}
+
+test "mellum q8o and partial eligibility" {
+    // The eligibility half of the oracle's
+    // q8o_and_partial_block_eligibility_for_896_col_
+    // mellum_experts (Mellum 2.1 routed expert geometry:
+    // gate/up cols 2304, down cols 896).
+    assert q8o_ggml_uses(.Q4_0, 896) && q8o_ggml_uses(.Q5_0, 896) && q8o_ggml_uses(.Q8_0, 896)
+    assert !q8o_ggml_uses(.Q2K, 2304) && !q8o_ggml_uses(.Q4K, 2304)
+    let zeros: Vec<f32> = Vec.new()
+    for _ in 0..256 { zeros.push(0.0) }
+    let xq = cmoe_quantize_q8k(zeros.view_of())
+    let row2k: Vec<u8> = Vec.new()
+    for _ in 0..ggml_row_bytes(.Q2K, 256) { row2k.push(0) }
+    assert cmoe_int_dot_scalar(.Q2K, row2k.view_of(), xq.clone()) is .Some(_)
+    let row4k: Vec<u8> = Vec.new()
+    for _ in 0..ggml_row_bytes(.Q4K, 256) { row4k.push(0) }
+    assert cmoe_int_dot_scalar(.Q4K, row4k.view_of(), xq) is .Some(_)
+    assert partial_q8k_eligible(.MXFP4, 896)
+    assert !partial_q8k_eligible(.MXFP4, 2304)
+}
