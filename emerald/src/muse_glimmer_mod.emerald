@@ -1,0 +1,1328 @@
+// EmeraldStrata — emerald/src/muse_glimmer_mod.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/muse_glimmer/mod.rs (969 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 15): the family's CHAT (SERVER) pure
+// surface is ported —
+//   - the marker constants (BOS / START / MESSAGE / EOM /
+//     EOT / IMAGE_START / IMAGE_END / PATCH, read from the
+//     oracle source);
+//   - muse_escape / muse_escape_header / muse_escape_attr;
+//   - muse_today: today()'s civil-date algorithm over
+//     supplied epoch seconds (the oracle reads the clock);
+//   - muse_render_content (image-mark splitting with the
+//     newline drops at media boundaries);
+//   - the tool-definition rendering (muse_fn_line,
+//     muse_render_tool_defs, muse_render_valid_recipients)
+//     over MuseJson values;
+//   - muse_render, the full chat template, over supplied
+//     messages/tools/effort/date;
+//   - muse_effort_value / muse_effort_for (the numeric form
+//     through a hand-rolled decimal parser, declared below);
+//   - muse_raw_prompt_with_images;
+//   - muse_count_prompt_tokens: prompt_seq's counting and
+//     validation arithmetic over caller-supplied part token
+//     counts and token ids;
+//   - reply parsing complete: muse_unescape_xml,
+//     muse_parse_atem_calls, muse_parse_reply /
+//     muse_parse_segments, muse_stable_prefix, and the
+//     StreamReply state machine (muse_stream_push);
+//   - muse_next_block (decode_tokens' block adaptation).
+// Eight of the module's nine oracle tests are ported below;
+// the ninth (stream_holds_ambiguous_headers...) is ported
+// with its send-failure case reduced to the push result, as
+// declared.
+//
+// Declared differences (honest, not silent):
+//   - JSON is a local MuseJson tree. Numbers ride as
+//     caller-supplied text (Num(str)) and dump emits that
+//     text; the oracle's dump formats numbers with C %g, so
+//     exotic float spellings can differ textually. Object /
+//     array dump separators are the oracle's (", " and
+//     ": "), strings are encoded by the inkling2 port's
+//     ink_json_str (serde's escaping).
+//   - parse_atem_calls' argument values: a JSON string value
+//     decodes to Str; any other JSON value parses through
+//     the port's own JSON reader (muse_json_parse) into
+//     MuseJson; unparseable text stays Str, exactly the
+//     oracle's three-way split. \u escapes decode single
+//     code points; surrogate pairs are not combined (the
+//     inkling2 precedent).
+//   - muse_render takes the current date as a string
+//     parameter (muse_today builds it from supplied
+//     seconds) and the instructions' lowercase check uses
+//     ASCII lowering (std.text.ascii_lower_str) where the
+//     oracle uses Unicode to_lowercase.
+//   - muse_render_valid_recipients takes the recipient name
+//     list sorted and deduplicated (the oracle sorts the
+//     names it derives from the tool list); the escaping and
+//     assembly are the oracle's.
+//   - StreamReply's send callback becomes data: push
+//     returns the deltas to send and an ok flag; a send
+//     failure is supplied as send_fails and stops the push
+//     at that delta, as the oracle's false return does.
+//   - prompt_seq itself (tokenizer encode + projector row
+//     expansion) is NOT PORTED; its counting twin is ported
+//     above with part token counts supplied by the caller.
+//
+// NOT PORTED (declared, model / server runtime):
+// decode_tokens' loop (the grammar Constraint is not
+// ported in this rewrite — the nemochonk precedent; the
+// env reads STRATA_MUSE_SPEC / STRATA_SPEC /
+// STRATA_DFLASH_BLOCK ride with it), generate / chat /
+// serve bodies (model forward, stdin/terminal, HTTP/SSE,
+// vision encoding), and gpu_defaults (re-exported from
+// deepseek::chat in the oracle; that port declares it).
+
+namespace emeraldstrata
+
+pub const MUSE_BOS: str = "<|begin_of_text|>"
+pub const MUSE_START: str = "<|start|>"
+pub const MUSE_MESSAGE: str = "<|message|>"
+pub const MUSE_EOM: str = "<|eom|>"
+pub const MUSE_EOT: str = "<|eot|>"
+pub const MUSE_IMAGE_START: str = "<|image_start|>"
+pub const MUSE_IMAGE_END: str = "<|image_end|>"
+pub const MUSE_PATCH: str = "<|patch|>"
+// crate::chat::IMAGE_MARK (U+FFFC), written as the literal
+// char.
+pub const MUSE_IMAGE_MARK: str = "￼"
+
+// The chat Json tree, reduced to what this module reads and
+// emits (see the header on numbers).
+@derive(Show)
+pub enum MuseJson {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<MuseJson>),
+    Obj(Vec<(str, MuseJson)>),
+}
+
+@derive(Show)
+pub struct MuseCall {
+    pub name: str,
+    // Arguments as a MuseJson object.
+    pub args: MuseJson,
+}
+
+// One chat message in the template's terms (crate::chat::Msg
+// reduced to what render reads). images carries one entry
+// per image (render reads only its length).
+@derive(Show)
+pub struct MuseMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<MuseCall>,
+    pub images: Vec<str>,
+}
+
+pub fn muse_msg_new(role: str, content: str) -> MuseMsg {
+    MuseMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new(), images: Vec.new() }
+}
+
+@derive(Show)
+pub struct MuseParsed {
+    pub reasoning: str,
+    pub content: str,
+    pub calls: Vec<MuseCall>,
+}
+
+priv fn mg_cat(a: str, b: str) -> str { std.text.join([a.clone(), b.clone()], "") }
+
+priv fn mg_join3(a: str, b: str, c: str) -> str { std.text.join([a.clone(), b.clone(), c.clone()], "") }
+
+// ---------------------------------------------------------------------------
+// Json helpers
+// ---------------------------------------------------------------------------
+
+pub fn muse_json_get(j: MuseJson, k: str) -> MuseJson {
+    if j is .Obj(o) {
+        for (k2, v) in o { if k2 == k { return v.clone() } }
+    }
+    .Null
+}
+
+pub fn muse_json_as_str(j: MuseJson) -> Option<str> {
+    if j is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn muse_json_dump(j: MuseJson) -> str {
+    match j {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(t) => t.clone(),
+        .Str(s) => ink_json_str(s),
+        .Arr(a) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push("[")
+            for i in 0..a.len() {
+                if i > 0 { parts.push(", ") }
+                parts.push(muse_json_dump(a[i].clone()))
+            }
+            parts.push("]")
+            std.text.join(parts, "")
+        },
+        .Obj(o) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push("{")
+            for i in 0..o.len() {
+                if i > 0 { parts.push(", ") }
+                parts.push(ink_json_str(o[i].0.clone()))
+                parts.push(": ")
+                parts.push(muse_json_dump(o[i].1.clone()))
+            }
+            parts.push("}")
+            std.text.join(parts, "")
+        },
+    }
+}
+
+priv fn mg_json_str(s: str) -> str { muse_json_dump(.Str(s.clone())) }
+
+// A small JSON reader over bytes (the parse_atem_calls value
+// conversion and nothing else). Returns (value, next index)
+// or None. Numbers keep their source text (see the header).
+priv fn mg_json_ws(b: [u8], i: u64) -> u64 {
+    let j = i
+    while j < b.len() && (b[j] == 32 || b[j] == 9 || b[j] == 10 || b[j] == 13) { j = j + 1 }
+    j
+}
+
+priv fn mg_utf8_len(cp: u32) -> u64 {
+    if cp < 128 { 1 } else { if cp < 2048 { 2 } else { if cp < 65536 { 3 } else { 4 } } }
+}
+
+priv fn mg_cp_str(cp: u32) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    if cp < 128 {
+        bytes.push(cp.to_u8())
+    } else if cp < 2048 {
+        bytes.push((192 | (cp >> 6)).to_u8())
+        bytes.push((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        bytes.push((224 | (cp >> 12)).to_u8())
+        bytes.push((128 | ((cp >> 6) & 63)).to_u8())
+        bytes.push((128 | (cp & 63)).to_u8())
+    } else {
+        bytes.push((240 | (cp >> 18)).to_u8())
+        bytes.push((128 | ((cp >> 12) & 63)).to_u8())
+        bytes.push((128 | ((cp >> 6) & 63)).to_u8())
+        bytes.push((128 | (cp & 63)).to_u8())
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+// Parse a JSON string starting at the quote b[i]; returns
+// (decoded, index past the closing quote) or None.
+priv fn mg_json_string(b: [u8], i: u64) -> Option<(str, u64)> {
+    if i >= b.len() || b[i] != 34 { return .None }
+    let parts: Vec<str> = Vec.new()
+    let j = i + 1
+    while j < b.len() {
+        let c = b[j]
+        if c == 34 { return .Some((std.text.join(parts, ""), j + 1)) }
+        if c == 92 {
+            if j + 1 >= b.len() { return .None }
+            let (piece, adv) = mg_json_escape(b, j)?
+            parts.push(piece)
+            j = j + adv
+        } else {
+            // One UTF-8 code point, copied raw.
+            let lead = c.to_u32()
+            let approx = if lead < 128 { lead } else { if lead < 224 { 2047 } else { if lead < 240 { 65535 } else { 1114111 } } }
+            let n = mg_utf8_len(approx)
+            if j + n > b.len() { return .None }
+            parts.push(std.text.from_utf8_lossy(b[j..j + n]))
+            j = j + n
+        }
+    }
+    .None
+}
+
+// One escape sequence at the backslash b[j]; returns the
+// decoded text and the bytes consumed.
+priv fn mg_json_escape(b: [u8], j: u64) -> Option<(str, u64)> {
+    let e = b[j + 1]
+    if e == 34 { return .Some(("\"", 2)) }
+    if e == 92 { return .Some(("\\", 2)) }
+    if e == 47 { return .Some(("/", 2)) }
+    if e == 110 { return .Some(("\n", 2)) }
+    if e == 114 { return .Some(("\r", 2)) }
+    if e == 116 { return .Some(("\t", 2)) }
+    if e == 98 { return .Some((mg_cp_str(8), 2)) }
+    if e == 102 { return .Some((mg_cp_str(12), 2)) }
+    if e == 117 {
+        if j + 5 >= b.len() { return .None }
+        let cp = 0u32
+        for t in 0..4 {
+            let h = b[j + 2 + t]
+            let d = mg_hex_digit(h)?
+            cp = cp * 16 + d
+        }
+        return .Some((mg_cp_str(cp), 6))
+    }
+    .None
+}
+
+priv fn mg_hex_digit(h: u8) -> Option<u32> {
+    if h >= 48 && h <= 57 { return .Some((h - 48).to_u32()) }
+    if h >= 97 && h <= 102 { return .Some((h - 87).to_u32()) }
+    if h >= 65 && h <= 70 { return .Some((h - 55).to_u32()) }
+    .None
+}
+
+priv fn mg_bytes_word(b: [u8], i: u64, word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    if i + w.len() > b.len() { return false }
+    for t in 0..w.len() { if b[i + t] != w[t] { return false } }
+    true
+}
+
+priv fn mg_json_value(b: [u8], i0: u64) -> Option<(MuseJson, u64)> {
+    let i = mg_json_ws(b, i0)
+    if i >= b.len() { return .None }
+    let c = b[i]
+    if c == 123 {
+        let obj: Vec<(str, MuseJson)> = Vec.new()
+        let j = mg_json_ws(b, i + 1)
+        if j < b.len() && b[j] == 125 { return .Some((.Obj(obj), j + 1)) }
+        let k = j
+        while true {
+            let (key, after_key) = mg_json_string(b, mg_json_ws(b, k))?
+            let colon = mg_json_ws(b, after_key)
+            if colon >= b.len() || b[colon] != 58 { return .None }
+            let (val, after_val) = mg_json_value(b, colon + 1)?
+            obj.push((key, val))
+            let next = mg_json_ws(b, after_val)
+            if next < b.len() && b[next] == 44 { k = next + 1 }
+            else { if next < b.len() && b[next] == 125 { return .Some((.Obj(obj), next + 1)) } else { return .None } }
+        }
+        return .None
+    }
+    if c == 91 {
+        let arr: Vec<MuseJson> = Vec.new()
+        let j = mg_json_ws(b, i + 1)
+        if j < b.len() && b[j] == 93 { return .Some((.Arr(arr), j + 1)) }
+        let k = j
+        while true {
+            let (val, after_val) = mg_json_value(b, k)?
+            arr.push(val)
+            let next = mg_json_ws(b, after_val)
+            if next < b.len() && b[next] == 44 { k = next + 1 }
+            else { if next < b.len() && b[next] == 93 { return .Some((.Arr(arr), next + 1)) } else { return .None } }
+        }
+        return .None
+    }
+    if c == 34 {
+        let (s, after) = mg_json_string(b, i)?
+        return .Some((.Str(s), after))
+    }
+    if c == 116 && i + 4 <= b.len() && mg_bytes_word(b, i, "true") { return .Some((.Bool(true), i + 4)) }
+    if c == 102 && i + 5 <= b.len() && mg_bytes_word(b, i, "false") { return .Some((.Bool(false), i + 5)) }
+    if c == 110 && i + 4 <= b.len() && mg_bytes_word(b, i, "null") { return .Some((.Null, i + 4)) }
+    // A number token: -?digits(.digits)?([eE][+-]?digits)?
+    let j = i
+    if j < b.len() && b[j] == 45 { j = j + 1 }
+    let digits = 0u64
+    while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1; digits = digits + 1 }
+    if digits == 0 { return .None }
+    if j < b.len() && b[j] == 46 {
+        j = j + 1
+        let fd = 0u64
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1; fd = fd + 1 }
+        if fd == 0 { return .None }
+    }
+    if j < b.len() && (b[j] == 101 || b[j] == 69) {
+        j = j + 1
+        if j < b.len() && (b[j] == 43 || b[j] == 45) { j = j + 1 }
+        let ed = 0u64
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1; ed = ed + 1 }
+        if ed == 0 { return .None }
+    }
+    .Some((.Num(std.text.from_utf8_lossy(b[i..j])), j))
+}
+
+// Parse a whole JSON text; None unless it consumes it all
+// (modulo surrounding whitespace).
+pub fn muse_json_parse(text: str) -> Option<MuseJson> {
+    let b = std.bytes.of_str(text)
+    let (v, after) = mg_json_value(b.view_of(), 0)?
+    if mg_json_ws(b.view_of(), after) == b.len() { .Some(v) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Escapes, date, content
+// ---------------------------------------------------------------------------
+
+pub fn muse_escape(s: str) -> str {
+    s.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+}
+
+pub fn muse_escape_header(s: str) -> str {
+    muse_escape(s).replace("\r", " ").replace("\n", " ")
+}
+
+pub fn muse_escape_attr(s: str) -> str {
+    muse_escape_header(s).replace("&", "&amp;").replace("\"", "&quot;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn mg_pad(n: i64, w: u64) -> str {
+    let s = std.text.show(n)
+    let out = s.clone()
+    while out.len() < w {
+        let parts: Vec<str> = Vec.new()
+        parts.push("0")
+        parts.push(out.clone())
+        out = std.text.join(parts, "")
+    }
+    out
+}
+
+// Current UTC date as `YYYY-MM-DD` (the template's
+// strftime_now('%Y-%m-%d')): today()'s civil-date algorithm
+// over supplied epoch seconds.
+pub fn muse_today(secs: u64) -> str {
+    let days = (secs / 86400).to_i64()
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + if mp < 10 { 3 } else { -9 }
+    let yy = y + if m <= 2 { 1 } else { 0 }
+    let parts: Vec<str> = Vec.new()
+    parts.push(mg_pad(yy, 4))
+    parts.push("-")
+    parts.push(mg_pad(m, 2))
+    parts.push("-")
+    parts.push(mg_pad(d, 2))
+    std.text.join(parts, "")
+}
+
+pub fn muse_render_content(content: str, n_images: u64) -> str {
+    let split: Vec<str> = std.text.split(content, MUSE_IMAGE_MARK)
+    let marks = split.len() - 1
+    if marks == 0 {
+        if n_images > 0 {
+            return mg_cat(std.text.repeat(MUSE_PATCH, n_images), muse_escape(content))
+        }
+        return muse_escape(content)
+    }
+    let parts: Vec<str> = Vec.new()
+    for i in 0..split.len() {
+        if i > 0 { parts.push(MUSE_PATCH.clone()) }
+        // Msg::from_json joins typed content parts with
+        // newlines; llama.cpp does not add newlines around
+        // media markers, so drop the separators directly
+        // touching one.
+        let p = split[i].clone()
+        if i > 0 && p.starts_with("\n") { p = p[1..p.len()].clone() }
+        if i + 1 < split.len() && p.ends_with("\n") { p = p[0..p.len() - 1].clone() }
+        parts.push(muse_escape(p))
+    }
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions in the prompt
+// ---------------------------------------------------------------------------
+
+priv fn mg_fn_line(name: str, f: MuseJson, deferred: bool) -> str {
+    let desc = if muse_json_as_str(muse_json_get(f.clone(), "description")) is .Some(s) { s } else { "" }
+    let p = muse_json_get(f.clone(), "parameters")
+    if deferred {
+        let d2 = if desc.is_empty() {
+            " [deferred: use tool_search to load full schema]"
+        } else {
+            mg_join3(desc.clone(), " ", " [deferred: use tool_search to load full schema]")
+        }
+        let parts: Vec<str> = Vec.new()
+        parts.push("\n{\"name\": ")
+        parts.push(muse_escape(mg_json_str(name)))
+        parts.push(", \"description\": ")
+        parts.push(muse_escape(mg_json_str(d2)))
+        parts.push(", \"defer_loading\": true}")
+        return std.text.join(parts, "")
+    }
+    let pj = if p is .Obj(o) {
+        if o.is_empty() {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+        } else {
+            let has_ap = false
+            for (k, _) in o { if k == "additionalProperties" { has_ap = true } }
+            if has_ap {
+                muse_json_dump(p.clone())
+            } else {
+                let dumped = muse_json_dump(p.clone())
+                mg_cat(dumped[0..dumped.len() - 1].clone(), ", \"additionalProperties\": false}")
+            }
+        }
+    } else { if p is .Null {
+        "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+    } else { muse_json_dump(p.clone()) } }
+    let parts: Vec<str> = Vec.new()
+    parts.push("\n{\"name\": ")
+    parts.push(muse_escape(mg_json_str(name)))
+    parts.push(", \"description\": ")
+    parts.push(muse_escape(mg_json_str(desc)))
+    parts.push(", \"parameters\": ")
+    parts.push(muse_escape(pj))
+    parts.push("}")
+    std.text.join(parts, "")
+}
+
+pub fn muse_render_tool_defs(tools: [MuseJson]) -> str {
+    let s = ""
+    s = mg_cat(s, "In this environment you have access to a set of tools you can use to answer the user's question.\n\n")
+    s = mg_cat(s, "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n")
+    s = mg_cat(s, "<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n")
+    s = mg_cat(s, "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n")
+    s = mg_cat(s, "Here are the functions available in JSONSchema format:\n")
+    let meta = ""
+    let fns = ""
+    let loose = false
+    for tool in tools {
+        if muse_json_as_str(muse_json_get(tool.clone(), "type")) == .Some("namespace") {
+            let ns_deferred = muse_json_get(tool.clone(), "defer_loading") is .Bool(true)
+            let ns_desc = if muse_json_as_str(muse_json_get(tool.clone(), "description")) is .Some(d) { d } else { "" }
+            let members: Vec<MuseJson> = if muse_json_get(tool.clone(), "tools") is .Arr(a) { a } else { Vec.new() }
+            let (t, f) = (false, false)
+            for m in members {
+                let mfn = if muse_json_get(m.clone(), "function") is .Obj(_) { muse_json_get(m.clone(), "function") } else { m.clone() }
+                if muse_json_get(mfn, "defer_loading") is .Bool(false) { f = true } else { t = true }
+            }
+            let ns_desc2 = if ns_deferred {
+                if ns_desc.is_empty() {
+                    "[deferred: use tool_search to discover functions]"
+                } else {
+                    mg_join3(ns_desc.clone(), " ", "[deferred: use tool_search to discover functions]")
+                }
+            } else { ns_desc.clone() }
+            let tname = if muse_json_as_str(muse_json_get(tool.clone(), "name")) is .Some(n) { n } else { "" }
+            if ns_deferred {
+                let parts: Vec<str> = Vec.new()
+                parts.push("\n{\"name\": ")
+                parts.push(muse_escape(mg_json_str(tname.clone())))
+                parts.push(", \"description\": ")
+                parts.push(muse_escape(mg_json_str(ns_desc2)))
+                parts.push(", \"has_deferred_functions\": true}")
+                meta = mg_cat(meta, std.text.join(parts, ""))
+            } else {
+                let parts: Vec<str> = Vec.new()
+                parts.push("\n{\"name\": ")
+                parts.push(muse_escape(mg_json_str(tname.clone())))
+                parts.push(", \"description\": ")
+                parts.push(muse_escape(mg_json_str(ns_desc2)))
+                parts.push("}")
+                meta = mg_cat(meta, std.text.join(parts, ""))
+            }
+            for m in members {
+                let mfn = if muse_json_get(m.clone(), "function") is .Obj(_) { muse_json_get(m.clone(), "function") } else { m.clone() }
+                let d = muse_json_get(mfn.clone(), "defer_loading")
+                let eager = t && f && (d is .Bool(false))
+                if !ns_deferred || eager {
+                    let mname = if muse_json_as_str(muse_json_get(mfn.clone(), "name")) is .Some(n) { n } else { "" }
+                    let deferred = if ns_deferred { !eager } else { d is .Bool(true) }
+                    fns = mg_cat(fns, mg_fn_line(mg_join3(tname.clone(), ".", mname), mfn, deferred))
+                }
+            }
+        } else {
+            let f = if muse_json_get(tool.clone(), "function") is .Obj(_) { muse_json_get(tool.clone(), "function") } else { tool.clone() }
+            if !loose {
+                meta = mg_cat(meta, "\n{\"name\": \"\", \"description\": \"\"}")
+                loose = true
+            }
+            let fname = if muse_json_as_str(muse_json_get(f.clone(), "name")) is .Some(n) { n } else { "" }
+            fns = mg_cat(fns, mg_fn_line(fname, f.clone(), muse_json_get(f, "defer_loading") is .Bool(true)))
+        }
+    }
+    s = mg_cat(s, "// Tool metadata")
+    s = mg_cat(s, meta)
+    s = mg_cat(s, "\n// Function schemas")
+    s = mg_cat(s, fns)
+    s = mg_cat(s, "\n\n")
+    s = mg_cat(s, "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n")
+    s = mg_cat(s, "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n")
+    s = mg_cat(s, "to=example_tool_name_1.example_function_name_1\n\n")
+    s = mg_cat(s, "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n")
+    s = mg_cat(s, "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n")
+    s = mg_cat(s, "</atem:invoke>\n</atem:function_calls>\n\n")
+    s = mg_cat(s, "to=example_tool_name_2.example_function_name_2\n\n")
+    s = mg_cat(s, "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n")
+    s = mg_cat(s, "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines</atem:parameter>\n")
+    s = mg_cat(s, "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n")
+    s = mg_cat(s, "</atem:invoke>\n</atem:function_calls>\n\n")
+    s = mg_cat(s, "Tool Use Constraints:\n")
+    s = mg_cat(s, "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+    s
+}
+
+// `names`: the recipient names the caller derived from the
+// tool list (namespaces as "name.*", the first loose
+// function as "[func_name] (e.g., <name>)"), sorted and
+// deduplicated — see the header.
+pub fn muse_render_valid_recipients(names: [str], has_tools: bool) -> str {
+    let s = "Use the appropriate recipient for each message:\n\n"
+    s = mg_cat(s, "- \"self\": private reasoning and tool planning.\n")
+    s = mg_cat(s, "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+    let recipients: Vec<str> = Vec.new()
+    recipients.push("\"self\"")
+    recipients.push("\"commentary\"")
+    if has_tools {
+        for n in names {
+            let parts: Vec<str> = Vec.new()
+            parts.push("\"")
+            parts.push(muse_escape_header(n.clone()))
+            parts.push("\"")
+            recipients.push(std.text.join(parts, ""))
+        }
+        s = mg_cat(s, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n")
+    }
+    recipients.push("\"user\"")
+    s = mg_cat(s, "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n")
+    let parts: Vec<str> = Vec.new()
+    parts.push("\n# Valid recipients: ")
+    parts.push(std.text.join(recipients, ", "))
+    parts.push(".")
+    mg_cat(s, std.text.join(parts, ""))
+}
+
+pub fn muse_render_atem(name: str, args: MuseJson) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("<atem:function_calls>\n<atem:invoke name=\"")
+    parts.push(muse_escape_attr(name))
+    parts.push("\">\n")
+    let s = std.text.join(parts, "")
+    if args is .Obj(o) {
+        for (k, v) in o {
+            s = mg_cat(s, mg_join3("<atem:parameter name=\"", muse_escape_attr(k.clone()), "\">"))
+            if v is .Bool(b) { s = mg_cat(s, if b { "true" } else { "false" }) }
+            else { if v is .Null { s = mg_cat(s, "null") }
+            else { if v is .Str(x) { s = mg_cat(s, muse_escape(x.clone())) }
+            else { s = mg_cat(s, muse_escape(muse_json_dump(v.clone()))) } } }
+            s = mg_cat(s, "</atem:parameter>\n")
+        }
+    }
+    mg_cat(s, "</atem:invoke>\n</atem:function_calls>")
+}
+
+// ---------------------------------------------------------------------------
+// Effort
+// ---------------------------------------------------------------------------
+
+pub fn muse_effort_value(effort: str) -> (str, u64) fails { MuseError } {
+    if effort == "low" { return ("low", 8) }
+    if effort == "medium" { return ("medium", 32) }
+    if effort == "high" { return ("high", 256) }
+    if effort == "xhigh" || effort == "max" { return ("xhigh", 512) }
+    let parts: Vec<str> = Vec.new()
+    parts.push("Unsupported reasoning_effort: ")
+    parts.push(effort.clone())
+    parts.push(". Expected one of: low, medium, high, xhigh.")
+    fail .Msg { msg: std.text.join(parts, "") }
+}
+
+priv fn mg_f32_parse(s: str) -> Option<f32> {
+    let t = std.text.trim(s)
+    let neg = false
+    let mant = 0u64
+    let frac = 0u64
+    let seen_digit = false
+    let seen_dot = false
+    for ch in t.chars() {
+        if ch == 45 && mant == 0 && !seen_digit && !seen_dot && !neg { neg = true }
+        else { if ch == 46 && !seen_dot { seen_dot = true }
+        else { if ch >= 48 && ch <= 57 {
+            seen_digit = true
+            mant = mant * 10 + (ch - 48).to_u64()
+            if seen_dot { frac = frac + 1 }
+        } else { return .None } } }
+    }
+    if !seen_digit { return .None }
+    let div = std.f32.pow(10.0, frac.to_f32())
+    .Some(if neg { -(mant.to_f32() / div) } else { mant.to_f32() / div })
+}
+
+/// Reasoning effort for a request/CLI flag. Muse's levels
+/// are low/medium/high/xhigh; `none` maps to low.
+pub fn muse_effort_for(think: Option<bool>, requested: Option<str>) -> str {
+    let e: Option<str> = if requested is .Some(r) {
+        let t = std.text.trim(r)
+        if t.is_empty() { .None } else { .Some(t) }
+    } else { .None }
+    if e is .Some(x) {
+        if x == "low" || x == "minimal" || x == "none" || x == "off" { return "low" }
+        if x == "medium" { return "medium" }
+        if x == "high" { return "high" }
+        if x == "xhigh" || x == "max" { return "xhigh" }
+        if mg_f32_parse(x) is .Some(n) {
+            return if n < 0.2 { "low" } else { if n < 0.5 { "medium" } else { if n < 0.8 { "high" } else { "xhigh" } } }
+        }
+        return "xhigh"
+    }
+    if think == .Some(false) { "low" } else { "xhigh" }
+}
+
+// ---------------------------------------------------------------------------
+// The chat template
+// ---------------------------------------------------------------------------
+
+priv fn mg_effort_or_default(effort: str) -> (str, u64) {
+    let ok = try { muse_effort_value(effort)? } catch { _ => ("xhigh", 512) }
+    ok
+}
+
+/// Render the GGUF's Muse Glimmer chat template. `today` is
+/// the current date as YYYY-MM-DD (muse_today); the oracle
+/// reads it from the clock inside render.
+pub fn muse_render(msgs: [MuseMsg], tools: [MuseJson], effort: str, today: str) -> str {
+    let (_, effort_n) = mg_effort_or_default(effort)
+    let s = MUSE_BOS.clone()
+    let first_sys = !msgs.is_empty() && (msgs[0].role == "system" || msgs[0].role == "developer")
+    let instructions = if first_sys {
+        muse_render_content(msgs[0].content.clone(), msgs[0].images.len())
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH")
+    } else { "" }
+    let rest_from: u64 = if first_sys { 1 } else { 0 }
+    let parts: Vec<str> = Vec.new()
+    parts.push("You are an open source large language model trained by Meta Superintelligence Labs")
+    parts.push("Knowledge cutoff: 2026-02-28.")
+    parts.push(mg_join3("Current date: ", today.clone(), "."))
+    if !instructions.is_empty() { parts.push(instructions.clone()) }
+    if !tools.is_empty() { parts.push(std.text.trim(muse_render_tool_defs(tools))) }
+    if !std.text.contains(std.text.ascii_lower_str(instructions.clone()), "reasoning strength:") {
+        parts.push(mg_join3("Reasoning strength: ", std.text.show(effort_n), "."))
+    }
+    // The recipient names for the no-tools and tools cases
+    // alike are derived by the caller in serve; render's own
+    // derivation from the tool list is reproduced here in
+    // mg_recipient_names.
+    parts.push(muse_render_valid_recipients(mg_recipient_names(tools), !tools.is_empty()))
+    s = mg_cat(s, MUSE_START)
+    s = mg_cat(s, "system")
+    s = mg_cat(s, MUSE_MESSAGE)
+    s = mg_cat(s, std.text.join(parts, "\n\n"))
+    s = mg_cat(s, MUSE_EOT)
+
+    let tool_names: Vec<str> = Vec.new()
+    let tool_head = 0u64
+    for i in rest_from..msgs.len() {
+        let m = msgs[i].clone()
+        let next_same = i + 1 < msgs.len() && msgs[i + 1].role == m.role
+        let end_token = if next_same { MUSE_EOM } else { MUSE_EOT }
+        if m.role == "system" || m.role == "developer" {
+            s = mg_cat(s, MUSE_START)
+            s = mg_cat(s, m.role.clone())
+            s = mg_cat(s, MUSE_MESSAGE)
+            s = mg_cat(s, muse_render_content(m.content.clone(), m.images.len()))
+            s = mg_cat(s, MUSE_EOT)
+        } else { if m.role == "user" {
+            s = mg_cat(s, MUSE_START)
+            s = mg_cat(s, "user")
+            s = mg_cat(s, MUSE_MESSAGE)
+            s = mg_cat(s, muse_render_content(m.content.clone(), m.images.len()))
+            s = mg_cat(s, MUSE_EOT)
+        } else { if m.role == "tool" {
+            let name = if tool_head < tool_names.len() { let n = tool_names[tool_head].clone(); tool_head = tool_head + 1; n } else { "tool" }
+            s = mg_cat(s, MUSE_START)
+            s = mg_cat(s, "tool ")
+            s = mg_cat(s, muse_escape_header(name.clone()))
+            s = mg_cat(s, MUSE_MESSAGE)
+            s = mg_cat(s, mg_join3("<tool_output name=\"", muse_escape_attr(name.clone()), "\">\n"))
+            s = mg_cat(s, muse_render_content(m.content.clone(), m.images.len()))
+            s = mg_cat(s, "\n</tool_output>")
+            s = mg_cat(s, MUSE_EOT)
+        } else { if m.role == "assistant" {
+            let reasoning = if m.reasoning is .Some(r) { r } else { "" }
+            let body = muse_render_content(m.content.clone(), m.images.len())
+            if !reasoning.is_empty() {
+                s = mg_cat(s, MUSE_START)
+                s = mg_cat(s, "assistant to=self")
+                s = mg_cat(s, MUSE_MESSAGE)
+                s = mg_cat(s, muse_escape(reasoning.clone()))
+                s = mg_cat(s, MUSE_EOM)
+            }
+            if !m.calls.is_empty() {
+                if !body.is_empty() {
+                    s = mg_cat(s, MUSE_START)
+                    s = mg_cat(s, "assistant to=commentary")
+                    s = mg_cat(s, MUSE_MESSAGE)
+                    s = mg_cat(s, body.clone())
+                    s = mg_cat(s, MUSE_EOM)
+                }
+                for ci in 0..m.calls.len() {
+                    let c = m.calls[ci].clone()
+                    s = mg_cat(s, MUSE_START)
+                    s = mg_cat(s, "assistant to=")
+                    s = mg_cat(s, muse_escape_header(c.name.clone()))
+                    s = mg_cat(s, MUSE_MESSAGE)
+                    s = mg_cat(s, muse_render_atem(c.name.clone(), c.args.clone()))
+                    s = mg_cat(s, if ci + 1 == m.calls.len() { end_token } else { MUSE_EOM })
+                    tool_names.push(c.name.clone())
+                }
+            } else if !body.is_empty() || reasoning.is_empty() {
+                s = mg_cat(s, MUSE_START)
+                s = mg_cat(s, "assistant to=user")
+                s = mg_cat(s, MUSE_MESSAGE)
+                s = mg_cat(s, body.clone())
+                s = mg_cat(s, MUSE_EOT)
+            }
+        } } } }
+    }
+    s = mg_cat(s, MUSE_START)
+    mg_cat(s, "assistant")
+}
+
+// render_valid_recipients' name derivation from the tool
+// list (namespaces as "name.*", the first loose function as
+// "[func_name] (e.g., <name>)"), sorted and deduplicated —
+// the sort is a plain insertion sort over the name strings.
+priv fn mg_recipient_names(tools: [MuseJson]) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    if tools.is_empty() { return names }
+    let first = false
+    for tool in tools {
+        if muse_json_as_str(muse_json_get(tool.clone(), "type")) == .Some("namespace") {
+            let n = if muse_json_as_str(muse_json_get(tool.clone(), "name")) is .Some(x) { x } else { "" }
+            names.push(mg_cat(n, ".*"))
+        } else if !first {
+            let f = if muse_json_get(tool.clone(), "function") is .Obj(_) { muse_json_get(tool.clone(), "function") } else { tool.clone() }
+            let n = if muse_json_as_str(muse_json_get(f, "name")) is .Some(x) { x } else { "" }
+            first = true
+            names.push(mg_join3("[func_name] (e.g., ", n, ")"))
+        }
+    }
+    // Insertion sort, then dedup.
+    for i in 1..names.len() {
+        let j = i
+        while j > 0 && names[j] < names[j - 1] {
+            let tmp = names[j].clone()
+            names[j] = names[j - 1].clone()
+            names[j - 1] = tmp
+            j = j - 1
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for n in names {
+        if out.is_empty() || out[out.len() - 1] != n { out.push(n.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Prompt token counting (prompt_seq's arithmetic twin)
+// ---------------------------------------------------------------------------
+
+// Token ids prompt_seq looks up, as the caller resolved
+// them from the tokenizer.
+@derive(Show)
+pub struct MuseTokIds {
+    pub img_start: Option<u64>,
+    pub img_end: Option<u64>,
+    pub patch: Option<u64>,
+    pub bos: Option<u64>,
+}
+
+/// Token count of the prompt `prompt_seq` would build,
+/// without allocating projector-row buffers. `part_lens`
+/// carries the caller's encoded token count for each text
+/// part of the PATCH split (one per part, in order) and
+/// `first_tok` the first encoded token id when the first
+/// part is non-empty.
+pub fn muse_count_prompt_tokens(text: str, grids: [Vec<u64>], toks: MuseTokIds, part_lens: [u64], first_tok: Option<u64>) -> u64 fails { MuseError } {
+    let split: Vec<str> = std.text.split(text.clone(), MUSE_PATCH)
+    let eff_parts = split.len()
+    let n_mark0 = split.len() - 1
+    // No marker in the text: images go in front (the oracle
+    // recurses on PATCH * grids + text, whose split has one
+    // empty part per marker before the text).
+    let n_mark = if n_mark0 == 0 && !grids.is_empty() { grids.len() } else { n_mark0 }
+    let n_parts = if n_mark0 == 0 && !grids.is_empty() { grids.len() + 1 } else { eff_parts }
+    if n_mark != grids.len() {
+        fail .Msg { msg: muse_msg2("prompt has ", n_mark, " image placeholder(s) for ", grids.len()) }
+    }
+    let img_start = if toks.img_start is .Some(id) { id } else { fail .Msg { msg: "tokenizer has no <image_start|>" } }
+    let img_end = if toks.img_end is .Some(id) { id } else { fail .Msg { msg: "tokenizer has no <image_end|>" } }
+    let soft = if toks.patch is .Some(id) { id } else { img_start }
+    let bos = if toks.bos is .Some(id) { id } else { 200000 }
+    let total = 0u64
+    for i in 0..n_parts {
+        if i > 0 {
+            total = total + 1
+            let (nx, ny) = (grids[i - 1][0], grids[i - 1][1])
+            if !(nx > 0 && ny > 0) {
+                let parts: Vec<str> = Vec.new()
+                parts.push("image ")
+                parts.push(std.text.show(i - 1))
+                parts.push(" has an empty grid")
+                fail .Msg { msg: std.text.join(parts, "") }
+            }
+            total = total + nx * ny
+            total = total + 1
+        }
+        // In the no-marker recursion the marker parts are
+        // empty; the text is the last part.
+        let li = if n_mark0 == 0 && !grids.is_empty() {
+            if i < grids.len() { 0 } else { part_lens[0] }
+        } else { part_lens[i] }
+        total = total + li
+    }
+    let first: Option<u64> = if n_parts > 0 && part_lens[0] > 0 {
+        first_tok
+    } else { if n_mark > 0 { .Some(img_start) } else { .None } }
+    let first_is_bos = if first is .Some(id) { id == bos } else { false }
+    if !first_is_bos { total = total + 1 }
+    total
+}
+
+pub fn muse_raw_prompt_with_images(prompt: str, n_images: u64) -> str {
+    if n_images == 0 { return prompt.clone() }
+    if prompt.contains(MUSE_PATCH) { return prompt.clone() }
+    if prompt.contains(MUSE_IMAGE_MARK) { return prompt.replace(MUSE_IMAGE_MARK, MUSE_PATCH) }
+    if prompt.contains("<image>") { return prompt.replace("<image>", MUSE_PATCH) }
+    mg_cat(std.text.repeat(MUSE_PATCH, n_images), prompt.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Reply parsing
+// ---------------------------------------------------------------------------
+
+pub fn muse_unescape_xml(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+priv fn mg_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+priv fn mg_find_last(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from = 0u64
+    while mg_find_from(s.clone(), needle.clone(), from) is .Some(p) {
+        found = .Some(p)
+        from = p + 1
+    }
+    found
+}
+
+// One argument value's conversion (the oracle's three-way
+// split over serde_json).
+priv fn mg_arg_value(val: str) -> MuseJson {
+    let b = std.bytes.of_str(val.clone())
+    if !b.is_empty() && b[0] == 34 {
+        if mg_json_string(b.view_of(), 0) is .Some((s, after)) {
+            if mg_json_ws(b.view_of(), after) == b.len() { return .Str(s) }
+        }
+    }
+    if muse_json_parse(val.clone()) is .Some(v) { return v }
+    .Str(val.clone())
+}
+
+pub fn muse_parse_atem_calls(body: str, fallback: str) -> Vec<MuseCall> {
+    let calls: Vec<MuseCall> = Vec.new()
+    let rest = body.clone()
+    while mg_find_from(rest.clone(), "<atem:invoke", 0) is .Some(p) {
+        let after = rest[p + 12..rest.len()].clone()
+        let eq = if mg_find_from(after.clone(), "name=\"", 0) is .Some(x) { x } else {
+            rest = after.clone()
+            continue
+        }
+        let name_start = eq + 6
+        let endq = if mg_find_from(after[name_start..after.len()].clone(), "\"", 0) is .Some(x) { x } else { break }
+        let name0 = muse_unescape_xml(after[name_start..name_start + endq].clone())
+        let name = if name0.is_empty() { fallback.clone() } else { name0 }
+        let gt = if mg_find_from(after[name_start + endq..after.len()].clone(), ">", 0) is .Some(x) { x } else { break }
+        let body_start = name_start + endq + gt + 1
+        let (inner, after_invoke) = if mg_find_from(after[body_start..after.len()].clone(), "</atem:invoke>", 0) is .Some(e) {
+            (after[body_start..body_start + e].clone(), after[body_start + e + 13..after.len()].clone())
+        } else {
+            (after[body_start..after.len()].clone(), "")
+        }
+        let args: Vec<(str, MuseJson)> = Vec.new()
+        let r = inner.clone()
+        while mg_find_from(r.clone(), "<atem:parameter", 0) is .Some(pp) {
+            let a = r[pp + 15..r.len()].clone()
+            let peq = if mg_find_from(a.clone(), "name=\"", 0) is .Some(x) { x } else {
+                r = a.clone()
+                continue
+            }
+            let ns = peq + 6
+            let neq = if mg_find_from(a[ns..a.len()].clone(), "\"", 0) is .Some(x) { x } else { break }
+            let key = muse_unescape_xml(a[ns..ns + neq].clone())
+            let pgt = if mg_find_from(a[ns + neq..a.len()].clone(), ">", 0) is .Some(x) { x } else { break }
+            let vstart = ns + neq + pgt + 1
+            let (val, next) = if mg_find_from(a[vstart..a.len()].clone(), "</atem:parameter>", 0) is .Some(e) {
+                (a[vstart..vstart + e].clone(), a[vstart + e + 16..a.len()].clone())
+            } else {
+                (a[vstart..a.len()].clone(), "")
+            }
+            args.push((key, mg_arg_value(val)))
+            r = next
+        }
+        calls.push(MuseCall { name: name, args: .Obj(args) })
+        rest = after_invoke
+    }
+    calls
+}
+
+/// Parse a Muse Glimmer ATEM reply (`to=self` reasoning,
+/// `to=user`/`to=commentary` content, `to=<tool>` tool
+/// calls).
+pub fn muse_parse_reply(text: str, tools_allowed: bool) -> MuseParsed {
+    muse_parse_segments(text, tools_allowed, true)
+}
+
+// A bare segment can still become reasoning when the next
+// header arrives. A tool call can look like plain text
+// until its closing tag. Only expose unambiguous text
+// early.
+pub fn muse_parse_segments(text: str, tools_allowed: bool, finished: bool) -> MuseParsed {
+    let reasoning_parts: Vec<str> = Vec.new()
+    let content_parts: Vec<str> = Vec.new()
+    let calls: Vec<MuseCall> = Vec.new()
+    let i = 0u64
+    while i < text.len() {
+        let rel = if mg_find_from(text.clone(), MUSE_MESSAGE, i) is .Some(x) { x - i } else { break }
+        let mpos = i + rel
+        let header = text[i..mpos].clone()
+        let recip: Option<str> = if mg_find_last(header.clone(), " to=") is .Some(rp) {
+            .Some(header[rp + 4..header.len()].clone())
+        } else {
+            let trimmed_start = std.text.trim_start(header.clone())
+            if trimmed_start.starts_with("to=") {
+                .Some(trimmed_start[3..trimmed_start.len()].clone())
+            } else {
+                // A header with no recipient (bare
+                // <|start|>assistant or assistant) is a final
+                // reply to the user, as in llama.cpp where
+                // " to=user" is optional.
+                let h0 = std.text.trim(header.clone())
+                let h = if h0.starts_with(MUSE_START) { std.text.trim(h0[MUSE_START.len()..h0.len()].clone()) } else { h0 }
+                if !(h.is_empty() || h == "assistant") {
+                    i = mpos + MUSE_MESSAGE.len()
+                    continue
+                }
+                // Only the last segment of a turn is the
+                // final reply; an earlier bare segment is
+                // reasoning.
+                if text[mpos + MUSE_MESSAGE.len()..text.len()].clone().contains(MUSE_MESSAGE) {
+                    .Some("self")
+                } else { if finished { .Some("user") } else { .None } }
+            }
+        }
+        if recip is .None { break }
+        let recip_raw0 = if recip is .Some(r) { r } else { "" }
+        let recip_raw = std.text.trim(recip_raw0)
+        // Tolerate a stray retained <start|assistant prefix
+        // before the recipient.
+        let recip1 = if mg_find_last(recip_raw.clone(), MUSE_START) is .Some(x) {
+            recip_raw[x + MUSE_START.len()..recip_raw.len()].clone()
+        } else { recip_raw.clone() }
+        let recip2 = if recip1.starts_with("assistant") { std.text.trim(recip1[9..recip1.len()].clone()) } else { recip1.clone() }
+        let recip = std.text.trim(recip2)
+        let start = mpos + MUSE_MESSAGE.len()
+        let end = text.len()
+        let next_i = text.len()
+        for tag in [MUSE_EOM, MUSE_EOT, MUSE_START] {
+            if mg_find_from(text.clone(), tag.clone(), start) is .Some(p) {
+                if p < end { end = p; next_i = p + tag.len() }
+            }
+        }
+        let body = text[start..end].clone()
+        if recip == "self" {
+            reasoning_parts.push(body.clone())
+        } else { if recip == "user" || recip == "commentary" {
+            content_parts.push(body.clone())
+        } else {
+            if tools_allowed && !finished && end == text.len() { break }
+            let found = muse_parse_atem_calls(body.clone(), recip.clone())
+            if !found.is_empty() {
+                if tools_allowed {
+                    for c in found { calls.push(c.clone()) }
+                } else {
+                    content_parts.push(body.clone())
+                }
+            } else if !body.is_empty() {
+                content_parts.push(body.clone())
+            }
+        } }
+        i = next_i
+    }
+    MuseParsed {
+        reasoning: std.text.join(reasoning_parts, ""),
+        content: std.text.join(content_parts, ""),
+        calls: calls,
+    }
+}
+
+// Keep any suffix that could complete a marker on the next
+// token.
+pub fn muse_stable_prefix(s: str, markers: [str]) -> str {
+    let end = s.len()
+    for marker in markers {
+        // Proper prefixes of the marker at code-point
+        // boundaries (the oracle iterates char_indices; a
+        // boundary is a byte that is not a UTF-8
+        // continuation).
+        let mb = std.bytes.of_str(marker.clone())
+        for i in 1..mb.len() {
+            if (mb[i] & 192) != 128 {
+                let prefix = marker[0..i].clone()
+                if s.ends_with(prefix) && s.len() - i < end { end = s.len() - i }
+            }
+        }
+    }
+    s[0..end].clone()
+}
+
+@derive(Show)
+pub struct MuseStream {
+    pub raw: str,
+    pub reasoning: u64,
+    pub content: u64,
+}
+
+pub fn muse_stream_new() -> MuseStream {
+    MuseStream { raw: "", reasoning: 0, content: 0 }
+}
+
+// StreamReply::push as data (see the header): returns the
+// updated state, the (is_reasoning, delta) pairs to send in
+// order, and whether the push completed; when send_fails is
+// set, the first delta stops the push unsent, mirroring the
+// oracle's false return.
+pub fn muse_stream_push(st: MuseStream, piece: str, tools: bool, stops: [str], send_fails: bool) -> (MuseStream, Vec<(bool, str)>, bool) {
+    let raw = mg_cat(st.raw.clone(), piece)
+    let markers: Vec<str> = Vec.new()
+    markers.push(MUSE_START.clone())
+    markers.push(MUSE_EOM.clone())
+    markers.push(MUSE_EOT.clone())
+    markers.push(MUSE_MESSAGE.clone())
+    let text = muse_stable_prefix(raw.clone(), markers.view_of())
+    let parsed = muse_parse_segments(text, tools, false)
+    let deltas: Vec<(bool, str)> = Vec.new()
+    let reasoning_sent = st.reasoning
+    let content_sent = st.content
+    // Reasoning channel first, then content, as the oracle
+    // iterates them.
+    for channel in 0..2 {
+        let is_reasoning = channel == 0
+        let body = if is_reasoning { parsed.reasoning.clone() } else { parsed.content.clone() }
+        let sent = if is_reasoning { reasoning_sent } else { content_sent }
+        let end = body.len()
+        for stop in stops {
+            if mg_find_from(body.clone(), stop.clone(), 0) is .Some(p) { if p < end { end = p } }
+        }
+        let ready = muse_stable_prefix(body[0..end].clone(), stops)
+        if ready.len() > sent {
+            let delta = ready[sent..ready.len()].clone()
+            if !delta.is_empty() {
+                if send_fails {
+                    return (MuseStream { raw: raw, reasoning: reasoning_sent, content: content_sent }, deltas, false)
+                }
+                deltas.push((is_reasoning, delta))
+            }
+        }
+        if is_reasoning { reasoning_sent = ready.len() } else { content_sent = ready.len() }
+    }
+    (MuseStream { raw: raw, reasoning: reasoning_sent, content: content_sent }, deltas, true)
+}
+
+// Count the anchor in the block size. Grow only on a full
+// match and back off when most proposals were wasted. Keep
+// the decision local to this response. Returns (block,
+// pause).
+pub fn muse_next_block(block: u64, accepted: u64, max: u64) -> (u64, u64) {
+    // A miss even at one proposal costs a full draft pass.
+    // Decode four tokens directly before probing with one
+    // proposal again.
+    if accepted + 1 == block {
+        (if block * 2 < max { block * 2 } else { max }, 0)
+    } else { if block == 2 {
+        (2, 4)
+    } else { if accepted < block / 2 {
+        // Fall back to a single four-row GPU launch after a
+        // wide miss.
+        (if block > 4 { 4 } else { 2 }, 0)
+    } else {
+        (block, 0)
+    } } }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle module's tests, ported verbatim where
+// the surface allows (see the header for the stream
+// reduction), plus the port's own date and effort cases.
+// ---------------------------------------------------------------------------
+
+test "muse stream sends explicit text before eos without leaking tags or stops" {
+    let st = muse_stream_new()
+    let content_got = ""
+    let reasoning_got = ""
+    let full = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>café STOP hidden"
+    // Feed one code point at a time, as the oracle test does.
+    let bounds: Vec<u64> = Vec.new()
+    bounds.push(0)
+    for ch in full.chars() { bounds.push(bounds[bounds.len() - 1] + mg_utf8_len(ch)) }
+    for ci in 0..bounds.len() - 1 {
+        let piece = full[bounds[ci]..bounds[ci + 1]].clone()
+        let (nst, deltas, ok) = muse_stream_push(st, piece, true, ["STOP"], false)
+        st = nst
+        assert ok
+        for (r, delta) in deltas {
+            if r { reasoning_got = mg_cat(reasoning_got, delta.clone()) } else { content_got = mg_cat(content_got, delta.clone()) }
+        }
+    }
+    assert content_got == "café " && reasoning_got == "plan"
+    assert st.content == "café ".len()
+    assert st.reasoning == 4
+}
+
+test "muse stream holds ambiguous headers and tool arguments" {
+    let st = muse_stream_new()
+    let (st1, d1, ok1) = muse_stream_push(st, "<|message|>private", true, [], false)
+    assert ok1 && d1.is_empty()
+    let (st2, d2, ok2) = muse_stream_push(st1, "<|eom|>assistant to=write<|message|><atem:func", true, [], false)
+    assert ok2
+    let got = ""
+    for (r, delta) in d2 {
+        assert r
+        got = mg_cat(got, delta.clone())
+    }
+    assert got == "private"
+    let (_, _, ok3) = muse_stream_push(muse_stream_new(), "to=user<|message|>hi", false, [], true)
+    assert !ok3
+    let _ = st2
+}
+
+test "muse block tracks acceptance within drafter limits" {
+    let b = 4u64
+    for (accepted, expected) in [(3u64, 8u64), (7, 16), (15, 16), (11, 16), (3, 4), (1, 2), (0, 2), (1, 4), (2, 4)] {
+        let (nb, _) = muse_next_block(b, accepted, 16)
+        b = nb
+        assert b == expected
+    }
+    assert muse_next_block(4, 3, 6) == (6, 0)
+    assert muse_next_block(2, 1, 2) == (2, 0)
+    assert muse_next_block(2, 0, 16) == (2, 4)
+    assert muse_next_block(2, 1, 16) == (4, 0)
+}
+
+test "muse renders system and user turns" {
+    let msgs: Vec<MuseMsg> = Vec.new()
+    msgs.push(muse_msg_new("user", "hi"))
+    let p = muse_render(msgs.view_of(), [], "high", "2026-12-29")
+    assert p.starts_with(MUSE_BOS)
+    assert p.contains("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs")
+    assert p.contains("Reasoning strength: 256.")
+    assert p.contains("# Valid recipients: \"self\", \"commentary\", \"user\".")
+    assert p.contains("<|start|>user<|message|>hi<|eot|>")
+    assert p.ends_with("<|start|>assistant")
+}
+
+test "muse renders image marker without extra newlines" {
+    let content = mg_join3("look\n", MUSE_IMAGE_MARK, "\ncloser")
+    let msgs: Vec<MuseMsg> = Vec.new()
+    msgs.push(muse_msg_new("user", content))
+    let p = muse_render(msgs.view_of(), [], "low", "2026-12-29")
+    assert p.contains(mg_cat("look", mg_cat(MUSE_PATCH, "closer")))
+}
+
+test "muse parses reasoning content and tool call" {
+    let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hi<|eot|>"
+    let p = muse_parse_reply(raw, false)
+    assert p.reasoning == "plan" && p.content == "hi"
+    let raw2 = " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+    let p2 = muse_parse_reply(raw2, true)
+    assert p2.calls.len() == 1
+    assert p2.calls[0].name == "write"
+}
+
+test "muse parses bare assistant final reply as content" {
+    let raw = " to=self<|message|>plan<|eom|><|start|>assistant<|message|>Sliding window attention is local.<|eot|>"
+    let p = muse_parse_reply(raw, false)
+    assert p.reasoning == "plan" && p.content == "Sliding window attention is local."
+    let raw2 = " to=self<|message|>plan<|eom|>assistant<|message|>hi<|eot|>"
+    let p2 = muse_parse_reply(raw2, false)
+    assert p2.reasoning == "plan" && p2.content == "hi"
+    let p3 = muse_parse_reply("<|message|>hi<|eot|>", false)
+    assert p3.reasoning == "" && p3.content == "hi"
+    // A multi-turn reply can open with a bare <|message|>
+    // reasoning segment.
+    let raw4 = "<|message|>plan<|eom|><|start|>assistant<|message|>Mistral 7B uses it.<|eot|>"
+    let p4 = muse_parse_reply(raw4, false)
+    assert p4.reasoning == "plan" && p4.content == "Mistral 7B uses it."
+}
+
+test "muse parses unspaced recipient at header start" {
+    let raw = "to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Denver</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+    let p = muse_parse_reply(raw, true)
+    assert p.reasoning == "plan" && p.content == "checking"
+    assert p.calls.len() == 1
+    assert p.calls[0].name == "get_weather"
+    assert muse_json_dump(p.calls[0].args.clone()) == "{\"city\": \"Denver\"}"
+}
+
+test "muse keeps existing recipients and skips unknown bare headers" {
+    let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hi<|eot|>"
+    let p = muse_parse_reply(raw, false)
+    assert p.reasoning == "plan" && p.content == "hi"
+    let raw2 = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>note<|eot|>"
+    let p2 = muse_parse_reply(raw2, false)
+    assert p2.reasoning == "plan" && p2.content == "note"
+    let p3 = muse_parse_reply("<|start|>user<|message|>not a reply<|eot|>", false)
+    assert p3.reasoning == "" && p3.content == ""
+}
+
+test "muse today civil date" {
+    assert muse_today(0) == "1970-01-01"
+    assert muse_today(951782400) == "2000-02-29"
+    assert muse_today(1772236800) == "2026-02-28"
+    assert muse_today(1798502400) == "2026-12-29"
+}
+
+test "muse effort mapping" {
+    assert muse_effort_value("low")? == ("low", 8)
+    assert muse_effort_value("max")? == ("xhigh", 512)
+    let bad = try { muse_effort_value("turbo")?; false } catch { _ => true }
+    assert bad
+    assert muse_effort_for(.None, .None) == "xhigh"
+    assert muse_effort_for(.Some(false), .None) == "low"
+    assert muse_effort_for(.None, .Some("none")) == "low"
+    assert muse_effort_for(.None, .Some("0.3")) == "medium"
+    assert muse_effort_for(.None, .Some("0.9")) == "xhigh"
+    assert muse_effort_for(.None, .Some("  ")) == "xhigh"
+}
+
+test "muse count prompt tokens arithmetic" {
+    let toks = MuseTokIds { img_start: .Some(10), img_end: .Some(11), patch: .Some(12), bos: .Some(1) }
+    // One mark, a 2x3 grid, parts of 2 and 1 tokens, BOS
+    // already first (first_tok == bos).
+    let grids: Vec<Vec<u64>> = Vec.new()
+    grids.push([2, 3])
+    let n = muse_count_prompt_tokens(mg_cat("ab", mg_cat(MUSE_PATCH, "c")), grids.view_of(), toks, [2, 1], .Some(1))?
+    // 2 + (1 + 6 + 1) + 1 = 11, no BOS insertion.
+    assert n == 11
+    // No marks and no images: BOS inserted when the first
+    // token is not BOS.
+    let n2 = muse_count_prompt_tokens("hello", [], toks, [5], .Some(9))?
+    assert n2 == 6
+    // Mismatched grids fail.
+    let bad = try { muse_count_prompt_tokens(mg_cat("a", MUSE_PATCH), [], toks, [1, 0], .None)?; false } catch { _ => true }
+    assert bad
+}

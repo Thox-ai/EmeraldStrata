@@ -1,0 +1,306 @@
+// EmeraldStrata — emerald/src/muse_glimmer_dflash.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/muse_glimmer/dflash.rs (558 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 15): the drafter's CONFIG derivation is
+// ported completely and its two pure kernels are ported with
+// both oracle tests —
+//   - muse_dflash_spec: every metadata read of
+//     MuseDFlash::load with the oracle's defaults (block_count
+//     5, embedding_length 2560, head_count 20, head_count_kv 5,
+//     key_length 128, eps 1e-5, rope freq_base 10_000_000,
+//     block_size 8, conv_kernel_size 0, conv_group_size 16,
+//     sliding_window 0, mask_token_id 259_839 via
+//     tokenizer.ggml.mask_token_id then dflash.mask_token_id),
+//     the sliding-window pattern rule (window 0: all false;
+//     else the pattern array when its length matches, else
+//     all true), target_layers (the GGUF stores 1-indexed
+//     hidden-state IDs; the port subtracts 1 saturating, and
+//     the fallback is [1, 6, 11, 16, 21]), both validations
+//     with the oracle's error strings, and the selector
+//     presence rule (selector_rank > 0 and the
+//     selector_hidden.weight tensor exists; rank/top_k
+//     defaults 0 / 16);
+//   - muse_rope_neox_inplace (NeoX rotary over supplied rows,
+//     f32 frequencies exactly as the oracle computes them);
+//   - muse_dflash2_conv (the GroupedDynamicCausalConv scalar
+//     form, prepare part 0 and finish part 1).
+// silu is the ops port's `silu` (the same formula the oracle
+// file defines locally).
+//
+// NOT PORTED (declared, Mat / target-model bound): the
+// weight loading itself (Mat::load / vec_f32 over the GGUF
+// tensors), open's mmap ownership, commit_ctx and
+// draft_block — they run over deepseek::mat matrices and the
+// target MuseModel (embed_tok / lm_head_rows), with rayon
+// parallel attention in draft_block; and reset's cache
+// clearing rides on the loaded drafter. Their host math is
+// the ported kernels above plus the deepseek mat port's
+// matvec forms, assembled only when the Mat surface is
+// callable from Emerald.
+
+namespace emeraldstrata
+
+@derive(Show)
+pub struct MuseDfSpec {
+    pub block_size: u64,
+    pub mask_token_id: u64,
+    // 0-indexed target layer outputs to capture.
+    pub target_layers: Vec<u64>,
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub conv_k: u64,
+    pub conv_gs: u64,
+    pub swa_window: u64,
+    // Per-layer sliding-window flag
+    // (dflash.attention.sliding_window_pattern).
+    pub swa: Vec<bool>,
+    pub selector_rank: u64,
+    pub selector_top_k: u64,
+    pub has_selector: bool,
+}
+
+priv fn df_u(g: Gguf, key: str, def: u64) -> u64 {
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { def }
+    } else { def }
+}
+
+priv fn df_f(g: Gguf, key: str, def: f32) -> f32 {
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { def }
+    } else { def }
+}
+
+pub fn muse_dflash_spec(g: Gguf) -> MuseDfSpec fails { MuseError } {
+    let n_layer = df_u(g, "dflash.block_count", 5)
+    let n_embd = df_u(g, "dflash.embedding_length", 2560)
+    let n_head = df_u(g, "dflash.attention.head_count", 20)
+    let n_head_kv = df_u(g, "dflash.attention.head_count_kv", 5)
+    let head_dim = df_u(g, "dflash.attention.key_length", 128)
+    let eps = df_f(g, "dflash.attention.layer_norm_rms_epsilon", 0.00001)
+    let rope_base = df_f(g, "dflash.rope.freq_base", 10000000.0)
+    let block_size = df_u(g, "dflash.block_size", 8)
+    let conv_k = df_u(g, "dflash.conv_kernel_size", 0)
+    let conv_gs = df_u(g, "dflash.conv_group_size", 16)
+    let swa_window = df_u(g, "dflash.attention.sliding_window", 0)
+    let swa: Vec<bool> = Vec.new()
+    if swa_window == 0 {
+        for _ in 0..n_layer { swa.push(false) }
+    } else {
+        let pat: Vec<bool> = Vec.new()
+        if g.meta.lookup("dflash.attention.sliding_window_pattern") is .Some(v) {
+            if v.as_arr() is .Some(a) {
+                for x in a { if x.as_u64() is .Some(m) { pat.push(m != 0) } }
+            }
+        }
+        if pat.len() == n_layer {
+            for b in pat { swa.push(b) }
+        } else {
+            for _ in 0..n_layer { swa.push(true) }
+        }
+    }
+    let mask_token_id = df_u(g, "tokenizer.ggml.mask_token_id", df_u(g, "dflash.mask_token_id", 259839))
+    if !(n_embd > 0 && n_head > 0 && n_head_kv > 0 && n_head % n_head_kv == 0 && head_dim > 0) {
+        let parts: Vec<str> = Vec.new()
+        parts.push("bad DFlash attention shape: hidden ")
+        parts.push(std.text.show(n_embd))
+        parts.push(", heads ")
+        parts.push(std.text.show(n_head))
+        parts.push("/")
+        parts.push(std.text.show(n_head_kv))
+        parts.push(", head_dim ")
+        parts.push(std.text.show(head_dim))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    if conv_k > 0 && !(conv_gs > 0 && n_embd % conv_gs == 0) {
+        let parts: Vec<str> = Vec.new()
+        parts.push("bad DFlash conv group: size ")
+        parts.push(std.text.show(conv_gs))
+        parts.push(", hidden ")
+        parts.push(std.text.show(n_embd))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    // `dflash.target_layers` in GGUF stores 1-indexed
+    // hidden-state IDs (e.g. [2, 7, 12, 17, 22]), corresponding
+    // to 0-indexed layer outputs [1, 6, 11, 16, 21].
+    let target_layers: Vec<u64> = Vec.new()
+    if g.meta.lookup("dflash.target_layers") is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            for x in a {
+                if x.as_u64() is .Some(id) { target_layers.push(if id > 0 { id - 1 } else { 0 }) }
+            }
+        }
+    }
+    if target_layers.is_empty() {
+        for t in [1u64, 6, 11, 16, 21] { target_layers.push(t) }
+    }
+    let selector_rank = df_u(g, "dflash.selector_rank", 0)
+    let selector_top_k = df_u(g, "dflash.selector_top_k", 16)
+    let has_selector = selector_rank > 0 && g.tensors.lookup("selector_hidden.weight") is .Some(_)
+    MuseDfSpec {
+        block_size: block_size,
+        mask_token_id: mask_token_id,
+        target_layers: target_layers,
+        n_layer: n_layer,
+        n_embd: n_embd,
+        n_head: n_head,
+        n_head_kv: n_head_kv,
+        head_dim: head_dim,
+        eps: eps,
+        rope_base: rope_base,
+        conv_k: conv_k,
+        conv_gs: conv_gs,
+        swa_window: swa_window,
+        swa: swa,
+        selector_rank: selector_rank,
+        selector_top_k: selector_top_k,
+        has_selector: has_selector,
+    }
+}
+
+// NeoX-style rotary embedding in-place on `n_heads` heads of
+// dimension `hd` at position `pos`.
+pub fn muse_rope_neox_inplace(mut v: Vec<f32>, n_heads: u64, hd: u64, pos: u64, base: f32) {
+    let half = hd / 2
+    let p = pos.to_f32()
+    for i in 0..half {
+        let inv_freq = std.f32.pow(base, -2.0 * i.to_f32() / hd.to_f32())
+        let (si, co) = std.f32.sin_cos(p * inv_freq)
+        for h in 0..n_heads {
+            let off = h * hd
+            let a = v[off + i]
+            let b = v[off + i + half]
+            v[off + i] = a * co - b * si
+            v[off + i + half] = a * si + b * co
+        }
+    }
+}
+
+// DFlash2 `GroupedDynamicCausalConv` (matches
+// src/vulkan/shaders/dflash2_conv.comp).
+// `x`: [T, H], `dyn_w`: [T, 2, K, G], `base`: [2, K, H],
+// `part`: 0 (prepare) or 1 (finish).
+pub fn muse_dflash2_conv(x: [f32], dyn_w: [f32], base: [f32], h: u64, gs: u64, k: u64, t_len: u64, part: u64) -> Vec<f32> {
+    let g_cnt = h / gs
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..t_len * h { out.push(0.0) }
+    for t in 0..t_len {
+        for off in 0..k {
+            if t >= off {
+                for i in 0..h {
+                    let d = dyn_w[((t * 2 + part) * k + off) * g_cnt + i / gs]
+                    out[t * h + i] = out[t * h + i] + (base[(part * k + off) * h + i] + d) * x[(t - off) * h + i]
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle file's two tests, ported verbatim, plus
+// the port's own spec-derivation tests (the oracle file has
+// no load test).
+// ---------------------------------------------------------------------------
+
+test "muse draft rope matches per head rotation" {
+    let (nh, hd, base) = (4u64, 128u64, 500000.0f32)
+    for pos in [0u64, 2047, 8192, 1048575] {
+        let x: Vec<f32> = Vec.new()
+        for i in 0..nh * hd { x.push((i.to_f32() - 200.0) / 53.0) }
+        let expected = x.clone()
+        for head0 in 0..nh {
+            for i in 0..hd / 2 {
+                let freq = std.f32.pow(base, -2.0 * i.to_f32() / hd.to_f32())
+                let (s, c) = std.f32.sin_cos(pos.to_f32() * freq)
+                let off = head0 * hd
+                let a = expected[off + i]
+                let b = expected[off + i + hd / 2]
+                expected[off + i] = a * c - b * s
+                expected[off + i + hd / 2] = a * s + b * c
+            }
+        }
+        muse_rope_neox_inplace(mut x, nh, hd, pos, base)
+        assert x == expected
+    }
+}
+
+test "muse grouped conv matches scalar prepare and finish" {
+    let (h, gs, k, nt) = (12u64, 4u64, 3u64, 5u64)
+    let x: Vec<f32> = Vec.new()
+    for i in 0..nt * h { x.push((i.to_f32() - 32.0) / 16.0) }
+    let basev: Vec<f32> = Vec.new()
+    for i in 0..2 * k * h { basev.push((i.to_f32() - 32.0) / 16.0) }
+    let dyn_w: Vec<f32> = Vec.new()
+    for i in 0..nt * 2 * k * (h / gs) { dyn_w.push((i.to_f32() - 32.0) / 16.0) }
+    for part in 0..2 {
+        let y = muse_dflash2_conv(x.view_of(), dyn_w.view_of(), basev.view_of(), h, gs, k, nt, part)
+        for t in 0..nt {
+            for i in 0..h {
+                let sum = 0.0f32
+                let upto = if k < t + 1 { k } else { t + 1 }
+                for off in 0..upto {
+                    let d = dyn_w[((t * 2 + part) * k + off) * (h / gs) + i / gs]
+                    sum = sum + (basev[(part * k + off) * h + i] + d) * x[(t - off) * h + i]
+                }
+                assert y[t * h + i] == sum
+            }
+        }
+    }
+}
+
+priv fn muse_df_test_gguf(with_layers: bool) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    if with_layers {
+        let a: Vec<Value> = Vec.new()
+        for id in [2u64, 7, 12, 17, 22] { a.push(.U32(id.to_u32())) }
+        meta.insert("dflash.target_layers", .Arr(a))
+    }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+test "muse dflash spec defaults and target layers" {
+    let s = muse_dflash_spec(muse_df_test_gguf(false))?
+    assert s.n_layer == 5 && s.n_embd == 2560 && s.n_head == 20 && s.n_head_kv == 5 && s.head_dim == 128
+    assert s.block_size == 8 && s.conv_k == 0 && s.conv_gs == 16 && s.swa_window == 0
+    assert s.eps == 0.00001 && s.rope_base == 10000000.0
+    assert s.mask_token_id == 259839
+    assert s.target_layers == [1, 6, 11, 16, 21]
+    assert s.swa == [false, false, false, false, false]
+    assert !s.has_selector && s.selector_top_k == 16
+    let s2 = muse_dflash_spec(muse_df_test_gguf(true))?
+    assert s2.target_layers == [1, 6, 11, 16, 21]
+}
+
+test "muse dflash spec swa pattern and validation" {
+    let g = muse_df_test_gguf(false)
+    g.meta.insert("dflash.attention.sliding_window", .U32(128))
+    let a: Vec<Value> = Vec.new()
+    for id in [1u64, 0, 1, 0, 1] { a.push(.U32(id.to_u32())) }
+    g.meta.insert("dflash.attention.sliding_window_pattern", .Arr(a))
+    let s = muse_dflash_spec(g)?
+    assert s.swa == [true, false, true, false, true]
+    // A pattern of the wrong length falls back to all true.
+    let g2 = muse_df_test_gguf(false)
+    g2.meta.insert("dflash.attention.sliding_window", .U32(128))
+    let a2: Vec<Value> = Vec.new()
+    a2.push(.U32(1))
+    g2.meta.insert("dflash.attention.sliding_window_pattern", .Arr(a2))
+    let s2 = muse_dflash_spec(g2)?
+    assert s2.swa == [true, true, true, true, true]
+    // Bad head geometry fails.
+    let g3 = muse_df_test_gguf(false)
+    g3.meta.insert("dflash.attention.head_count_kv", .U32(7))
+    let bad = try { muse_dflash_spec(g3)?; false } catch { _ => true }
+    assert bad
+}
