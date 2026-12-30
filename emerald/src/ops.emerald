@@ -31,14 +31,10 @@
 //     is_raw_greedy does not test it, pick/accept run without the grammar
 //     branch, and note() does not forward accepted tokens to a
 //     constraint. Everything else in the Sampler is complete.
-//   - seed(None): the oracle reads the system clock (SystemTime), which
-//     no ported module uses; seed fails NotPorted for .None instead of
-//     inventing a clock. seed(.Some(s)) is exact.
-//   - dry_breakers(tok, model): needs the Tokenizer's BPE decode (itself
-//     a declared stub in tokenizer.emerald) plus a process-global Mutex
-//     cache; Blood 0.0.26 std has neither. It fails NotPorted. The Sampler
-//     carries its breaker table as an owned Vec<bool> field, exactly the
-//     data dry_penalties consumes.
+//   - seed(None): the oracle reads the system clock. This module has no
+//     effects, so seed fails for .None; a caller that wants the clock reads
+//     it and passes the number. seed(.Some(s)) is exact.
+//   - dry_breakers' cache per model name: the Sampler owns its table.
 //
 // Representational adaptations (declared, not silent):
 //   - In-place `&mut [f32]` parameters become `mut Vec<f32>` parameters
@@ -563,18 +559,24 @@ pub fn sampler_greedy() -> Sampler {
     }
 }
 
-// A nonzero xorshift state from `s`, or from the clock. The clock branch
-// is NOT PORTED (see the header): .None fails NotPorted.
+// A nonzero xorshift state from `s`. The oracle's .None reads the clock,
+// which this module leaves to its caller (see the header).
 pub fn seed(s: Option<u64>) -> u64 fails { OpsError } {
-    let v = s ?? fail .NotPorted { what: "seed from the system clock (std time unported)" }
+    let v = s ?? fail .NotPorted { what: "seed from the system clock (pass a number)" }
     std.u64.wrapping_mul(v, 11400714819323198485) | 1
 }
 
-// NOT PORTED: dry_breakers(tok, model) — needs the Tokenizer's BPE
-// decode (a declared stub in tokenizer.emerald) and a process-global
-// Mutex cache, neither of which Blood 0.0.26 std provides here.
-pub fn dry_breakers() -> Vec<bool> fails { OpsError } {
-    fail .NotPorted { what: "dry_breakers (tokenizer BPE decode and global cache unported)" }
+// The tokens whose text has a newline, colon, quote or asterisk: DRY never
+// matches across one. (Rust oracle: `dry_breakers`, which also caches the
+// table per model name; here the caller keeps it.)
+pub fn dry_breakers(tok: Tokenizer) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(tok.tokens.len())
+    for id in 0..tok.tokens.len() {
+        let hit = false
+        for b in tokenizer_bytes_of(tok, id) { if b == 10 || b == 58 || b == 34 || b == 42 { hit = true } }
+        out.push(hit)
+    }
+    out
 }
 
 // True when any sampling penalty is active, so raw unpenalized GPU

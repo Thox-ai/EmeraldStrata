@@ -19,7 +19,7 @@
 //     Max system block, the tools header (the tools
 //     themselves arrive as caller-supplied dump texts, the
 //     raon_chat precedent: Json::dump of the function
-//     object has no Blood equivalent), the per-role blocks
+//     object is not ported), the per-role blocks
 //     (user; assistant with the reasoning split — explicit
 //     reasoning kept, else the content's last <think>
 //     segment before </think>, the answer trimmed — and

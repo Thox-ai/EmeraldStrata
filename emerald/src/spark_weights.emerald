@@ -38,10 +38,9 @@
 // Loader::new's GGUF/JSON validation body — it parses the
 // model_json / ngram_json metadata strings with serde_json
 // and compares the whole expected-config object (the v1
-// table and the v11 overrides) field by field. Blood
-// 0.0.26 has no serde_json equivalent (the established
-// hand-rolled JSON limits are declared in the chat ports);
-// the scalar checks that body performs after parsing ARE
+// table and the v11 overrides) field by field.
+// Not started; std.json reads such text (runtime_bpe
+// reads Spark's tokenizer JSON with it). The scalar checks that body performs after parsing ARE
 // ported above. Loader::tensor's GGUF lookup itself (the
 // missing-tensor / dims / type error assembly over a live
 // Gguf) binds to the file's tensor table and raw_bytes
@@ -190,8 +189,7 @@ pub fn sparkw_loop_policy_ok(policy: str) -> bool { policy == "direct_first" }
 pub fn sparkw_dim(v11: bool) -> u64 { if v11 { 512 } else { 256 } }
 
 // NOT PORTED: Loader::new's expected-config comparison
-// over the parsed model_json / ngram_json (serde_json has
-// no Blood equivalent; see the header).
+// over the parsed model_json / ngram_json (see the header).
 pub fn sparkw_loader_new() -> () fails { SparkWError } {
     fail .NotPorted { what: "spark Loader::new (GGUF metadata JSON validation; serde_json)" }
 }

@@ -38,11 +38,8 @@
 //     KV heads): the port runs the oracle's sequential branches,
 //     which process the same independent groups in the same order;
 //     outputs are identical, only wall-clock differs.
-//   - cpu_flash_attn_enabled's env read (STRATA_CPU_FLASH_ATTN):
-//     Blood 0.0.26 has no confirmed env-var getter (the same gap
-//     declared in main.emerald); the function fails NotPorted and
-//     callers pass `enabled` explicitly, as Mellum does in the
-//     oracle.
+//   - The runtime does not call this path yet; callers pass
+//     cpu_flash_attn_enabled() as `enabled`, as Mellum does in the oracle.
 //
 // Representational adaptations (declared, not silent):
 //   - The oracle's const-generic flash_group<H> becomes a runtime
@@ -70,9 +67,9 @@ pub const TILE_KV: u64 = 64
 // kept for parity of the module surface.
 pub const PARALLEL_MIN_CELLS: u64 = 32
 
-// NOT PORTED: the env gate (see the header).
-pub fn cpu_flash_attn_enabled() -> bool fails { ModelError } {
-    fail .NotPorted { what: "cpu_flash_attn_enabled env read (STRATA_CPU_FLASH_ATTN; no Blood env getter)" }
+// Opt-in: STRATA_CPU_FLASH_ATTN=1. (The oracle caches the answer.)
+pub fn cpu_flash_attn_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("STRATA_CPU_FLASH_ATTN") == .Some("1")
 }
 
 // Widen f16 values into f32 (scalar form; the oracle's AVX+F16C form

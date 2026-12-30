@@ -8,12 +8,12 @@ Download the release. It needs Linux x86-64 with AVX2 and glibc 2.34 or later (U
 
 ```sh
 p=linux-x86_64     # on a Mac: p=macos-arm64
-curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.0/emeraldstrata-0.1.0-$p.tar.gz
-tar xzf emeraldstrata-0.1.0-$p.tar.gz && cd emeraldstrata-0.1.0-$p
+curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.1/emeraldstrata-0.1.1-$p.tar.gz
+tar xzf emeraldstrata-0.1.1-$p.tar.gz && cd emeraldstrata-0.1.1-$p
 ./emeraldstrata version
 ```
 
-On a Mac, use `curl` as shown. The build is not notarized by Apple, and macOS blocks the copy a browser saves.
+The Mac build is notarized by Apple. macOS checks that online the first time you run it.
 
 You can also [build it yourself](#build-it-yourself).
 

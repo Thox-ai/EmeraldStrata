@@ -40,7 +40,7 @@
 //   env), cold_ranges_for_next's mmap ranges (its ranking rule is
 //   cold_experts' and is ported there).
 // - Env reads: ExpertAddressing::from_env and the settle mode read
-//   arrive as parameters (no Blood env getter).
+//   arrive as parameters.
 //
 // Declared substitutions: usize becomes u64; GgmlType in Mat is
 // carried as its u32 discriminant (mat_ty) since the geometry never

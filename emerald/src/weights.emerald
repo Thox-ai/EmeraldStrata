@@ -34,8 +34,8 @@
 //     helpers, DirectRows (O_DIRECT pread), warn_compressed_fs's file
 //     reading, mlock_experts_asked / on (env vars), fits_ram / ram_budget
 //     / mapped_bytes (atomics + the memory module, unported) and
-//     uncompressed_file (ioctl). Blood 0.0.26's std exposes none of the
-//     FFI / atomic / thread surface these need.
+//     uncompressed_file (ioctl). Not started: Blood has `extern` for the
+//     system calls, std.sync.Atomic, std.tasks and std.sys.Env.
 //   - bake_lora: needs the model module's Lora type (unported) and the
 //     memory module's available_ram. weights_clear_baked IS ported (it
 //     only walks the lora_baked set, which stays empty until bake_lora
@@ -216,7 +216,6 @@ priv fn tensor_of(g: Gguf, t: TensorInfo) -> Tensor fails { WeightsError } {
     } catch {
         GgufError.Msg { msg } => fail .Msg { msg: msg },
         GgufError.Truncated => fail .Msg { msg: "GGUF truncated" },
-        GgufError.NotPorted { what } => fail .NotPorted { what: what },
     }
     // The NVFP4 `<stem>.scale` companion, when it is an F32 scalar.
     let scale = tensor_scale_of(g, t)
@@ -233,7 +232,6 @@ priv fn tensor_scale_of(g: Gguf, t: TensorInfo) -> f32 {
     } catch {
         GgufError.Msg { .. } => return 1.0,
         GgufError.Truncated => return 1.0,
-        GgufError.NotPorted { .. } => return 1.0,
     }
     if b.len() != 4 { return 1.0 }
     std.f32.from_bits(b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24))

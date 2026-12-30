@@ -11,7 +11,7 @@
 //   - raon_render: the ChatML SFT template in full — the
 //     tools header (the tools themselves arrive as
 //     caller-supplied dump texts, the nemochonk_chat
-//     precedent: Json::dump has no Blood equivalent; the
+//     precedent: Json::dump is not ported; the
 //     header text, the first-system fold-in and the
 //     IM_END close are the oracle's byte-for-byte), the
 //     system/user blocks, the assistant split (explicit

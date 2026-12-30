@@ -23,8 +23,8 @@
 //   LookupPrivilegeValue / AdjustTokenPrivileges
 //   (enable_privileges and its outcome tallies), and
 //   SoftQuotaTrimmer::trim's SetProcessWorkingSetSizeEx /
-//   SetProcessWorkingSetSize variant attempts. Blood 0.0.26 has no
-//   Win32 bindings in this port; the oracle's Windows-gated
+//   SetProcessWorkingSetSize variant attempts. Not started
+//   (`extern` covers them, on a Windows build); the oracle's Windows-gated
 //   privilege tests stay unported with the FFI, as does its
 //   non-Windows stub test (it asserts the stub's FFI-absence
 //   behaviour, which is the declared NOT PORTED itself).

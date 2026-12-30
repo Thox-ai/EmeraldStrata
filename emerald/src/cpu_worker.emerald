@@ -19,8 +19,8 @@
 // - Threading: the CpuWorker itself (spawn/join, the spin/sleep wait
 //   loops wait_req / wait_req_hot, Rayon broadcast), HostExperts /
 //   ModelExperts (bound to the Model forward and cpu_moe threaded
-//   experts), and Drop. Blood 0.0.26 has no thread spawn/sync; the
-//   waits are ported as the single-step predicates the loops evaluate
+//   experts), and Drop. Not started; Blood has std.tasks and
+//   std.sync.Atomic, which rt_matmul already uses. The waits are ported as the single-step predicates the loops evaluate
 //   per iteration (cw_wait_check, cw_wait_done_step), never as loops
 //   over real time. The oracle's timing tests (a wait naps, the hot
 //   wait sees late requests) are thread/clock tests and stay unported.
@@ -28,8 +28,8 @@
 //   process-wide atomics; tail_select and the report take the rank and
 //   the counters as parameters and return the deltas instead.
 // - OS: core pinning (pin_cores / first_sibling read Linux sysfs,
-//   set_affinity is sched_setaffinity FFI, pin_host) — no Blood
-//   counterpart; n_cores' counting rule is ported as a pure function
+//   set_affinity is sched_setaffinity FFI, pin_host): not started;
+//   std.sys.Fs and `extern` cover them. n_cores' counting rule is ported as a pure function
 //   over a supplied sibling table (cw_count_physical_cores).
 // - FFI / SIMD: read_wc's SSE4.1 streaming-load path is NOT PORTED and
 //   not faked; the port is the oracle's scalar copy path, which is
@@ -248,8 +248,8 @@ pub fn cw_wait_done_step(done_word: u32, seq: u32, stopped: bool, elapsed_us: u6
 
 // The wait timeout in milliseconds from a STRATA_CPU_WAIT_TIMEOUT_MS
 // value (the oracle's wait_timeout): a parsed value above zero wins,
-// anything else is the 30 s default. The env read itself is NOT
-// PORTED (no Blood env getter); the value arrives as a parameter.
+// anything else is the 30 s default. The caller reads the
+// environment; the value arrives as a parameter.
 pub fn cw_wait_timeout_ms(env_value: Option<str>) -> u64 {
     match env_value {
         .Some(s) => match cw_parse_u64(s) {

@@ -50,9 +50,10 @@
 //     open_with_ple / head / arch, the split-shard loop, the PLE shard
 //     substitution (add_ple / take_ple), page-cache preloading and its
 //     deferred state, the --arena anonymous-memory copy, mlock of expert
-//     pages, weights::* RAM accounting. These need mmap, threads, env vars
-//     and OS page-cache control; Blood 0.0.26's std does not expose them.
-//     gguf_open and gguf_write_file below are loud NOT PORTED stubs.
+//     pages, weights::* RAM accounting. rt_open_gguf (runtime_cpu.emerald)
+//     reads a whole file into memory instead. Blood has the pieces for the
+//     rest (std.os.mmap_ro_fd, std.tasks, std.sys.Env); it is not done yet.
+//   - write_gguf_file: not started; it needs only std.sys.Fs.
 //   - (Phase 3) The multi-shard forms of expert_ranges / mlock_experts:
 //     gguf_expert_ranges below is the single-file form; mlock itself is
 //     FFI page locking and stays with the weights module's NOT PORTED set.
@@ -61,7 +62,7 @@
 //     convert_safetensors_dflash_to_gguf, is_dflash_config. (The two pure
 //     codebook helpers with oracle tests are ported above.)
 //   - preload_ple_enabled / preload_ple_page_cache / preload_defer_in_serve:
-//     env-var and background-thread behaviour; not ported.
+//     environment and background-thread behaviour; not started.
 //
 // Oracle tests ported (in-language test blocks below): the pure-logic cases
 // of the oracle's gguf test module — codebook orientation (incl. the
@@ -83,7 +84,6 @@ pub const PLE_TENSOR: str = "per_layer_token_embd.weight"
 pub enum GgufError {
     Truncated,
     Msg { msg: str },
-    NotPorted { what: str },
 }
 
 @derive(Eq, Show)
@@ -323,18 +323,6 @@ pub fn gguf_parse(move data: Vec<u8>) -> Gguf fails { GgufError } {
     Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: data, data_offset: data_offset }
 }
 
-// NOT PORTED: the oracle's Gguf.open reads a file from disk and memory-maps
-// it (with split shards, PLE substitution and preloading). Blood 0.0.26's
-// std has no mmap; callers parse bytes with gguf_parse instead.
-pub fn gguf_open(path: str) -> Gguf fails { GgufError } {
-    fail .NotPorted { what: "gguf_open (file mapping; use gguf_parse over bytes)" }
-}
-
-// NOT PORTED: the oracle's write_gguf_file writes a GGUF to disk.
-pub fn gguf_write_file(path: str) -> () fails { GgufError } {
-    fail .NotPorted { what: "gguf_write_file (file IO)" }
-}
-
 pub fn gguf_get(g: Gguf, key: str) -> Value fails { GgufError } {
     g.meta.lookup(key) ?? fail .Msg { msg: "missing GGUF key ${key}" }
 }
@@ -460,7 +448,6 @@ pub fn gguf_expert_tensors(g: Gguf) -> Vec<Vec<u8>> {
         } catch {
             GgufError.Msg { .. } => continue,
             GgufError.Truncated => continue,
-            GgufError.NotPorted { .. } => continue,
         }
         if b.len() > 0 { out.push(b) }
     }
@@ -663,7 +650,6 @@ priv fn transpose_is_err(shape: [u64], rank: u64) -> bool {
     } catch {
         GgufError.Msg { .. } => true,
         GgufError.Truncated => true,
-        GgufError.NotPorted { .. } => true,
     }
 }
 
@@ -808,7 +794,6 @@ test "tensor bytes are sized by quant row bytes" {
     } catch {
         GgufError.Msg { .. } => true,
         GgufError.Truncated => true,
-        GgufError.NotPorted { .. } => true,
     }
     assert failed
 }

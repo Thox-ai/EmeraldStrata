@@ -16,8 +16,8 @@
 //
 // Declared differences (honest, not silent):
 //   - route()'s STRATA_DS_MARGIN debug eprintln is NOT PORTED: it
-//     is an env-gated stderr diagnostic, and Blood 0.0.26 has no
-//     env getter in this rewrite's std surface. The selection and
+//     is a stderr diagnostic behind an environment variable, and
+//     this module has no effects. The selection and
 //     weighting logic is ported exactly.
 //   - Rust slices passed by reference become Blood value views
 //     ([f32]); functions that wrote into a caller buffer return the

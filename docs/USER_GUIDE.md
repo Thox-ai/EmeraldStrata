@@ -83,7 +83,7 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **"split GGUF files are not supported"**: the model comes in parts. Merge them first with llama.cpp's `llama-gguf-split --merge`.
 
-**"unsupported tokenizer model" or "pre-tokenizer ... is not supported"**: the file's vocabulary format is not ported.
+**"unsupported tokenizer model" or "unsupported pre-tokenizer"**: neither this engine nor the Rust one reads the file's vocabulary format.
 
 **The reply rambles or ignores the question**: add `--chat`. Without it the model only continues text.
 

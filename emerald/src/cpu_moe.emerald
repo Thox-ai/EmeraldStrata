@@ -700,7 +700,7 @@ priv fn cmoe_affine_layout(ty: GgmlType) -> bool {
 // Element count per block for the affine layouts, gated exactly as
 // the oracle's affine_block_elems: .None unless the type is shared by
 // default or `prefer_shared` (the oracle's env/cfg prefer_shared_int,
-// passed in because Blood has no env getter).
+// passed in, so that this stays a pure function).
 pub fn cmoe_affine_block_elems(ty: GgmlType, prefer_shared: bool) -> Option<u64> {
     if !cmoe_shared_int_by_default(ty) && !prefer_shared {
         return .None

@@ -31,7 +31,7 @@
 // kernel tags, which no Emerald dispatch produces.
 //
 // Adaptations: default_policy reads STRATA_KQUANT_FMA through an
-// explicit parameter (Blood has no env getter); the oracle's
+// explicit parameter, so that it stays pure; the oracle's
 // OnceLock caching is process state, not math, and is dropped.
 
 namespace emeraldstrata

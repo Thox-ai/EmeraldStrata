@@ -37,8 +37,8 @@
 //
 // NOT PORTED (declared): the Warmup struct's thread
 // (start spawns the "hy4-experts" reader thread; the
-// stop/ready atomics and Drop) — no thread or atomic
-// story in Blood 0.0.26 as used here. done() is the
+// stop/ready atomics and Drop): not started; std.tasks and
+// std.sync.Atomic cover it. done() is the
 // ready flag the caller supplies to its own driver.
 // File IO itself: the bytes arrive as a parameter.
 

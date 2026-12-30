@@ -17,8 +17,8 @@
 // Declared differences (honest, not silent):
 //   - gpu_defaults / ds_defaults are NOT PORTED: they mutate
 //     process environment variables and count CUDA devices
-//     (device enumeration + env writes; Blood 0.0.26 has no env
-//     surface in this rewrite). default_devices, the pure string
+//     (Blood reads the environment but does not set it; counting
+//     CUDA devices waits for a GPU backend). default_devices, the pure string
 //     they compute, is ported.
 //   - prompt() is NOT PORTED: it tokenizes and runs the vision
 //     projector (both declared boundaries in their own ports).

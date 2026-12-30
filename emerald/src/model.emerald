@@ -27,17 +27,12 @@
 //     model; both are supplied as values here, declared below).
 //
 // What is NOT PORTED (loud stubs / absent, reasons stated):
-//   - The Model struct and its whole forward implementation (load,
-//     load_with_lora, load_with_aux, load_with_matvec, apply_lora,
-//     prefill and every layer/mixer/FFN/MoE body, ~1,700 lines): it is
-//     bound to Weights lifetimes, cpu_moe's quantized kernels, the
-//     mellum CPU module, rayon and the cvec feature, none of which are
-//     ported. model_load / model_load_with_aux / model_prefill are
-//     failing stubs; the pure helpers the forward uses are the ported
-//     functions above and in ops.emerald.
-//   - load_lora(path): opening a GGUF file is itself a declared stub in
-//     gguf.emerald (file IO / mmap). The path form fails NotPorted; the
-//     parsing core is load_lora_from_gguf.
+//   - The Model struct and its forward. The runnable part of it is
+//     runtime_cpu.emerald (RtModel, rt_load, rt_prefill, rt_step), which
+//     lists the architectures it refuses. Still to do there: LoRA, control
+//     vectors, hyper-connections, n-gram embeddings, QSA and Mellum.
+//   - load_lora's path form: open the file with rt_open_gguf and pass it to
+//     load_lora_from_gguf.
 //   - State save/restore/rollback: src/model/rollback.rs, ported in
 //     Phase 5 in model_rollback.emerald. State now holds the real
 //     saved/undo payloads (Option<StateSnapshot> /
@@ -87,8 +82,7 @@ pub struct Lora {
 }
 
 // The parsing core of the oracle's load_lora over an in-memory Gguf
-// (the oracle opens the path first; file IO is not ported, see the
-// header). Error strings mirror the oracle's, minus the path prefix
+// (the oracle opens the path first; see the header). Error strings mirror the oracle's, minus the path prefix
 // the in-memory form does not have.
 pub fn load_lora_from_gguf(g: Gguf, scale: f32) -> Lora fails { ModelError } {
     if !std.f32.is_finite(scale) { fail .Msg { msg: "lora: scale must be finite" } }
@@ -154,15 +148,8 @@ priv fn lora_tensor(g: Gguf, info: TensorInfo) -> Tensor fails { ModelError } {
     } catch {
         GgufError.Msg { msg } => fail .Msg { msg: msg },
         GgufError.Truncated => fail .Msg { msg: "GGUF truncated" },
-        GgufError.NotPorted { what } => fail .NotPorted { what: what },
     }
     Tensor { ty: ty, cols: info.dims[0], rows: rows, data: data, scale: 1.0 }
-}
-
-// NOT PORTED: load_lora(path) — opening the GGUF file is a declared
-// stub in gguf.emerald. Use load_lora_from_gguf over an opened Gguf.
-pub fn load_lora(path: str, scale: f32) -> Lora fails { ModelError } {
-    fail .NotPorted { what: "load_lora path form (GGUF file open unported)" }
 }
 
 // ---------------------------------------------------------------------------
@@ -390,22 +377,6 @@ pub struct Mtp {
 
 pub fn mtp_default() -> Mtp {
     Mtp { kv: .Attn { k: kvbuf_new(.F32), v: kvbuf_new(.F32), ik: Vec.new(), window: 0 }, pos: 0 }
-}
-
-// ---------------------------------------------------------------------------
-// NOT PORTED: the Model forward surface (see the header).
-// ---------------------------------------------------------------------------
-
-pub fn model_load(g: Gguf) -> u64 fails { ModelError } {
-    fail .NotPorted { what: "Model::load (forward implementation, cpu_moe kernels and mellum cpu unported)" }
-}
-
-pub fn model_load_with_aux(g: Gguf, aux: Option<Gguf>) -> u64 fails { ModelError } {
-    fail .NotPorted { what: "Model::load_with_aux (forward implementation, cpu_moe kernels and mellum cpu unported)" }
-}
-
-pub fn model_prefill(s: State, tokens: [u64]) -> Vec<f32> fails { ModelError } {
-    fail .NotPorted { what: "Model::prefill (forward implementation, cpu_moe kernels and mellum cpu unported)" }
 }
 
 // ---------------------------------------------------------------------------

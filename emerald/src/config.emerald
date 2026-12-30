@@ -1269,7 +1269,6 @@ priv fn hadamard_ok(move bytes: Vec<u8>) -> bool {
     } catch {
         GgufError.Msg { .. } => false,
         GgufError.Truncated => false,
-        GgufError.NotPorted { .. } => false,
         ConfigError.Unsupported { .. } => false,
         ConfigError.Missing { .. } => false,
     }
@@ -1285,7 +1284,6 @@ priv fn hadamard_err(move bytes: Vec<u8>) -> str {
         ConfigError.Missing { msg } => msg,
         GgufError.Msg { msg } => msg,
         GgufError.Truncated => "truncated",
-        GgufError.NotPorted { what } => what,
     }
 }
 

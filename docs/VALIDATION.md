@@ -4,9 +4,10 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 
 | Check | Result |
 |---|---|
-| Tests in the language, Linux x86-64 | 702 of 702 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 702 of 702 pass |
+| Tests in the language, Linux x86-64 | 709 of 709 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | 709 of 709 pass |
 | Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
+| Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
 | Logits against the Rust engine | 10,288,896 compared, all bits equal |
 | Generated text against the Rust engine | Equal on 2 prompts of 40 tokens each, on two models |
 | Apple silicon against Linux | The `score` output file has the same SHA-256 on both (Qwen3-0.6B Q8_0, 303,872 logits), and a 40-token text is equal |
@@ -34,6 +35,25 @@ The synthetic models are small and random. They show that the arithmetic agrees,
 
 The 16 texts cover accents, eight scripts, emoji, code, runs of spaces and line breaks, digits, contractions and chat markers.
 
+### Tokenizers
+
+`tools/parity.py --tokens-only` compares token ids alone. It uses the 16 texts, three more with markers, and one long text holding every Unicode character up to U+DFFFF, assigned or not, each between a letter and two combining marks.
+
+| Vocabulary | Kind | Token ids compared | Texts that differ |
+|---|---|---|---|
+| Gemma 4 E2B | Spaces as U+2581, bytes as `<0xXX>` | 8,134,362 | 0 |
+| Raon-1 nano | Characters composed first (NFC) | 8,990,480 | 0 |
+| Mellum 2.1 | Each digit alone | 9,009,324 | 0 |
+| SparkV1 | Its own JSON, a space in front | 9,998,738 | 0 |
+| SparkV1.1 | Its own JSON | 9,999,879 | 0 |
+| Qwen3 | GPT-2 with a split pattern | 8,908,168 | 0 |
+
+Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
+
+### The 0.1.1 release files
+
+Their checksums are in `SHA256SUMS.txt` on the [release page](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.1), and the results are added here after the build.
+
 ### The 0.1.0 release files
 
 Built from commit `8b283bf2`, which carries the tag `v0.1.0`.
@@ -47,10 +67,12 @@ They were not run on an older Linux (glibc 2.34 to 2.38), on macOS 15 or 26, or 
 
 ### What the comparison caught
 
-The check fails when it should. It found two faults before it passed:
+The check fails when it should. It found two faults before 0.1.0 passed:
 
 - Blood's `exp`, `sin`, `cos` and `log1p` round some last bits differently from glibc. Logits differed by up to 7e-5, or 0.16 on the 1-bit file with a 16-bit cache.
 - `powi` multiplied in a loop where Rust squares. This was a porting error in `ops.emerald`, and it affected models with M-RoPE.
+
+A hand-made vocabulary showed a third, which 0.1.0 has: a character without a token stopped the text around it from merging. The files compared for 0.1.0 have no such gap.
 
 ## Speed
 
@@ -83,6 +105,11 @@ This is the accurate path in both. The Rust engine's `--fast-cpu` and `--gpu` mo
 | Qwen3-0.6B-IQ4_XS | same | `dacc1fe1dc6f4799f366ac3385299f71c7e02c58b8702448a174f14d91b1c64d` |
 | Qwen3-0.6B-UD-IQ1_S | same | `fcb165efedaee2cfbdefe02bd3bbf22c80cfdb728915fbbe54fa809a8556710a` |
 | Qwen3.5-0.8B-Q4_K_M | `unsloth/Qwen3.5-0.8B-GGUF`, `6ab46149` | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
+| Gemma 4 E2B, metadata only | `unsloth/gemma-4-E2B-it-GGUF`, `0314792d`, `MTP/mtp-gemma-4-E2B-it-BF16.gguf` | `e36741883d402517b5a98ea7936d1901319d360b38c178889007d3237086319f` |
+| Raon-1 nano, metadata only | `KRAFTON/Raon-1-nano-gguf`, `680b8f82`, `raon-1-nano-F16.gguf` | `d2e62d33482b493de8e7141e7ac48a8abfcd7eca16c323fd9b196984873e073f` |
+| Mellum 2.1 12B-A2.5B, metadata only | `JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF`, `a7b59537`, `Mellum2.1-12B-A2.5B-Instruct-BF16.gguf` | `cda232b9be94d2e71229003df335381afc1cf1fa18ac990da9b2d891d24e8dcf` |
+| SparkV1-10M-A7M Q4_K | `rusting-studio/SparkV1-10M-A7M` | `e09f68883f2f0818670670da72f52f29657d37910e436fa86cdd07417fd4307b` |
+| SparkV1.1-50M Q4_K | `rusting-studio/SparkV1.1-50M` | `d3082e35f89170ec16a429ca8109110408ea71bf419ba6f770a47c63a0ad1a63` |
 
 To repeat it, follow [Compare with the Rust engine](DEVELOPMENT.md#compare-with-the-rust-engine).
 
@@ -92,7 +119,7 @@ To repeat it, follow [Compare with the Rust engine](DEVELOPMENT.md#compare-with-
 - **No real mixture-of-experts model was run.** Routing was compared on synthetic models only.
 - **Long contexts were not compared.** The longest comparison was about 24 tokens.
 - **Sampling with a temperature was not compared.** The parity runs are on logits and greedy text.
-- **Only the Qwen tokenizers were compared on real vocabularies.** The other patterns load, but no file that uses them was checked.
+- **Six tokenizer kinds were compared on real vocabularies**: Qwen, Gemma 4, Raon, Mellum 2 and both Sparks. The other split patterns load, but no file that uses them was checked.
 - **20 of the 38 weight formats were not in any file compared.** Their decoders pass the tests ported from Rust.
 - **Rust's bits depend on the platform's C library.** Exact equality was shown against Rust on Linux with glibc 2.39. A Rust build on macOS may differ in the last bit.
 - **Windows and Linux on ARM were not tried.**

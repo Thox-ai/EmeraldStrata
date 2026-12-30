@@ -30,7 +30,7 @@
 //
 // Declared differences, all forced by Blood 0.0.26 or by
 // the pure-surface boundary:
-//   - JSON is hand-rolled (no serde_json in std): a Num
+//   - JSON is hand-rolled, to follow serde_json: a Num
 //     keeps its source text; dump's %g is derived from the
 //     shortest roundtrip digits (std.text.show), as in
 //     serve.emerald — Rust rounds the exact binary value,

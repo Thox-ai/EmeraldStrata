@@ -15,8 +15,8 @@
 //
 // NOT PORTED (declared): the AVX-512 VNNI/VBMI dot kernel and its
 // decode_tile / prefill_tile frames, and the Rayon row parallelism —
-// SIMD kernels are never faked and threading has no Blood
-// counterpart. mxfp4_rows therefore returns .None, which is also
+// neither is started. (Blood has std.simd for its own vectors, not for
+// VNNI/VBMI, and std.tasks for threads.) mxfp4_rows therefore returns .None, which is also
 // the oracle's answer on every machine without AVX512-VNNI/VBMI
 // (including this rewrite's build host): the general path serves
 // those rows. The oracle's kernel test

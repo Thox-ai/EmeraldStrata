@@ -22,7 +22,7 @@
 //
 // Declared differences, all forced by Blood 0.0.26 or by the
 // pure-surface boundary:
-//   - JSON is a hand-rolled parser (no serde_json in std):
+//   - JSON is a hand-rolled parser, to follow serde_json:
 //     values keep their number source text; object dumps
 //     re-emit that text where serde would normalize an
 //     exponent spelling. A parse failure carries the one

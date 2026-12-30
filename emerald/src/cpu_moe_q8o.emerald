@@ -29,7 +29,7 @@
 // fingerprint also mixes the input slice's pointer; Blood has no
 // pointer identity, so the port fingerprints content only (declared).
 // q8o_opt_in / q8o_simd_enabled read env vars (STRATA_Q8O,
-// STRATA_SCALAR) behind OnceLocks — Blood has no env getter, so the
+// STRATA_SCALAR) behind OnceLocks; to stay pure, the
 // port exposes the pure predicates and reports the scalar defaults.
 //
 // Representational adaptations: Q8O { qs: [i8; 32], d: f16 } becomes

@@ -11,23 +11,39 @@
 // RustingStrata License 1.0 (see NOTICE.md).
 //
 // Order of work, as in the crate: cut out control and user-defined tokens
-// (leftmost, longest), split what is between them with each pre-tokenizer
-// pattern in turn, map bytes to the GPT-2 alphabet, then merge by rank.
+// (leftmost, longest), normalize what is between them, split it with each
+// pre-tokenizer pattern in turn, map bytes to the GPT-2 alphabet (Gemma 4
+// keeps characters), then merge by rank.
 //
 // Splitting uses Blood's own `regex` package (its PCRE engine, which has the
 // lookahead these patterns need).
 //
-// Refused with a reason: the Gemma 4 SPM vocabulary, Spark's embedded
-// tokenizer JSON, `raon` (needs NFC normalisation) and `mellum2` (needs the
-// crate's digit splitter).
+// Spark files carry a whole `tokenizers` JSON. The two published Spark models
+// use one shape of it (BPE, byte-level split, no normalizer), and that shape
+// is what is read here; any other setting is refused, not ignored.
 
 namespace emeraldstrata
+
+// What the crate does to the text between special tokens before splitting it.
+pub enum BpeNormal {
+    Nothing,
+    // `raon`: canonical composition.
+    Nfc { tables: NfcTables },
+    // Gemma 4: U+2581 for each space.
+    Spm,
+    // Spark V1 (`add_prefix_space`): a space in front, unless there is one.
+    LeadingSpace,
+}
+
+// The split inside the crate's ByteLevel pre-tokenizer (`use_regex`).
+priv const BYTE_LEVEL_RE: str = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
 
 pub struct BpeTokenizer {
     pub tok: Tokenizer,
     priv ids: Map<str, u64>,
     // "left right" to rank, only merges whose parts and result are tokens.
     priv ranks: Map<str, u64>,
+    priv normal: BpeNormal,
     priv splits: Vec<regex.PcreMatcher>,
     // Control and user-defined tokens by id, longest text first.
     priv specials: Vec<(str, u64)>,
@@ -65,17 +81,48 @@ priv fn bpe_alphabet() -> Vec<str> {
     out
 }
 
-pub fn bpe_from_gguf(g: Gguf) -> BpeTokenizer fails { RuntimeError } {
-    if spark_is(g.meta) { fail .Msg { msg: "Spark's embedded tokenizer is not supported by the Emerald runtime yet" } }
-    let model = rt_meta_str(g, "tokenizer.ggml.model") ?? fail .Msg { msg: "missing GGUF key tokenizer.ggml.model" }
-    if model != "gpt2" { fail .Msg { msg: "unsupported tokenizer model '${model}'" } }
-    let pre = rt_meta_str(g, "tokenizer.ggml.pre") ?? fail .Msg { msg: "missing GGUF key tokenizer.ggml.pre" }
-    if pre == "raon" || pre == "mellum2" { fail .Msg { msg: "pre-tokenizer '${pre}' is not supported by the Emerald runtime yet" } }
-    let patterns = pre_regexes(pre) ?? fail .Msg { msg: "unsupported pre-tokenizer '${pre}'" }
-    let splits: Vec<regex.PcreMatcher> = Vec.new()
+priv fn bpe_splits(name: str, patterns: [str]) -> Vec<regex.PcreMatcher> fails { RuntimeError } {
+    let out: Vec<regex.PcreMatcher> = Vec.new()
     for p in patterns {
-        splits.push(try { regex.compile_pcre(p)? } catch { regex.Refused { .. } => fail RuntimeError.Msg { msg: "pre-tokenizer '${pre}': pattern refused" } })
+        out.push(try { regex.compile_pcre(p)? } catch { regex.Refused { .. } => fail RuntimeError.Msg { msg: "pre-tokenizer '${name}': pattern refused" } })
     }
+    out
+}
+
+// Ranks of the merges whose parts and result are all tokens (the oracle's
+// known_merges).
+priv fn bpe_rank(mut ranks: Map<str, u64>, ids: Map<str, u64>, a: str, b: str, i: u64) {
+    if ids.contains(a) && ids.contains(b) && ids.contains("${a}${b}") { ranks.insert("${a} ${b}", i) }
+}
+
+// The control and user-defined tokens with their ids, longest first.
+priv fn bpe_specials(tokens: [str], special: [bool]) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    for i in 0..tokens.len() {
+        if i < special.len() && special[i] && tokens[i].len() > 0 { out.push((tokens[i].clone(), i)) }
+    }
+    out.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering => b.0.len().cmp(a.0.len()) })
+    out
+}
+
+pub fn bpe_from_gguf(g: Gguf) -> BpeTokenizer fails { RuntimeError } {
+    if spark_is(g.meta) { return bpe_from_spark(g)? }
+    let model = rt_meta_str(g, "tokenizer.ggml.model") ?? fail .Msg { msg: "missing GGUF key tokenizer.ggml.model" }
+    let spm = model == "gemma4"
+    if !spm && model != "gpt2" { fail .Msg { msg: "unsupported tokenizer model '${model}'" } }
+    let pre = if spm { "gemma4" } else { rt_meta_str(g, "tokenizer.ggml.pre") ?? fail .Msg { msg: "missing GGUF key tokenizer.ggml.pre" } }
+    let patterns: Vec<str> = Vec.new()
+    if spm {
+        patterns.push("[^\\n]+|[\\n]+")
+    } else if pre == "mellum2" {
+        // Each numeric character by itself, then the crate's own split.
+        patterns.push("\\p{N}")
+        patterns.push(BYTE_LEVEL_RE.clone())
+    } else {
+        let known = pre_regexes(pre) ?? fail .Msg { msg: "unsupported pre-tokenizer '${pre}'" }
+        for p in known { patterns.push(p.clone()) }
+    }
+    let splits = bpe_splits(pre, patterns)?
     let tokens = bpe_strs(g, "tokenizer.ggml.tokens")?
     let ids: Map<str, u64> = Map.new()
     for i in 0..tokens.len() { ids.insert(tokens[i].clone(), i) }
@@ -83,22 +130,103 @@ pub fn bpe_from_gguf(g: Gguf) -> BpeTokenizer fails { RuntimeError } {
     let merges = bpe_strs(g, "tokenizer.ggml.merges")?
     for i in 0..merges.len() {
         let at = merges[i].find(" ") ?? fail .Msg { msg: "bad merge" }
-        let a = merges[i][0..at].clone()
-        let b = merges[i][at + 1..merges[i].len()].clone()
-        if ids.contains(a) && ids.contains(b) && ids.contains("${a}${b}") { ranks.insert(merges[i].clone(), i) }
+        bpe_rank(mut ranks, ids, merges[i][0..at], merges[i][at + 1..merges[i].len()], i)
     }
     let types = g.meta.lookup("tokenizer.ggml.token_type") ?? fail .Msg { msg: "missing GGUF key tokenizer.ggml.token_type" }
     let special = special_flags(types.as_arr() ?? fail .Msg { msg: "token_type" })
-    let specials: Vec<(str, u64)> = Vec.new()
-    for i in 0..tokens.len() {
-        if i < special.len() && special[i] && tokens[i].len() > 0 { specials.push((tokens[i].clone(), i)) }
-    }
-    specials.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering => b.0.len().cmp(a.0.len()) })
-    let eos = eos_ids_gpt2(g.meta, tokens, pre)
+    let specials = bpe_specials(tokens, special)
+    let eos = if spm { eos_ids_gemma4(g.meta, tokens) } else { eos_ids_gpt2(g.meta, tokens, pre) }
     BpeTokenizer {
-        tok: Tokenizer { tokens: tokens, eos: eos, bos: add_bos(g.meta), special: special, spm: false },
+        tok: Tokenizer { tokens: tokens, eos: eos, bos: add_bos(g.meta), special: special, spm: spm },
         ids: ids, ranks: ranks, splits: splits, specials: specials,
+        normal: if spm { .Spm } else if pre == "raon" { .Nfc { tables: nfc_tables() } } else { .Nothing },
         whole_first: pre == "qwen4" || pre == "tekken" || pre == "tekken-num3",
+        alphabet: bpe_alphabet(),
+    }
+}
+
+@derive(std.Json)
+priv struct SparkAdded { id: u64, content: str, single_word: bool, lstrip: bool, rstrip: bool, normalized: bool }
+
+@derive(std.Json)
+priv struct SparkSplit { r#type: str, add_prefix_space: bool, use_regex: bool }
+
+@derive(std.Json)
+priv struct SparkBpe {
+    r#type: str,
+    dropout: Option<f64>,
+    unk_token: Option<str>,
+    continuing_subword_prefix: Option<str>,
+    end_of_word_suffix: Option<str>,
+    byte_fallback: bool,
+    ignore_merges: bool,
+    vocab: Map<str, u64>,
+    merges: Vec<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct SparkKind { r#type: str }
+
+@derive(std.Json)
+priv struct SparkJson {
+    truncation: Option<SparkKind>,
+    padding: Option<SparkKind>,
+    normalizer: Option<SparkKind>,
+    post_processor: Option<SparkKind>,
+    pre_tokenizer: SparkSplit,
+    added_tokens: Vec<SparkAdded>,
+    model: SparkBpe,
+}
+
+// The Spark path of Tokenizer::from_gguf.
+priv fn bpe_from_spark(g: Gguf) -> BpeTokenizer fails { RuntimeError } {
+    let ns = spark_arch(g.meta)
+    let text = rt_meta_str(g, "${ns}.tokenizer_json") ?? fail .Msg { msg: "missing GGUF key ${ns}.tokenizer_json" }
+    let j = try { std.json.decode<SparkJson>(text)? } catch { std.json.Bad { .. } => fail RuntimeError.Msg { msg: "invalid Spark tokenizer" } }
+    let m = j.model
+    if j.truncation.is_some() || j.padding.is_some() || j.normalizer.is_some() || j.post_processor.is_some()
+        || j.pre_tokenizer.r#type != "ByteLevel" || !j.pre_tokenizer.use_regex
+        || m.r#type != "BPE" || m.dropout.is_some() || m.unk_token.is_some() || m.continuing_subword_prefix.is_some()
+        || m.end_of_word_suffix.is_some() || m.byte_fallback || m.ignore_merges {
+        fail .Msg { msg: "this Spark tokenizer uses a setting the Emerald runtime does not have" }
+    }
+    let vocab = spark_vocab(ns)
+    let user = vocab - 9
+    if m.vocab.len() + j.added_tokens.len() != vocab { fail .Msg { msg: "invalid Spark vocabulary" } }
+    let tokens: Vec<str> = Vec.filled(vocab, "")
+    let ids: Map<str, u64> = Map.new()
+    for t in m.vocab.keys_view() {
+        let id = m.vocab.lookup(t) ?? continue
+        if id >= user || tokens[id].len() > 0 { fail .Msg { msg: "invalid Spark vocabulary" } }
+        tokens[id] = t.clone()
+        ids.insert(t.clone(), id)
+    }
+    for t in j.added_tokens {
+        if t.id < user || t.id >= vocab || tokens[t.id].len() > 0 || t.content.len() == 0 { fail .Msg { msg: "invalid Spark vocabulary" } }
+        if t.single_word || t.lstrip || t.rstrip || t.normalized { fail .Msg { msg: "invalid Spark marker ${t.content}" } }
+        tokens[t.id] = t.content.clone()
+    }
+    let markers = ["<|user|>", "<|assistant|>", "<|system|>", "<|end|>", "<|endoftext|>"]
+    for i in 0..markers.len() {
+        if tokens[user + i] != markers[i] { fail .Msg { msg: "invalid Spark marker ${markers[i]}" } }
+    }
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0..m.merges.len() {
+        // The crate refuses a merge it cannot place; so does this.
+        if m.merges[i].len() != 2 || !ids.contains("${m.merges[i][0]}${m.merges[i][1]}") { fail .Msg { msg: "invalid Spark tokenizer" } }
+        bpe_rank(mut ranks, ids, m.merges[i][0], m.merges[i][1], i)
+    }
+    let eos: Vec<u64> = [user + 3, user + 4]
+    let variant = g.meta.lookup("${ns}.variant") ?? fail .Msg { msg: "missing GGUF key ${ns}.variant" }
+    if variant.as_str() == .Some("chat") { for i in 0u64..3 { eos.push(user + i) } }
+    let special: Vec<bool> = Vec.new()
+    for id in 0..vocab { special.push(id >= user) }
+    let specials = bpe_specials(tokens, special)
+    BpeTokenizer {
+        tok: Tokenizer { tokens: tokens, eos: eos, bos: .None, special: special, spm: false },
+        ids: ids, ranks: ranks, splits: bpe_splits("spark", [BYTE_LEVEL_RE])?, specials: specials,
+        normal: if j.pre_tokenizer.add_prefix_space { .LeadingSpace } else { .Nothing },
+        whole_first: false,
         alphabet: bpe_alphabet(),
     }
 }
@@ -142,40 +270,140 @@ priv fn split_span(m: regex.PcreMatcher, b: [u8], from: u64, to: u64, mut out: V
 }
 
 // Byte-pair merging of one piece: always the lowest rank, leftmost first.
-priv fn merge_piece(t: BpeTokenizer, piece: [u8], mut out: Vec<u64>) {
+priv fn merge_piece(t: BpeTokenizer, piece: [u8], mut out: Vec<u64>) fails { RuntimeError } {
     let parts: Vec<str> = Vec.with_capacity(piece.len())
-    for c in piece { parts.push(t.alphabet[c.to_u64()].clone()) }
+    if t.tok.spm { spm_parts(t, piece, mut parts)? } else {
+        for c in piece { parts.push(t.alphabet[c.to_u64()].clone()) }
+    }
     if t.whole_first {
         if t.ids.lookup(std.text.join(parts, "")) is .Some(id) { out.push(id); return }
     }
-    // ranks of each neighbouring pair, kept beside the parts
+    // A character outside the vocabulary has no token. The crate drops it
+    // before merging, so what stood on its two sides can still join.
+    parts.retain({ (p: str) -> bool => t.ids.contains(p) })
+    let n = parts.len()
+    if n == 0 { return }
+    // The parts are a linked list. `rank[i]` is the rank of part i with the
+    // next one; the heap holds "rank, i" and may hold entries that no longer
+    // hold, which are skipped when they come up.
     let none = std.u64.MAX
-    let rank: Vec<u64> = Vec.new()
-    for i in 1..parts.len() { rank.push(t.ranks.lookup("${parts[i - 1]} ${parts[i]}") ?? none) }
-    while rank.len() > 0 {
-        let best: u64 = 0
-        for i in 1..rank.len() { if rank[i] < rank[best] { best = i } }
-        if rank[best] == none { break }
-        parts[best] = "${parts[best]}${parts[best + 1]}"
-        let _ = (parts.remove(best + 1) ?? "")
-        let _ = (rank.remove(best) ?? none)
-        if best > 0 { rank[best - 1] = t.ranks.lookup("${parts[best - 1]} ${parts[best]}") ?? none }
-        if best < rank.len() { rank[best] = t.ranks.lookup("${parts[best]} ${parts[best + 1]}") ?? none }
+    let next: Vec<u64> = [i + 1 for i in 0..n]
+    let prev: Vec<u64> = [if i == 0 { none } else { i - 1 } for i in 0..n]
+    let rank: Vec<u64> = Vec.filled(n, none)
+    let heap: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n - 1 { rank_pair(t, parts, mut rank, mut heap, i, i + 1) }
+    while heap_pop(mut heap) is .Some(top) {
+        let at = top & 0xFFFFFFFF
+        if rank[at] != top >> 32 { continue }
+        let gone = next[at]
+        parts[at] = "${parts[at]}${parts[gone]}"
+        rank[gone] = none
+        next[at] = next[gone]
+        if next[at] < n { prev[next[at]] = at }
+        rank_pair(t, parts, mut rank, mut heap, at, next[at])
+        if prev[at] != none { rank_pair(t, parts, mut rank, mut heap, prev[at], at) }
     }
-    // A character outside the vocabulary has no token and is dropped, as the
-    // crate does without an unknown token.
-    for p in parts { if t.ids.lookup(p) is .Some(id) { out.push(id) } }
+    let at: u64 = 0
+    while at < n {
+        if t.ids.lookup(parts[at]) is .Some(id) { out.push(id) }
+        at = next[at]
+    }
 }
 
-priv fn encode_plain(t: BpeTokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u64>) fails { RuntimeError } {
+// Record the rank of parts `a` and `b` (which follows it) and queue it.
+priv fn rank_pair(t: BpeTokenizer, parts: [str], mut rank: Vec<u64>, mut heap: Vec<u64>, a: u64, b: u64) {
+    rank[a] = std.u64.MAX
+    if b >= parts.len() { return }
+    if t.ranks.lookup("${parts[a]} ${parts[b]}") is .Some(r) {
+        rank[a] = r
+        heap_push(mut heap, (r << 32) | a)
+    }
+}
+
+// A binary heap with the smallest number on top.
+priv fn heap_push(mut h: Vec<u64>, x: u64) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 && h[(i - 1) / 2] > x {
+        h[i] = h[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    h[i] = x
+}
+
+priv fn heap_pop(mut h: Vec<u64>) -> Option<u64> {
+    let x = h.pop() ?? return .None
+    if h.len() == 0 { return .Some(x) }
+    let top = h[0]
+    let i: u64 = 0
+    while i * 2 + 1 < h.len() {
+        let c = i * 2 + 1
+        if c + 1 < h.len() && h[c + 1] < h[c] { c = c + 1 }
+        if h[c] >= x { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = x
+    .Some(top)
+}
+
+// The parts a Gemma 4 piece starts from: each character that is a token, and
+// `<0xXX>` for each byte of any other. When the file lacks one of those byte
+// tokens the character is `<unk>`; the crate holds that back until the next
+// character it knows, so it can land after byte tokens, and so it does here.
+priv fn spm_parts(t: BpeTokenizer, piece: [u8], mut parts: Vec<str>) fails { RuntimeError } {
+    let unk = false
+    for ch in std.text.from_utf8_lossy(piece).chars() {
+        let bytes = utf8_encode(ch)
+        let s = std.text.from_utf8_lossy(bytes)
+        if t.ids.contains(s) {
+            if unk { parts.push("<unk>"); unk = false }
+            parts.push(s)
+            continue
+        }
+        let codes: Vec<str> = Vec.new()
+        let have = true
+        for x in bytes {
+            let c = spm_byte_name(x)
+            if !t.ids.contains(c) { have = false }
+            codes.push(c)
+        }
+        if have { for c in codes { parts.push(c.clone()) }; continue }
+        if !t.ids.contains("<unk>") { fail .Msg { msg: "the vocabulary has neither byte tokens nor <unk>" } }
+        if unk { parts.push("<unk>") }
+        unk = true
+    }
+    if unk { parts.push("<unk>") }
+}
+
+priv fn spm_byte_name(b: u8) -> str {
+    let hex = "0123456789ABCDEF"
+    let hi = b.to_u64() / 16
+    let lo = b.to_u64() % 16
+    "<0x${hex[hi..hi + 1]}${hex[lo..lo + 1]}>"
+}
+
+// The text the pre-tokenizer sees for `part`, a run between special tokens.
+priv fn bpe_normalize(n: BpeNormal, part: [u8]) -> Vec<u8> {
+    let s = std.text.from_utf8_lossy(part)
+    match n {
+        .Nothing => std.bytes.of_str(s),
+        .Nfc { tables } => std.bytes.of_str(nfc(tables, s)),
+        .Spm => std.bytes.of_str(s.replace(" ", "\u{2581}")),
+        .LeadingSpace => std.bytes.of_str(if s.starts_with(" ") { s } else { " ${s}" }),
+    }
+}
+
+priv fn encode_plain(t: BpeTokenizer, text: [u8], from: u64, to: u64, mut out: Vec<u64>) fails { RuntimeError } {
     if from == to { return }
-    let spans: Vec<(u64, u64)> = [(from, to)]
+    let b = bpe_normalize(t.normal, text[from..to])
+    let spans: Vec<(u64, u64)> = [(0, b.len())]
     for m in t.splits {
         let next: Vec<(u64, u64)> = Vec.new()
         for s in spans { split_span(m, b, s.0, s.1, mut next)? }
         spans = next
     }
-    for s in spans { merge_piece(t, b[s.0..s.1], mut out) }
+    for s in spans { merge_piece(t, b[s.0..s.1], mut out)? }
 }
 
 // Tokenizer::encode.

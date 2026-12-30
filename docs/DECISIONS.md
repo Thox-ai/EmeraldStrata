@@ -2,6 +2,15 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-30: release 0.1.1 (Odette Lark)
+
+Tommy Xaypanya asked for the next steps: the queue items that need no GPU, and a notarized Mac build.
+
+- **A new version, not new files under 0.1.0.** People may hold the published checksums.
+- **Unicode tables printed from the library the original uses.** It normalizes with an older set of Unicode data. A newer table would be more correct and would give different tokens.
+- **Spark's tokenizer is read in the one shape its files use.** Any other setting is refused. A general reader for that format would be mostly untested code.
+- **The unused command types were deleted from `main.emerald`.** They described RustingStrata's options and ran nothing. The Rust branch has them, and each command gets its own when it is ported.
+
 ## 2026-12-30: release 0.1.0 (Tommy Xaypanya)
 
 **Release it as a CPU-only preview.** Tommy Xaypanya gave the go-ahead. Version 0.1.0 promises the seven architectures that run on the CPU with output equal to the Rust engine's, and nothing else. It is marked as a pre-release.
@@ -9,7 +18,7 @@ Newest first. Each entry says what was decided, by whom, and why.
 Choices made in carrying it out (Odette Lark):
 
 - **Archives for Linux x86-64 and Apple silicon.** Those are the two platforms that were tested.
-- **The Mac build is not notarized.** The notes say so and give the `curl` route. Notarizing it is in the queue.
+- **The Mac build is not notarized.** The notes say so and give the `curl` route. (Notarized from 0.1.1.)
 - **Version numbers start at 0.1.0** although the fork carries upstream's `v1.x` tags. Continuing from 1.9.1 would claim the original's features.
 
 ## 2026-12-30: first runnable engine (Odette Lark)

@@ -132,6 +132,8 @@ Nothing in this repository implies endorsement by Vasyl Trefilov or RustingStudi
 
 ## Third-party components
 
+The character tables in `emerald/src/nfc.emerald` were printed from the Rust crate `unicode-normalization-alignments` 0.1.12 (MIT or Apache-2.0), and are derived from the Unicode Character Database, Copyright Unicode, Inc., under the Unicode License (https://www.unicode.org/license.txt).
+
 Third-party libraries, tools, models and assets remain subject to their own license terms (RustingStrata License 1.0, Section 7). The Rust oracle's dependency set is recorded in `Cargo.toml` / `Cargo.lock` on branch `rust-oracle-v1.9.1`.
 
 `emerald/src/runtime_math.emerald` contains ports of two libraries:

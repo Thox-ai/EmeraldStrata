@@ -11,9 +11,9 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.0"
+pub const CLI_VERSION: str = "0.1.1"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.0: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.1: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:
@@ -337,7 +337,10 @@ pub fn cli_run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
         "generate" => cmd_generate(rest)?,
         "version" | "--version" | "-V" => std.sys.Stdio.write_out("emeraldstrata ${CLI_VERSION}\n")?,
         "help" | "--help" | "-h" => std.sys.Stdio.write_out(CLI_USAGE)?,
-        other => fail .Usage { msg: "unknown command ${other}" },
+        other => {
+            if one_of(mn_command_names(), other) { fail .Usage { msg: "'${other}' is a RustingStrata command that EmeraldStrata does not have yet" } }
+            fail .Usage { msg: "unknown command ${other}" }
+        },
     }
 }
 

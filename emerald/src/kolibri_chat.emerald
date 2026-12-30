@@ -14,7 +14,7 @@
 //     system head with the reasoning-effort sentence, the
 //     tools header (the tools themselves arrive as
 //     caller-supplied dump texts, the raon_chat precedent:
-//     chat::Json::dump has no Blood equivalent; the header
+//     chat::Json::dump is not ported; the header
 //     text around them is the oracle's byte-for-byte), the
 //     per-role blocks (assistant with the think split —
 //     explicit reasoning, else the content's last

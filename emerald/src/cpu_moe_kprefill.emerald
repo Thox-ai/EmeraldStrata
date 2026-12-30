@@ -6,8 +6,8 @@
 // Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
 //
 // Port status (Phase 6): the module's pure surface is ported — the
-// opt-in gate (as an explicit env parameter; Blood has no env
-// getter and the OnceLock cache is process state), the K-prefill
+// opt-in gate (as an explicit env parameter, so that it
+// stays a pure function; the OnceLock cache is process state), the K-prefill
 // type table (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K), the x8 crossover
 // table from try_rows_x8, and the non-AVX2 form of rows_slice /
 // matmul (per-row, per-input scalar dots times scale, which is the

@@ -23,17 +23,9 @@
 //     oracle's lazy OnceLock caches are recomputed per call here; the
 //     values are the same).
 //
-// What is NOT PORTED (loud stubs below, reasons stated):
-//   - Tokenizer construction and encode/decode: the oracle builds a
-//     `tokenizers` crate BPE with a regex pre-tokenizer sequence, an NFC
-//     normalizer (Raon), a digits pre-split (mellum2) and byte-fallback
-//     (Gemma 4). Blood 0.0.26's std has no regex engine, no Unicode
-//     normalization and no BPE implementation, so there is nothing faithful
-//     to build them from yet. tokenizer_encode / tokenizer_decode fail
-//     with TokenizerError.NotPorted.
-//   - The Spark from_gguf path (parses an embedded tokenizer JSON with the
-//     tokenizers crate) for the same reason; its supports_gguf predicate
-//     above IS ported.
+// Construction from a file and encoding are in runtime_bpe.emerald
+// (bpe_from_gguf, bpe_encode), for every tokenizer the oracle reads. Decoding
+// is tokenizer_bytes_of, below.
 //
 // Representational adaptations (declared, not silent):
 //   - The oracle's Tokenizer struct borrows a tokenizers::Tokenizer; this
@@ -48,11 +40,6 @@
 //     impl blocks), as in the earlier ports.
 
 namespace emeraldstrata
-
-pub enum TokenizerError {
-    Msg { msg: str },
-    NotPorted { what: str },
-}
 
 // ---------------------------------------------------------------------------
 // Pre-tokenizer split regexes (llama.cpp LLAMA_VOCAB_PRE_TYPE_* constants).
@@ -380,24 +367,6 @@ pub fn tokenizer_grammar_bytes(tok: Tokenizer) -> Vec<Vec<u8>> {
     out
 }
 
-// NOT PORTED: the oracle's encode runs the tokenizers crate's BPE over a
-// regex pre-tokenizer sequence; Blood 0.0.26's std has no regex or BPE.
-pub fn tokenizer_encode(tok: Tokenizer, text: str) -> Vec<u64> fails { TokenizerError } {
-    fail .NotPorted { what: "tokenizer_encode (tokenizers-crate BPE + regex pre-tokenizer)" }
-}
-
-// NOT PORTED: decode is the same crate's decoder (byte-level / byte-fallback).
-pub fn tokenizer_decode(tok: Tokenizer, ids: [u64]) -> str fails { TokenizerError } {
-    fail .NotPorted { what: "tokenizer_decode (tokenizers-crate decoder)" }
-}
-
-// NOT PORTED: construction builds the crate BPE (vocab + merges, byte
-// fallback and special tokens) and, for Spark, parses embedded tokenizer
-// JSON. The metadata derivations it uses are ported above.
-pub fn tokenizer_from_gguf(g: Gguf) -> Tokenizer fails { TokenizerError } {
-    fail .NotPorted { what: "tokenizer_from_gguf (tokenizers-crate BPE construction)" }
-}
-
 // ---------------------------------------------------------------------------
 // Tests: the pure-logic cases of the oracle's tokenizer test module, with
 // the same cases and expected values. The oracle's BPE-crate assertions in
@@ -405,8 +374,8 @@ pub fn tokenizer_from_gguf(g: Gguf) -> Tokenizer fails { TokenizerError } {
 // merge set and tokenizes identically with the kept set) are crate
 // behaviour, not this module's logic; the kept-set equality — this
 // module's own logic — is asserted here. The tekken_num3_matches_llama_cpp
-// test needs a full NemoChonk GGUF on disk and the unported BPE engine;
-// it is not ported.
+// test needs a full NemoChonk GGUF on disk; tools/parity.py --tokens-only
+// compares files of that size with the oracle instead.
 // ---------------------------------------------------------------------------
 
 test "gpt2 byte map is the inverse" {

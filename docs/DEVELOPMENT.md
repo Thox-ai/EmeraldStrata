@@ -24,7 +24,7 @@ flowchart TB
 ```
 
 - `emerald/src/runtime_*.emerald` and `cli.emerald` are the engine. They hold what needs files, threads or a whole model.
-- Every other file ports one Rust module. Its header names the source, says what is complete and lists what is `NOT PORTED`. Some headers blame Blood for missing features it has; see the [queue](QUEUE.md), item 1.
+- Every other file ports one Rust module. Its header names the source, says what is complete and lists what is `NOT PORTED`.
 - All files share the namespace `emeraldstrata`, so names carry a prefix (`rt_`, `bpe_`, `cli_`, `srv_`). `priv` limits a name to its file.
 - The Rust engine is on the frozen branch `rust-oracle-v1.9.1`. Never commit there.
 
@@ -48,6 +48,14 @@ git worktree add ../oracle origin/rust-oracle-v1.9.1
 pip install gguf numpy                      # only for --synthetic
 python3 tools/parity.py --emerald ./emeraldstrata \
     --oracle ../oracle/target/release/rustingstrata --synthetic MODEL.gguf
+```
+
+For a tokenizer alone, a model's metadata is enough, and only that much is downloaded:
+
+```sh
+python3 tools/gguf_header.py https://huggingface.co/OWNER/REPO/resolve/main/MODEL.gguf header.gguf
+python3 tools/parity.py --emerald ./emeraldstrata \
+    --oracle ../oracle/target/release/rustingstrata --tokens-only header.gguf
 ```
 
 Run this on Linux with glibc: that is where the exact bits were recorded. In a shallow clone, first run `git fetch origin rust-oracle-v1.9.1:refs/remotes/origin/rust-oracle-v1.9.1`.

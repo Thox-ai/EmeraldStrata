@@ -35,8 +35,8 @@
 // Declared differences (honest, not silent):
 //   - JSON enters as text. compact() (the template's
 //     tojson(sort_keys=true, separators=(",", ":"))) is NOT
-//     PORTED: Blood 0.0.26's std as used here has no JSON
-//     parser. InkToolSpec's fields and InkCall's args are the
+//     PORTED: std.json reads JSON, but nothing here sorts
+//     and re-emits it yet. InkToolSpec's fields and InkCall's args are the
 //     compact canonical JSON text the caller supplies (what
 //     compact would emit); the rendering over them is exact.
 //     The call name is emitted through ink_json_str, a JSON

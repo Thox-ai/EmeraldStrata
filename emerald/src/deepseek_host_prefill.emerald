@@ -27,10 +27,8 @@
 //     buffers (device runtime). Its pure guard is ported (above);
 //     read_into (an unsafe dtoh reinterpretation) and complete
 //     (the sync_freed drain) are device-bound with it.
-//   - enabled() is NOT PORTED: it reads an environment variable,
-//     and Blood 0.0.26 has no env getter in this rewrite's std
-//     surface (same declaration as route's STRATA_DS_MARGIN print
-//     in deepseek_ops). Its one use here, the STRATA_DS_PROF
+//   - enabled() is NOT PORTED: it reads an environment variable
+//     for a diagnostic. Its one use here, the STRATA_DS_PROF
 //     eprintln in Slab::get_with, is a diagnostic and is not
 //     ported either. Slab::get (the backend alloc_shared_host
 //     form) is backend-bound; get_with, which the oracle's tests

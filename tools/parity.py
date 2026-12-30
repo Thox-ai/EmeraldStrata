@@ -6,11 +6,14 @@ Uses RustingStrata by Vasyl Trefilov.
 
     python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata MODEL.gguf...
     python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata --synthetic
+    python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata --tokens-only MODEL.gguf...
 
 For each model: token ids of a fixed text set must be equal, and so must every
 bit of every logit over a prompt and a continuation. --synthetic also writes
 small random models (needs the `gguf` and `numpy` packages) for architectures
-that have no small public file. Exit status: 0 all equal, 1 a difference.
+that have no small public file. --tokens-only compares token ids alone, on the
+text set and on every Unicode character, so a file without weights will do (see
+tools/gguf_header.py). Exit status: 0 all equal, 1 a difference.
 """
 import argparse
 import json
@@ -35,8 +38,8 @@ TEXTS = [
 ]
 
 
-def run(cmd):
-    p = subprocess.run(cmd, capture_output=True, text=True)
+def run(cmd, text=None):
+    p = subprocess.run(cmd, input=text, capture_output=True, text=True, encoding="utf-8")
     if p.returncode != 0:
         raise RuntimeError(f"{' '.join(map(str, cmd))}\n{p.stderr.strip()}")
     return p.stdout
@@ -44,6 +47,22 @@ def run(cmd):
 
 def tokens(binary, model, text):
     return json.loads(run([binary, "tokenize", "--model", model, "--input", text]).splitlines()[-1])["tokens"]
+
+
+def compare_tokens(args, model):
+    """Returns (ok, one line of detail) for the tokenizer of `model` alone."""
+    chars = [chr(c) for c in range(1, 0xE0000) if not 0xD800 <= c < 0xE000]
+    # Each character between a letter and two marks that normalization reorders.
+    blocks = ["".join(f"a{c}\u0301\u0323b1 " for c in chars[i:i + 50000]) for i in range(0, len(chars), 50000)]
+    bad = ids = 0
+    for text in TEXTS + ["<|user|>x<|end|> y<|assistant|>", "<eos> a<turn|>b", "<unk><0x41>"] + blocks:
+        a, b = (json.loads(run([e, "tokenize", "--model", model, "--input", "-"], text).splitlines()[-1])["tokens"] for e in (args.emerald, args.oracle))
+        ids += len(b)
+        if a != b:
+            bad += 1
+            at = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
+            print(f"  tokens differ at {at} of {len(b)}: {text[:60]!r}")
+    return bad == 0 and ids > len(chars), f"{len(chars)} characters, {ids} token ids, {bad} texts differ"
 
 
 def score(binary, model, req, out, extra):
@@ -89,10 +108,16 @@ def main():
     ap.add_argument("--emerald", required=True)
     ap.add_argument("--oracle", required=True)
     ap.add_argument("--synthetic", action="store_true")
+    ap.add_argument("--tokens-only", action="store_true")
     ap.add_argument("models", nargs="*")
     args = ap.parse_args()
     failed = 0
     for m in args.models:
+        if args.tokens_only:
+            ok, note = compare_tokens(args, m)
+            failed += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {pathlib.Path(m).name}: {note}", flush=True)
+            continue
         ids = tokens(args.oracle, m, "The quick brown fox jumps over the lazy dog. In 1969, people walked on the Moon")
         ok, note = compare(args, m, ids[:-6], ids[-6:])
         failed += not ok

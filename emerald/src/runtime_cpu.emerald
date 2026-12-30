@@ -123,7 +123,6 @@ priv fn rt_gguf_msg(e: GgufError) -> str {
     match e {
         .Msg { msg } => msg.clone(),
         .Truncated => "GGUF header is cut short",
-        .NotPorted { what } => "not ported: ${what}",
     }
 }
 

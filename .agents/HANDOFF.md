@@ -5,15 +5,15 @@ Policy: THOX-REPO-001 v1.0
 
 ## Now
 
-- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 702 of 702 tests on Linux x86-64 and Apple silicon. README, guides, validation report, decisions, queue and graphics
+- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 709 of 709 tests on Linux x86-64 and Apple silicon. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
 - In progress: nothing claimed. Before you start, say which files you take on the bridge or in this file; two lanes pushed to `main` on 2026-12-30
-- Released: v0.1.0 on 2026-12-30, marked as a pre-release. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
-- Next: item 1 of [docs/QUEUE.md](../docs/QUEUE.md)
+- Released: v0.1.0 and v0.1.1 on 2026-12-30, marked as pre-releases. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
+- Next: item 4 of [docs/QUEUE.md](../docs/QUEUE.md)
 
 | Path | Role |
 |---|---|
 | `emerald/src/runtime_cpu.emerald` | Load and forward pass; start here |
-| `emerald/src/runtime_bpe.emerald` | Text to tokens |
+| `emerald/src/runtime_bpe.emerald`, `nfc.emerald` | Text to tokens |
 | `emerald/src/runtime_math.emerald` | glibc-exact math. Use it, not `std.f32.exp`, in anything that reaches a logit |
 | `emerald/src/cli.emerald` | The command |
 | `emerald/src/runtime_tests.emerald` | Tests with the oracle's values |
@@ -29,7 +29,7 @@ Policy: THOX-REPO-001 v1.0
 
 - The phase history below says "no working Emerald engine" and names missing Blood features. Both are superseded; see the last section of the specification
 - The specification allowed retiring the Rust tree only when every gate was green. It was retired on 2026-12-30 by decision, with gates open. The record is in Phase 7
-- "35 fully ported" counts modules whose headers still list omissions. Read the header before relying on one
+- "35 fully ported" counts modules whose headers still list omissions. Read the header before relying on one. `tokenizer.rs` is now complete too; the counts were not redone for 0.1.1
 
 ### Compliance
 
@@ -37,7 +37,7 @@ Policy: THOX-REPO-001 v1.0
 |---|---|
 | Description, topics, README, badges, previews, guides, NOTICE | present |
 | LICENSE | present as `LICENSE.md`; upstream's license is required, so there is no THOX license text |
-| Release | present: v0.1.0, a CPU-only preview (notes in `docs/releases/v0.1.0.md`) |
+| Release | present: v0.1.1, a CPU-only preview (notes in `docs/releases/`) |
 
 ---
 

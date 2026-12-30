@@ -109,7 +109,6 @@ priv fn load_error(move bytes: Vec<u8>) -> str {
         RuntimeError.Msg { msg } => msg,
         GgufError.Msg { msg } => msg,
         GgufError.Truncated => "truncated",
-        GgufError.NotPorted { what } => what,
     }
 }
 
@@ -165,6 +164,103 @@ test "encode has the oracle's ids: merges by rank, longest special first" {
     let back: Vec<u8> = Vec.new()
     for id in [5u64, 6, 7, 2, 4, 9] { back.push_bytes(tokenizer_bytes_of(t.tok, id)) }
     assert std.text.from_utf8_lossy(back) == "abc ab<|x|>cab!"
+}
+
+// A file with only a tokenizer, for the kinds the tiny model does not have.
+priv fn tiny_tokenizer(model: str, pre: str, tokens: [str], merges: [str], types: [u32]) -> BpeTokenizer fails { RuntimeError, GgufError } {
+    let kv: Vec<u8> = Vec.new()
+    let n: u64 = 0
+    n = push_gguf_kv(mut kv, n, "general.architecture", 8, tiny_str("qwen3moe"))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.model", 8, tiny_str(model))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.pre", 8, tiny_str(pre))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.tokens", 9, tiny_strs(tokens))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.merges", 9, tiny_strs(merges))
+    let ty: Vec<u8> = Vec.new()
+    ty.push_u32_le(4)
+    ty.push_u64_le(types.len())
+    for t in types { ty.push_u32_le(t) }
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.token_type", 9, ty)
+    bpe_from_gguf(gguf_parse(tiny_header(n, kv))?)?
+}
+
+priv fn tiny_header(n: u64, kv: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [71, 71, 85, 70]
+    out.push_u32_le(3)
+    out.push_u64_le(0)
+    out.push_u64_le(n)
+    out.push_bytes(kv)
+    while out.len() % 32 != 0 { out.push(0) }
+    out
+}
+
+test "encode: a character without a token does not stop a merge" {
+    let t = bpe_from_gguf(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+    assert bpe_encode(t, "azb c")? == [4, 3, 2]
+}
+
+test "encode: mellum2 takes each digit alone" {
+    let t = tiny_tokenizer("gpt2", "mellum2", ["a", "b", "Ġ", "ab", "Ġab", "!", "1", "11", "1Ġ"], ["a b", "Ġ ab", "1 1", "1 Ġ"], [1, 1, 1, 1, 1, 1, 1, 1, 1])?
+    assert bpe_encode(t, "ab11 1a")? == [3, 6, 6, 2, 6, 0]
+    assert bpe_encode(t, "1 1 a!")? == [6, 2, 6, 2, 0, 5]
+}
+
+test "encode: raon composes characters first" {
+    let t = tiny_tokenizer("gpt2", "raon", ["e", "Ã", "©", "Ã©", "Ì", "ģ", "<|x|>"], ["Ã ©"], [1, 1, 1, 1, 1, 1, 3])?
+    assert bpe_encode(t, "e\u{301}e<|x|>\u{e9}")? == [3, 0, 6, 3]
+    assert bpe_encode(t, "\u{301}e")? == [4, 5, 0]
+}
+
+test "encode: gemma4 spaces, bytes and the unknown token" {
+    let t = tiny_tokenizer("gemma4", "gemma4", ["<unk>", "▁", "a", "▁a", "\n", "\n\n", "<0xC3>", "<0xA9>", "<0xC3><0xA9>", "<bos>"],
+        ["▁ a", "\n \n", "<0xC3> <0xA9>"], [2, 1, 1, 1, 1, 1, 6, 6, 1, 3])?
+    assert bpe_encode(t, " a é\n\n a")? == [3, 1, 8, 5, 3]
+    assert bpe_encode(t, "a<bos> a")? == [2, 9, 3]
+    // Without a byte token the crate writes <unk>, after bytes that follow it.
+    let u = tiny_tokenizer("gemma4", "gemma4", ["<unk>", "▁", "a", "▁a", "\n", "\n\n", "<0xC3>", "<0xA9>", "<bos>"], ["▁ a", "\n \n"], [2, 1, 1, 1, 1, 1, 6, 6, 3])?
+    assert bpe_encode(u, "a日é日a é")? == [2, 6, 7, 0, 0, 2, 1, 6, 7]
+}
+
+// A Spark file: 8,183 ordinary tokens, nine of them real, and nine markers.
+priv fn tiny_spark(space: bool, normalizer: str) -> BpeTokenizer fails { RuntimeError, GgufError } {
+    let vocab: str = "\"Ġ\":0,\"a\":1,\"b\":2,\"Ġa\":3,\"Ġab\":4,\"1\":5,\"'\":6,\"s\":7,\"'s\":8"
+    for i in 9..8183 { vocab.push(",\"t${i}\":${i}") }
+    let added: str = ""
+    let markers = ["<|user|>", "<|assistant|>", "<|system|>", "<|end|>", "<|endoftext|>", "<|p5|>", "<|p6|>", "<|p7|>", "<|p8|>"]
+    for i in 0..markers.len() {
+        if i > 0 { added.push(",") }
+        added.push("{\"id\":${8183 + i},\"content\":\"${markers[i]}\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}")
+    }
+    let json: str = "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[${added}],\"normalizer\":${normalizer},"
+    json.push("\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":${space},\"trim_offsets\":true,\"use_regex\":true},\"post_processor\":null,\"decoder\":null,")
+    json.push("\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":null,\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":false,")
+    json.push("\"vocab\":{${vocab}},\"merges\":[[\"Ġ\",\"a\"],[\"Ġa\",\"b\"],[\"'\",\"s\"]]}}")
+    let kv: Vec<u8> = Vec.new()
+    let n: u64 = 0
+    n = push_gguf_kv(mut kv, n, "general.architecture", 8, tiny_str("kazet"))
+    n = push_gguf_kv(mut kv, n, "kazet.tokenizer_json", 8, tiny_str(json))
+    n = push_gguf_kv(mut kv, n, "kazet.variant", 8, tiny_str("chat"))
+    bpe_from_gguf(gguf_parse(tiny_header(n, kv))?)?
+}
+
+test "encode: Spark's own tokenizer, with and without the leading space" {
+    let t = tiny_spark(true, "null")?
+    assert bpe_encode(t, "ab a's<|end|>ab<|user|> ab")? == [4, 3, 8, 8186, 4, 8183, 4]
+    assert bpe_encode(t, "1")? == [0, 5]
+    assert t.tok.eos == [8186, 8187, 8183, 8184, 8185]
+    let u = tiny_spark(false, "null")?
+    assert bpe_encode(u, "ab a's<|end|>ab<|user|> ab")? == [1, 2, 3, 8, 8186, 1, 2, 8183, 4]
+    assert bpe_encode(u, "1")? == [5]
+    let why = try { let _ = tiny_spark(true, "{\"type\":\"NFC\"}")?; "" } catch {
+        RuntimeError.Msg { msg } => msg,
+        GgufError.Msg { msg } => msg,
+        GgufError.Truncated => "truncated",
+    }
+    assert why == "this Spark tokenizer uses a setting the Emerald runtime does not have"
+}
+
+test "DRY breakers are the tokens with a newline, colon, quote or asterisk" {
+    let t = tiny_tokenizer("gemma4", "gemma4", ["<unk>", "a", "a:", "\"", "<0x0A>", "**", "▁b", "<x:y>"], [], [2, 1, 1, 1, 6, 1, 1, 3])?
+    assert dry_breakers(t.tok) == [false, false, true, true, true, true, false, true]
 }
 
 test "command arguments: options, switches and what is refused" {
