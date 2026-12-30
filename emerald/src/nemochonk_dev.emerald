@@ -1,0 +1,157 @@
+// EmeraldStrata — emerald/src/nemochonk_dev.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/nemochonk/dev.rs (379 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 14): the module's HOST-SIDE surface is
+// ported — the constants (CTX 2048, ROWS 2), the buffer-address
+// arithmetic (DevHc's read/write/mix float offsets 0/12/24,
+// NemoDev::row, ChunkDev::row), the allocation-size arithmetic
+// (ChunkDev::bytes, the zeros big-allocation threshold at
+// 4 * n > 1 MiB), the residency predicate, and the pure size /
+// gate decisions the device entry points make before touching
+// the backend: ffn_in's float count and its even/odd row split,
+// head's want count, mix_attn's residency + CTX gate,
+// moe_route_ahead's two size gates, and hc_buf's concatenation
+// order. The oracle module has no Rust tests; the tests below
+// are the port's own, over the oracle's formulas.
+//
+// NOT PORTED (declared, the device body entire): every backend
+// call — NemoDev's embed / route_read / mv / moe_route_ahead /
+// moe_shared_ahead / mixer_io / mixer_in / mixer_out /
+// mix_gdp / mix_attn / ffn_read / ffn_in / ffn_out / streams /
+// head_at / head / kv_down / kv_up and the ChunkDev device
+// methods, Ahead's signalled host copies, upload / zeros /
+// hc_buf's upload, and the DevKv / DevFfn / DevLayer / NemoDev
+// buffer structs themselves. They run over device buffers
+// through driver FFI under the deepseek Dev device manager;
+// they stay declared until a GPU host and the Blood FFI story
+// exist (the Phase 4 / Phase 12-13 close-out blockers).
+
+namespace emeraldstrata
+
+// Rows of the device K/V and indexer caches of an attention
+// layer.
+pub const NEMO_DEV_CTX: u64 = 2048
+// Tokens one device forward takes with an MTP head: the token
+// and its draft.
+pub const NEMO_DEV_ROWS: u64 = 2
+
+// A stream block's DevHc buffer: read (3 floats), write (3),
+// mix (3 x 3, row-major), as one buffer — the byte offsets of
+// the three parts from the buffer's address.
+pub fn nemo_dev_hc_read_off() -> u64 { 0 }
+pub fn nemo_dev_hc_write_off() -> u64 { 12 }
+pub fn nemo_dev_hc_mix_off() -> u64 { 24 }
+
+// hc_buf's concatenation: read, then write, then mix.
+pub fn nemo_dev_hc_concat(read: [f32], write: [f32], mix: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for x in read { out.push(x) }
+    for x in write { out.push(x) }
+    for x in mix { out.push(x) }
+    out
+}
+
+// Row `t` of a buffer of `n`-float rows: the byte offset
+// 4 * (t * n) (the oracle's NemoDev::row over addr()).
+pub fn nemo_dev_row_off(t: u64, n: u64) -> u64 { 4 * (t * n) }
+
+// The streams of token `t` in a ChunkDev: byte offset
+// 4 * (3 * n * t) from the chunk's xs buffer.
+pub fn nemo_chunk_row_off(n: u64, t: u64) -> u64 { 4 * (3 * n * t) }
+
+// The VRAM ChunkDev::new takes for `cap` tokens:
+// 4 * cap * (7 * n + ne + 2 * nl + 2 * k) bytes.
+pub fn nemo_chunk_bytes(n: u64, ne: u64, nl: u64, k: u64, cap: u64) -> u64 {
+    4 * cap * (7 * n + ne + 2 * nl + 2 * k)
+}
+
+// zeros: a buffer of `n` f32 goes through the big allocation
+// when 4 * n > 1 MiB, else the small upload.
+pub fn nemo_dev_zeros_big(n: u64) -> bool { 4 * n > (1 << 20) }
+
+// resident: every matrix is on part 0 and not staged. Parts
+// and staged flags are supplied (the oracle reads them off
+// the device manager and the Mats).
+pub fn nemo_dev_resident(parts: [Option<u64>], staged: [bool]) -> bool {
+    for i in 0..parts.len() {
+        if parts[i] != .Some(0) || staged[i] { return false }
+    }
+    true
+}
+
+// ffn_in reads this many floats of `fin`: both halves (block
+// inputs and router inputs) when the layer routes, else all
+// but the last half row.
+pub fn nemo_dev_ffn_in_floats(nt: u64, n: u64, routes: bool) -> u64 {
+    if routes { 2 * nt * n } else { (2 * nt - 1) * n }
+}
+
+// ffn_in's split of the rows it read: even rows are the block
+// inputs, odd rows the router inputs.
+pub fn nemo_dev_ffn_in_split(rows: Vec<Vec<f32>>) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let curs: Vec<Vec<f32>> = Vec.new()
+    let routed: Vec<Vec<f32>> = Vec.new()
+    for i in 0..rows.len() {
+        if i % 2 == 0 { curs.push(rows[i].clone()) } else { routed.push(rows[i].clone()) }
+    }
+    (curs, routed)
+}
+
+// head: the number of logit rows wanted, nt - from.
+pub fn nemo_dev_head_want(nt: u64, from: u64) -> u64 { nt - from }
+
+// mix_attn's gate before any device work: resident, and the
+// positions fit the device caches (pos + nt <= CTX).
+pub fn nemo_dev_mix_attn_ok(resident: bool, pos: u64, nt: u64) -> bool {
+    resident && pos + nt <= NEMO_DEV_CTX
+}
+
+// moe_route_ahead's size gates (besides residency): the copy
+// fits `ahead`, the shared expert's down matrix has n rows,
+// and the projections fit the first GPU's output scratch.
+// ng / nl: gate / latent rows; up_rows: the shared up rows.
+pub fn nemo_dev_route_ahead_ok(nt: u64, ng: u64, nl: u64, n: u64, up_rows: u64, down_rows: u64, ahead_len: u64, y_len: u64) -> bool {
+    if 4 * nt * (ng + nl + n) > ahead_len { return false }
+    if down_rows != n { return false }
+    let wide = if ng + nl > up_rows + n { ng + nl } else { up_rows + n }
+    4 * nt * wide <= y_len
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the port's own, over the oracle's formulas and gates.
+// ---------------------------------------------------------------------------
+
+test "nemo dev address and size arithmetic" {
+    assert nemo_dev_hc_read_off() == 0 && nemo_dev_hc_write_off() == 12 && nemo_dev_hc_mix_off() == 24
+    assert nemo_dev_hc_concat([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0]) == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    assert nemo_dev_row_off(2, 100) == 800
+    assert nemo_chunk_row_off(100, 2) == 2400
+    // 4 * 10 * (700 + 8 + 8 + 4)
+    assert nemo_chunk_bytes(100, 8, 4, 2, 10) == 28800
+    assert !nemo_dev_zeros_big(262144) && nemo_dev_zeros_big(262145)
+    assert NEMO_DEV_CTX == 2048 && NEMO_DEV_ROWS == 2
+}
+
+test "nemo dev host-side gates" {
+    assert nemo_dev_resident([.Some(0), .Some(0)], [false, false])
+    assert !nemo_dev_resident([.Some(0), .Some(1)], [false, false])
+    assert !nemo_dev_resident([.Some(0)], [true])
+    assert !nemo_dev_resident([.None], [false])
+    assert nemo_dev_ffn_in_floats(3, 10, true) == 60
+    assert nemo_dev_ffn_in_floats(3, 10, false) == 50
+    let rows: Vec<Vec<f32>> = Vec.new()
+    for i in 0..4 { let r: Vec<f32> = Vec.new(); r.push(i.to_f32()); rows.push(r) }
+    let (curs, routed) = nemo_dev_ffn_in_split(rows)
+    assert curs.len() == 2 && routed.len() == 2 && curs[1][0] == 2.0 && routed[0][0] == 1.0
+    assert nemo_dev_head_want(4, 1) == 3 && nemo_dev_head_want(2, 2) == 0
+    assert nemo_dev_mix_attn_ok(true, 2040, 8)
+    assert !nemo_dev_mix_attn_ok(true, 2041, 8)
+    assert !nemo_dev_mix_attn_ok(false, 0, 1)
+    assert nemo_dev_route_ahead_ok(1, 8, 4, 16, 32, 16, 200, 1000)
+    assert !nemo_dev_route_ahead_ok(1, 8, 4, 16, 32, 15, 200, 1000)
+    assert !nemo_dev_route_ahead_ok(10, 8, 4, 16, 32, 16, 200, 100000)
+}
