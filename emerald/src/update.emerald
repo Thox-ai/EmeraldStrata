@@ -1,0 +1,303 @@
+// EmeraldStrata — emerald/src/update.emerald
+//
+// Port of src/update.rs (145 LOC): the self-update check and the
+// one-line release notice. Ported pure, over supplied data:
+//
+//   - version parsing and comparison (upd_version / upd_newer),
+//     exactly the oracle's trim-'v', split '.', u64-per-part rules,
+//   - the platform asset name (upd_asset_name) over supplied
+//     (os, arch) — the oracle's ASSET is a cfg constant,
+//   - the latest-release body interpretation (upd_latest_parse) over
+//     supplied JSON text via the canonical ChatJson, with the
+//     oracle's asset find semantics (first name match wins; a found
+//     asset missing its URL or size yields no asset),
+//   - the package-manager install test (upd_managed),
+//   - the notice gate (upd_notice_allowed) over the supplied env
+//     value and asset presence,
+//   - every line the command prints or bails with, as text builders,
+//     and the run() decision order as upd_run_plan,
+//   - the swap paths (upd_swap_paths; Path::with_extension over the
+//     final component).
+//
+// NOT PORTED, declared: the ureq agent and both HTTPS calls (the
+// release fetch and the binary download), current_exe and its
+// canonicalisation, the notice's detached thread and 5 s budget, the
+// download loop and byte counting against a live body, the chmod,
+// the rename swap itself and the post-swap existence check — the
+// port computes every decision and line those steps act on.
+// Declared differences: a malformed release body fails with the
+// single message "invalid JSON" (serde's position texts are not
+// reproduced, the serve precedent); the asset size reads the JSON
+// number's source text, so exponent forms yield no asset where
+// serde's as_u64 would also yield none for a float value.
+
+namespace emeraldstrata
+
+pub enum UpdError {
+    Msg { msg: str },
+}
+
+pub fn upd_latest_url() -> str { "https://api.github.com/repos/RustingStudio/RustingStrata/releases/latest" }
+pub fn upd_user_agent() -> str { "rustingstrata-update" }
+
+// The release asset for a platform, as the release workflow names it
+// (the oracle's ASSET cfg constant, over supplied os/arch).
+pub fn upd_asset_name(os: str, cpu: str) -> Option<str> {
+    if os == "linux" && cpu == "x86_64" { return .Some("rustingstrata-linux-x86_64") }
+    if os == "windows" && cpu == "x86_64" { return .Some("rustingstrata-windows-x86_64.exe") }
+    .None
+}
+
+priv fn upd_drop_bytes(s: str, n: u64) -> str {
+    let b = std.bytes.of_str(s.clone())
+    if n >= b.len() { return "" }
+    std.text.from_utf8_lossy(b[n..b.len()])
+}
+
+// One u64 part, Rust's parse rules: one optional leading '+', then
+// ASCII digits, no empty part, overflow fails.
+priv fn upd_parse_part(p: str) -> Option<u64> {
+    let t = if p.starts_with("+") { upd_drop_bytes(p.clone(), 1) } else { p.clone() }
+    let b = std.bytes.of_str(t.clone())
+    if b.is_empty() { return .None }
+    let v = 0u64
+    for c in b {
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+// "v1.2.10" or "1.2.10" as numbers (every leading 'v' is trimmed).
+pub fn upd_version(s: str) -> Option<Vec<u64>> {
+    let t = s.clone()
+    while t.starts_with("v") { t = upd_drop_bytes(t.clone(), 1) }
+    let out: Vec<u64> = Vec.new()
+    for p in t.split(".") {
+        if upd_parse_part(p) is .Some(v) { out.push(v) } else { return .None }
+    }
+    .Some(out)
+}
+
+priv fn upd_version_cmp(a: Vec<u64>, b: Vec<u64>) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i = i + 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+pub fn upd_newer(tag: str, have: str) -> bool {
+    if upd_version(tag) is .Some(a) {
+        if upd_version(have) is .Some(b) {
+            return upd_version_cmp(a, b) > 0
+        }
+    }
+    false
+}
+
+// A package-manager install is left alone: the path with '\' folded
+// to '/', ASCII-lowercased, under /usr or /opt, or inside a winget or
+// scoop tree.
+pub fn upd_managed(path: str) -> bool {
+    let folded = path.replace("\\", "/")
+    let b = std.bytes.of_str(folded.clone())
+    let low: Vec<u8> = Vec.new()
+    for c in b { low.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    let p = std.text.from_utf8_lossy(low)
+    p.starts_with("/usr/") || p.starts_with("/opt/") || p.contains("/winget/packages/") || p.contains("/scoop/apps/")
+}
+
+// The notice gate: STRATA_NO_UPDATE_CHECK=1 (exactly) or a platform
+// with no asset turns the check off.
+pub fn upd_notice_allowed(env_value: Option<str>, asset: Option<str>) -> bool {
+    if env_value is .Some(v) && v == "1" { return false }
+    asset is .Some(_)
+}
+
+// --- The lines ---
+
+pub fn upd_out_line(tag: str, have: str, managed_install: bool) -> str {
+    let how = if managed_install { "update it with your package manager" } else { "run `rustingstrata update` to install it" }
+    "RustingStrata ${tag} is out (this is ${have}): ${how}"
+}
+
+pub fn upd_newest_line(have: str) -> str { "RustingStrata ${have} is the newest release" }
+
+pub fn upd_managed_bail(exe_display: str) -> str {
+    "${exe_display} was installed by a package manager (on Arch: the AUR package rustingstrata-bin); update it with that, so the package manager knows the new version"
+}
+
+pub fn upd_no_asset_bail(tag: str) -> str {
+    "release ${tag} has no binary for this platform; build it from source or see https://github.com/RustingStudio/RustingStrata/releases"
+}
+
+pub fn upd_download_line(tag: str, size: u64) -> str {
+    "downloading RustingStrata ${tag} (${srv_fmt_fixed(size.to_f64() / 1000000.0, 1)} MB)"
+}
+
+pub fn upd_received_bail(got: u64, size: u64) -> str {
+    "received ${std.text.show(got)} of ${std.text.show(size)} bytes; nothing was changed"
+}
+
+pub fn upd_updated_line(have: str, tag: str, exe_display: str) -> str {
+    "updated ${have} -> ${tag}: ${exe_display}"
+}
+
+// --- run()'s decision order ---
+
+pub enum UpdPlan {
+    UpToDate(str),
+    NoticeOnly(str),
+    Refuse(str),
+    Download { line: str, url: str, size: u64 },
+}
+
+pub fn upd_run_plan(tag: str, have: str, check_only: bool, exe_display: str, managed_install: bool, asset: Option<(str, u64)>) -> UpdPlan {
+    if !upd_newer(tag.clone(), have.clone()) {
+        return .UpToDate(upd_newest_line(have.clone()))
+    }
+    if check_only {
+        return .NoticeOnly(upd_out_line(tag.clone(), have.clone(), managed_install))
+    }
+    if managed_install {
+        return .Refuse(upd_managed_bail(exe_display.clone()))
+    }
+    if asset is .Some(a) {
+        return .Download { line: upd_download_line(tag.clone(), a.1), url: a.0.clone(), size: a.1 }
+    }
+    .Refuse(upd_no_asset_bail(tag.clone()))
+}
+
+// --- The swap paths (Path::with_extension over the final component) ---
+
+priv fn upd_with_extension(path: str, ext: str) -> str {
+    let b = std.bytes.of_str(path.clone())
+    let comp = 0u64
+    let dot = std.u64.MAX
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 47 || b[i] == 92 { comp = i + 1 }
+        if b[i] == 46 { dot = i }
+        i = i + 1
+    }
+    let base = if dot != std.u64.MAX && dot > comp {
+        std.text.from_utf8_lossy(b[0..dot])
+    } else { path.clone() }
+    "${base}.${ext}"
+}
+
+pub fn upd_swap_paths(exe: str) -> (str, str) {
+    (upd_with_extension(exe.clone(), "new"), upd_with_extension(exe, "old"))
+}
+
+// --- The latest-release body, over supplied text ---
+
+priv fn upd_json_u64(j: ChatJson) -> Option<u64> {
+    if j is .Num(t) {
+        let b = std.bytes.of_str(t.clone())
+        if b.is_empty() { return .None }
+        let v = 0u64
+        for c in b {
+            if c < 48 || c > 57 { return .None }
+            let d = (c - 48).to_u64()
+            if v > (std.u64.MAX - d) / 10 { return .None }
+            v = v * 10 + d
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+// (tag, this platform's (download URL, size)) from the release JSON.
+pub fn upd_latest_parse(body: str, asset_name: Option<str>) -> (str, Option<(str, u64)>) fails { UpdError } {
+    let v = if chat_json_parse(body) is .Some(j) { j } else { fail .Msg { msg: "invalid JSON" } }
+    let tag = if chat_json_as_str(chat_json_get(v.clone(), "tag_name")) is .Some(t) {
+        t
+    } else { fail .Msg { msg: "the release has no tag" } }
+    let asset: Option<(str, u64)> = .None
+    if asset_name is .Some(name) {
+        if chat_json_get(v.clone(), "assets") is .Arr(items) {
+            for a in items {
+                let an = if chat_json_as_str(chat_json_get(a.clone(), "name")) is .Some(x) { x } else { "" }
+                if an == name {
+                    let url = chat_json_as_str(chat_json_get(a.clone(), "browser_download_url"))
+                    let size = upd_json_u64(chat_json_get(a.clone(), "size"))
+                    if url is .Some(u) && size is .Some(sz) { asset = .Some((u, sz)) }
+                    break
+                }
+            }
+        }
+    }
+    (tag, asset)
+}
+
+// --- Tests (the oracle's two update.rs tests, ported verbatim, plus
+// the port's own for the parse, the lines and the swap paths) ---
+
+test "update versions compare as numbers" {
+    assert upd_newer("v1.3.10", "1.3.9")
+    assert upd_newer("v1.4.0", "1.3.4")
+    assert !upd_newer("v1.3.4", "1.3.4")
+    assert !upd_newer("v1.3.3", "1.3.4")
+    assert !upd_newer("nightly", "1.3.4")
+    assert upd_version("v1.2.10") == .Some([1, 2, 10])
+    assert upd_version("1.2") == .Some([1, 2])
+    assert upd_version("1.2.x") == .None
+    assert upd_version("") == .None
+}
+
+test "update package manager installs are left alone" {
+    assert upd_managed("/usr/bin/rustingstrata")
+    assert upd_managed("C:\\Users\\a\\AppData\\Local\\Microsoft\\WinGet\\Packages\\x\\rustingstrata.exe")
+    assert !upd_managed("/home/a/.local/bin/rustingstrata")
+    assert !upd_managed("C:\\Users\\a\\AppData\\Local\\Programs\\RustingStrata\\rustingstrata.exe")
+    assert upd_managed("/opt/rustingstrata/bin")
+    assert upd_managed("D:\\scoop\\apps\\rustingstrata\\current\\rustingstrata.exe")
+}
+
+test "update latest body parse and lines" {
+    let body = "{\"tag_name\":\"v1.9.2\",\"assets\":[{\"name\":\"other\",\"browser_download_url\":\"https://x/other\",\"size\":10},{\"name\":\"rustingstrata-linux-x86_64\",\"browser_download_url\":\"https://x/bin\",\"size\":12345}]}"
+    let (tag, asset) = upd_latest_parse(body, .Some("rustingstrata-linux-x86_64"))?
+    assert tag == "v1.9.2"
+    assert asset == .Some(("https://x/bin", 12345))
+    let (tag2, asset2) = upd_latest_parse(body, .None)?
+    assert tag2 == "v1.9.2"
+    assert asset2 == .None
+    let (tag3, asset3) = upd_latest_parse("{\"tag_name\":\"v2\"}", .Some("rustingstrata-linux-x86_64"))?
+    assert tag3 == "v2"
+    assert asset3 == .None
+    assert upd_out_line("v1.9.2", "1.9.1", false) == "RustingStrata v1.9.2 is out (this is 1.9.1): run `rustingstrata update` to install it"
+    assert upd_out_line("v1.9.2", "1.9.1", true) == "RustingStrata v1.9.2 is out (this is 1.9.1): update it with your package manager"
+    assert upd_download_line("v1.9.2", 12345678) == "downloading RustingStrata v1.9.2 (12.3 MB)"
+    assert upd_received_bail(5, 9) == "received 5 of 9 bytes; nothing was changed"
+}
+
+test "update run plan order and swap paths" {
+    let p1 = upd_run_plan("v1.9.1", "1.9.1", false, "/home/a/bin/rustingstrata", false, .Some(("https://x/bin", 10)))
+    if p1 is .UpToDate(t) { assert t == "RustingStrata 1.9.1 is the newest release" } else { assert false }
+    let p2 = upd_run_plan("v1.9.2", "1.9.1", true, "/home/a/bin/rustingstrata", false, .Some(("https://x/bin", 10)))
+    if p2 is .NoticeOnly(t) { assert t == "RustingStrata v1.9.2 is out (this is 1.9.1): run `rustingstrata update` to install it" } else { assert false }
+    let p3 = upd_run_plan("v1.9.2", "1.9.1", false, "/usr/bin/rustingstrata", true, .Some(("https://x/bin", 10)))
+    if p3 is .Refuse(t) { assert t == "/usr/bin/rustingstrata was installed by a package manager (on Arch: the AUR package rustingstrata-bin); update it with that, so the package manager knows the new version" } else { assert false }
+    let p4 = upd_run_plan("v1.9.2", "1.9.1", false, "/home/a/bin/rustingstrata", false, .None)
+    if p4 is .Refuse(t) { assert t == "release v1.9.2 has no binary for this platform; build it from source or see https://github.com/RustingStudio/RustingStrata/releases" } else { assert false }
+    let p5 = upd_run_plan("v1.9.2", "1.9.1", false, "/home/a/bin/rustingstrata", false, .Some(("https://x/bin", 12345678)))
+    if p5 is .Download { line: dl, url: du, size: ds } { assert du == "https://x/bin" && ds == 12345678 && dl == "downloading RustingStrata v1.9.2 (12.3 MB)" } else { assert false }
+    let (new_path, old_path) = upd_swap_paths("/home/a/bin/rustingstrata")
+    assert new_path == "/home/a/bin/rustingstrata.new"
+    assert old_path == "/home/a/bin/rustingstrata.old"
+    let (n2, o2) = upd_swap_paths("/x/rustingstrata.exe")
+    assert n2 == "/x/rustingstrata.new"
+    assert o2 == "/x/rustingstrata.old"
+    assert upd_notice_allowed(.Some("1"), .Some("a")) == false
+    assert upd_notice_allowed(.Some("0"), .Some("a")) == true
+    assert upd_notice_allowed(.None, .None) == false
+}
