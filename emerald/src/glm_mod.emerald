@@ -1,0 +1,542 @@
+// EmeraldStrata — emerald/src/glm_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/glm/mod.rs (535 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 20): CONFIG complete.
+//   - GLM_ARCH "glm5-next", read from the oracle source
+//     (the GGUF architecture of GLM-5.3-Flash);
+//   - GlmConfig with every oracle field, and
+//     glm_config_from_gguf in full over a supplied Gguf:
+//     the arch check with the oracle's message, the
+//     nextn bound, the head_count_kv array (its length
+//     bound and the Kda / Dsa kind derivation: a layer
+//     with 0 KV heads is Kda, else Dsa), the full
+//     hyperparameter table (KDA, MLA, indexer, hyper-
+//     connection, expert blocks), the vocab from
+//     token_embd.weight's dims[1], weights_norm's
+//     unwrap_or(0) rule, and all six closing ensures
+//     with the oracle's messages (sigmoid gating only,
+//     4 hyper-connection streams, the shared-expert
+//     shape, the KDA dimensions 8192 / 128, the clamp
+//     array lengths, the dense bound);
+//   - glm_n_kda / glm_n_dsa over the decoding layers;
+//   - expected_tensors complete: the global three,
+//     then per file block the norms, the hyper-
+//     connection tensors (decoding blocks only), the
+//     KDA or DSA tensor set, the dense or MoE FFN set
+//     (with the shared expert at n_ff_exp * n_shared),
+//     and the NextN set on trailing blocks — names and
+//     dims exactly as the oracle builds them;
+//   - glm_validate complete over a supplied Gguf: the
+//     aggregated report (missing, dims compared with
+//     trailing 1s trimmed on both sides, unsupported
+//     quant types via the quant port, unexpected
+//     tensors when the count differs, the first 40
+//     problems joined under the oracle's header);
+//   - gpu_defaults as data (the env assignments the
+//     oracle would make: nothing under STRATA_GLM_CPU;
+//     STRATA_DS_GPU=1, STRATA_DS_GPU_FRACTION=0.9 and
+//     STRATA_GLM_PREFETCH=2, each only when unset) and
+//     glm_stop_ids (the eos set plus the eot / eom
+//     metadata ids, deduplicated, in oracle order).
+//
+// NOT PORTED (declared, exact stopping point):
+// generate, chat and serve (the interactive / server
+// bodies: tokenizer, model and IO bound), decode_greedy
+// and ctx_limit (they run the forward model of
+// glm/forward.rs, its own row), and the chat template
+// family — chat_prompt, chat_prompt_tools and
+// parse_calls, with the oracle's three chat_tests:
+// they build on src/chat.rs's Msg / Json types and the
+// author's llama.cpp reference JSON files
+// (tools/glm_ref/*.json), and belong with the chat
+// surface; the three tests stay Rust-side (parity gap
+// stated in the spec, as with gemma4's GGUF test).
+
+namespace emeraldstrata
+
+pub const GLM_ARCH: str = "glm5-next"
+
+pub enum GlmError {
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+@derive(Copy)
+pub enum GlmLayerKind { Kda, Dsa }
+
+pub struct GlmConfig {
+    pub n_layer_file: u64,
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_vocab: u64,
+    pub n_ff: u64,
+    pub n_dense: u64,
+    pub eps: f32,
+    pub kda_eps: f32,
+    pub kind: Vec<GlmLayerKind>,
+    pub conv_k: u64,
+    pub kda_head_dim: u64,
+    pub gate_lower_bound: f32,
+    pub q_lora: u64,
+    pub kv_lora: u64,
+    pub k_mla: u64,
+    pub v_mla: u64,
+    pub idx_n_head: u64,
+    pub idx_head_dim: u64,
+    pub idx_top_k: u64,
+    pub n_ctx_train: u64,
+    pub kpool: u64,
+    pub hc_n: u64,
+    pub hc_eps: f32,
+    pub hc_iters: u64,
+    pub n_expert: u64,
+    pub n_used: u64,
+    pub n_ff_exp: u64,
+    pub n_ff_shexp: u64,
+    pub n_shared: u64,
+    pub weights_norm: bool,
+    pub weights_scale: f32,
+    pub clamp_exp: Vec<f32>,
+    pub clamp_shexp: Vec<f32>,
+    pub n_nextn: u64,
+}
+
+priv fn glm_key(s: str) -> str {
+    std.text.join([GLM_ARCH.clone(), ".", s.clone()], "")
+}
+
+priv fn glm_u(g: Gguf, s: str) -> u64 fails { GlmError } {
+    let key = glm_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn glm_f(g: Gguf, s: str) -> f32 fails { GlmError } {
+    let key = glm_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn glm_arr_f(g: Gguf, s: str) -> Vec<f32> fails { GlmError } {
+    let key = glm_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<f32> = Vec.new()
+            for e in a {
+                if e.as_f32() is .Some(x) { out.push(x) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else {
+            fail .Msg { msg: key }
+        }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn glm_arr_u(g: Gguf, s: str) -> Vec<u64> fails { GlmError } {
+    let key = glm_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<u64> = Vec.new()
+            for e in a {
+                if e.as_u64() is .Some(n) { out.push(n) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else {
+            fail .Msg { msg: "head_count_kv" }
+        }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+pub fn glm_config_from_gguf(g: Gguf) -> GlmConfig fails { GlmError } {
+    let arch = if g.meta.lookup("general.architecture") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if arch != GLM_ARCH {
+        fail .Msg { msg: "architecture '${arch}' is not glm5-next" }
+    }
+    let n_layer_file = glm_u(g, "block_count")?
+    let n_nextn = glm_u(g, "nextn_predict_layers")?
+    if n_nextn > n_layer_file {
+        fail .Msg { msg: "nextn_predict_layers > block_count" }
+    }
+    let kv_heads = glm_arr_u(g, "attention.head_count_kv")?
+    if kv_heads.len() < n_layer_file {
+        fail .Msg { msg: "head_count_kv has ${std.text.show(kv_heads.len())} entries for ${std.text.show(n_layer_file)} layers" }
+    }
+    let kind: Vec<GlmLayerKind> = Vec.new()
+    for i in 0..n_layer_file {
+        kind.push(if kv_heads[i] == 0 { .Kda } else { .Dsa })
+    }
+    let emb = if g.tensors.lookup("token_embd.weight") is .Some(t) { t } else { fail .Msg { msg: "missing token_embd.weight" } }
+    let c = GlmConfig {
+        n_layer_file: n_layer_file,
+        n_layer: n_layer_file - n_nextn,
+        n_embd: glm_u(g, "embedding_length")?,
+        n_head: glm_u(g, "attention.head_count")?,
+        n_vocab: emb.dims[1],
+        n_ff: glm_u(g, "feed_forward_length")?,
+        n_dense: glm_u(g, "leading_dense_block_count")?,
+        eps: glm_f(g, "attention.layer_norm_rms_epsilon")?,
+        kda_eps: glm_f(g, "attention.layer_norm_epsilon")?,
+        kind: kind,
+        conv_k: glm_u(g, "ssm.conv_kernel")?,
+        kda_head_dim: glm_u(g, "kda.head_dim")?,
+        gate_lower_bound: glm_f(g, "kda.gate_lower_bound")?,
+        q_lora: glm_u(g, "attention.q_lora_rank")?,
+        kv_lora: glm_u(g, "attention.kv_lora_rank")?,
+        k_mla: glm_u(g, "attention.key_length_mla")?,
+        v_mla: glm_u(g, "attention.value_length_mla")?,
+        idx_n_head: glm_u(g, "attention.indexer.head_count")?,
+        idx_head_dim: glm_u(g, "attention.indexer.key_length")?,
+        idx_top_k: glm_u(g, "attention.indexer.top_k")?,
+        n_ctx_train: glm_u(g, "context_length")?,
+        kpool: glm_u(g, "attention.indexer.kpool")?,
+        hc_n: glm_u(g, "hyper_connection.count")?,
+        hc_eps: glm_f(g, "hyper_connection.epsilon")?,
+        hc_iters: glm_u(g, "hyper_connection.sinkhorn_iterations")?,
+        n_expert: glm_u(g, "expert_count")?,
+        n_used: glm_u(g, "expert_used_count")?,
+        n_ff_exp: glm_u(g, "expert_feed_forward_length")?,
+        n_ff_shexp: glm_u(g, "expert_shared_feed_forward_length")?,
+        n_shared: glm_u(g, "expert_shared_count")?,
+        weights_norm: glm_u(g, "expert_weights_norm")? != 0,
+        weights_scale: glm_f(g, "expert_weights_scale")?,
+        clamp_exp: glm_arr_f(g, "swiglu_clamp_exp")?,
+        clamp_shexp: glm_arr_f(g, "swiglu_clamp_shexp")?,
+        n_nextn: n_nextn,
+    }
+    if glm_u(g, "expert_gating_func")? != 2 {
+        fail .Msg { msg: "only sigmoid expert gating (2) is supported" }
+    }
+    if c.hc_n != 4 {
+        fail .Msg { msg: "only 4 hyper-connection streams are supported" }
+    }
+    if c.n_shared != 1 || c.n_ff_shexp != c.n_ff_exp {
+        fail .Msg { msg: "unexpected shared-expert shape" }
+    }
+    if c.n_head * c.kda_head_dim != 8192 || c.kda_head_dim != 128 {
+        fail .Msg { msg: "unexpected KDA dimensions" }
+    }
+    if c.clamp_exp.len() < n_layer_file || c.clamp_shexp.len() < n_layer_file {
+        fail .Msg { msg: "swiglu clamp arrays too short" }
+    }
+    if c.n_dense > c.n_layer {
+        fail .Msg { msg: "leading_dense_block_count out of range" }
+    }
+    c
+}
+
+pub fn glm_n_kda(c: GlmConfig) -> u64 {
+    let n = 0u64
+    for i in 0..c.n_layer { if c.kind[i] is .Kda { n = n + 1 } }
+    n
+}
+
+pub fn glm_n_dsa(c: GlmConfig) -> u64 {
+    c.n_layer - glm_n_kda(c)
+}
+
+// ---------------------------------------------------------------------------
+// expected_tensors.
+// ---------------------------------------------------------------------------
+
+pub fn glm_expected_tensors(c: GlmConfig) -> Vec<(str, Vec<u64>)> {
+    let e = c.n_embd
+    let h = c.hc_n
+    let nh = c.n_head
+    let ff = c.n_ff
+    let ffe = c.n_ff_exp
+    let ne = c.n_expert
+    let ql = c.q_lora
+    let kl = c.kv_lora
+    let kd = c.k_mla
+    let vd = c.v_mla
+    let di = nh * c.kda_head_dim
+    let ni = c.idx_head_dim
+    let nih = c.idx_n_head
+    let hd = c.kda_head_dim
+    let mix = (2 + h) * h
+    let v: Vec<(str, Vec<u64>)> = Vec.new()
+    v.push(("token_embd.weight", [e, c.n_vocab]))
+    v.push(("output_norm.weight", [e]))
+    v.push(("output.weight", [e, c.n_vocab]))
+    for il in 0..c.n_layer_file {
+        let b = "blk.${std.text.show(il)}."
+        v.push(("${b}attn_norm.weight", [e]))
+        v.push(("${b}ffn_norm.weight", [e]))
+        if il < c.n_layer {
+            for s in ["attn", "ffn"] {
+                v.push(("${b}hc_${s}_fn.weight", [h * e, mix]))
+                v.push(("${b}hc_${s}_base.weight", [mix]))
+                v.push(("${b}hc_${s}_scale.weight", [3]))
+            }
+        }
+        if c.kind[il] is .Kda {
+            v.push(("${b}attn_q.weight", [e, di]))
+            v.push(("${b}attn_k.weight", [e, di]))
+            v.push(("${b}attn_v.weight", [e, di]))
+            v.push(("${b}attn_output.weight", [di, e]))
+            v.push(("${b}ssm_a", [nh]))
+            v.push(("${b}ssm_beta.weight", [e, nh]))
+            for s in ["q", "k", "v"] {
+                v.push(("${b}ssm_conv1d_${s}.weight", [c.conv_k, 1, di]))
+            }
+            v.push(("${b}ssm_dt.bias", [di]))
+            v.push(("${b}ssm_f_a.weight", [e, hd]))
+            v.push(("${b}ssm_f_b.weight", [hd, di]))
+            v.push(("${b}ssm_g_a.weight", [e, hd]))
+            v.push(("${b}ssm_g_b.weight", [hd, di]))
+            v.push(("${b}ssm_norm.weight", [hd]))
+        } else {
+            v.push(("${b}attn_q_a.weight", [e, ql]))
+            v.push(("${b}attn_q_a_norm.weight", [ql]))
+            v.push(("${b}attn_q_b.weight", [ql, nh * kd]))
+            v.push(("${b}attn_kv_a_mqa.weight", [e, kl]))
+            v.push(("${b}attn_kv_a_norm.weight", [kl]))
+            v.push(("${b}attn_k_b.weight", [kd, kl, nh]))
+            v.push(("${b}attn_v_b.weight", [kl, vd, nh]))
+            v.push(("${b}attn_output.weight", [nh * vd, e]))
+            v.push(("${b}indexer.attn_k.weight", [e, ni]))
+            v.push(("${b}indexer.attn_q_b.weight", [ql, nih * ni]))
+            v.push(("${b}indexer.k_norm.weight", [ni]))
+            v.push(("${b}indexer.k_norm.bias", [ni]))
+            v.push(("${b}indexer.proj.weight", [e, nih]))
+            v.push(("${b}indexer_compressor_ape.weight", [ni, c.kpool]))
+            v.push(("${b}indexer_compressor_gate.weight", [e, ni]))
+        }
+        if il < c.n_dense {
+            v.push(("${b}ffn_gate.weight", [e, ff]))
+            v.push(("${b}ffn_up.weight", [e, ff]))
+            v.push(("${b}ffn_down.weight", [ff, e]))
+        } else {
+            v.push(("${b}ffn_gate_inp.weight", [e, ne]))
+            v.push(("${b}exp_probs_b.bias", [ne]))
+            v.push(("${b}ffn_gate_exps.weight", [e, ffe, ne]))
+            v.push(("${b}ffn_up_exps.weight", [e, ffe, ne]))
+            v.push(("${b}ffn_down_exps.weight", [ffe, e, ne]))
+            let fs = ffe * c.n_shared
+            v.push(("${b}ffn_gate_shexp.weight", [e, fs]))
+            v.push(("${b}ffn_up_shexp.weight", [e, fs]))
+            v.push(("${b}ffn_down_shexp.weight", [fs, e]))
+        }
+        if il >= c.n_layer {
+            v.push(("${b}nextn.eh_proj.weight", [2 * e, e]))
+            v.push(("${b}nextn.enorm.weight", [e]))
+            v.push(("${b}nextn.hnorm.weight", [e]))
+            v.push(("${b}nextn.shared_head_norm.weight", [e]))
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// validate.
+// ---------------------------------------------------------------------------
+
+priv fn glm_trim_dims(d: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for x in d { out.push(x) }
+    while out.len() > 1 && out[out.len() - 1] == 1 { let _p = try { out.pop()? } catch { std.NotFound { .. } => 0u64 } }
+    out
+}
+
+priv fn glm_dims_show(d: [u64]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for x in d { parts.push(std.text.show(x)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+// .None when the file matches the config, else the
+// oracle's aggregated "{n} tensor problems:" report.
+pub fn glm_validate(c: GlmConfig, g: Gguf) -> Option<str> {
+    let errs: Vec<str> = Vec.new()
+    let exp = glm_expected_tensors(c)
+    for (name, dims) in exp {
+        if g.tensors.lookup(name.clone()) is .Some(t) {
+            if glm_trim_dims(t.dims) != glm_trim_dims(dims) {
+                errs.push("${name}: dims ${glm_dims_show(t.dims)}, expected ${glm_dims_show(dims)}")
+            }
+            let ty_ok = try { ggml_from_u32(t.ty.to_u64())?; true } catch { _ => false }
+            if !ty_ok { errs.push("${name}: unsupported tensor type") }
+        } else {
+            errs.push("missing tensor ${name}")
+        }
+    }
+    if g.tensors.len() != exp.len() {
+        let names: Vec<str> = Vec.new()
+        for (n, _) in exp { names.push(n.clone()) }
+        for tn in g.tensors.keys_view() {
+            let known = false
+            for n in names { if n == tn { known = true } }
+            if !known { errs.push("unexpected tensor ${tn}") }
+        }
+    }
+    if errs.is_empty() { return .None }
+    let shown: Vec<str> = Vec.new()
+    for i in 0..errs.len() { if i < 40 { shown.push(errs[i].clone()) } }
+    .Some("${std.text.show(errs.len())} tensor problems:\n${std.text.join(shown, "\n")}")
+}
+
+// ---------------------------------------------------------------------------
+// gpu_defaults as data, and stop_ids.
+// ---------------------------------------------------------------------------
+
+// The env assignments gpu_defaults would make, as
+// (name, value) pairs: empty under STRATA_GLM_CPU.
+pub fn glm_gpu_defaults(glm_cpu: bool, ds_gpu_set: bool, frac_set: bool, prefetch_set: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if glm_cpu { return out }
+    if !ds_gpu_set { out.push(("STRATA_DS_GPU", "1")) }
+    if !frac_set { out.push(("STRATA_DS_GPU_FRACTION", "0.9")) }
+    if !prefetch_set { out.push(("STRATA_GLM_PREFETCH", "2")) }
+    out
+}
+
+pub fn glm_stop_ids(eos: [u32], eot: Option<u64>, eom: Option<u64>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for id in eos { out.push(id) }
+    for cand in [eot, eom] {
+        if cand is .Some(v) {
+            let id = v.to_u32()
+            let has = false
+            for x in out { if x == id { has = true } }
+            if !has { out.push(id) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+priv fn glm_test_gguf() -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str(GLM_ARCH.clone()))
+    meta.insert(glm_key("block_count"), .U32(3))
+    meta.insert(glm_key("nextn_predict_layers"), .U32(1))
+    meta.insert(glm_key("embedding_length"), .U32(256))
+    meta.insert(glm_key("attention.head_count"), .U32(64))
+    meta.insert(glm_key("feed_forward_length"), .U32(1024))
+    meta.insert(glm_key("leading_dense_block_count"), .U32(1))
+    meta.insert(glm_key("attention.layer_norm_rms_epsilon"), .F32(0.00001))
+    meta.insert(glm_key("attention.layer_norm_epsilon"), .F32(0.000001))
+    meta.insert(glm_key("ssm.conv_kernel"), .U32(4))
+    meta.insert(glm_key("kda.head_dim"), .U32(128))
+    meta.insert(glm_key("kda.gate_lower_bound"), .F32(-5.0))
+    meta.insert(glm_key("attention.q_lora_rank"), .U32(64))
+    meta.insert(glm_key("attention.kv_lora_rank"), .U32(32))
+    meta.insert(glm_key("attention.key_length_mla"), .U32(256))
+    meta.insert(glm_key("attention.value_length_mla"), .U32(256))
+    meta.insert(glm_key("attention.indexer.head_count"), .U32(4))
+    meta.insert(glm_key("attention.indexer.key_length"), .U32(16))
+    meta.insert(glm_key("attention.indexer.top_k"), .U32(8))
+    meta.insert(glm_key("context_length"), .U32(4096))
+    meta.insert(glm_key("attention.indexer.kpool"), .U32(4))
+    meta.insert(glm_key("hyper_connection.count"), .U32(4))
+    meta.insert(glm_key("hyper_connection.epsilon"), .F32(0.001))
+    meta.insert(glm_key("hyper_connection.sinkhorn_iterations"), .U32(20))
+    meta.insert(glm_key("expert_count"), .U32(8))
+    meta.insert(glm_key("expert_used_count"), .U32(2))
+    meta.insert(glm_key("expert_feed_forward_length"), .U32(512))
+    meta.insert(glm_key("expert_shared_feed_forward_length"), .U32(512))
+    meta.insert(glm_key("expert_shared_count"), .U32(1))
+    meta.insert(glm_key("expert_weights_norm"), .U32(1))
+    meta.insert(glm_key("expert_weights_scale"), .F32(1.5))
+    meta.insert(glm_key("expert_gating_func"), .U32(2))
+    let kv: Vec<Value> = Vec.new()
+    for x in [0u32, 5, 0] { kv.push(.U32(x)) }
+    meta.insert(glm_key("attention.head_count_kv"), .Arr(kv))
+    let clamp: Vec<Value> = Vec.new()
+    for _ in 0..3u64 { clamp.push(.F32(10.0)) }
+    meta.insert(glm_key("swiglu_clamp_exp"), .Arr(clamp.clone()))
+    meta.insert(glm_key("swiglu_clamp_shexp"), .Arr(clamp))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [256, 1000], ty: 0, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+priv fn glm_err(g: Gguf) -> str {
+    try { glm_config_from_gguf(g)?; "" } catch { GlmError.Msg { msg } => msg, GlmError.NotPorted { what } => what }
+}
+
+test "glm config from gguf" {
+    let c = glm_config_from_gguf(glm_test_gguf())?
+    assert c.n_layer_file == 3 && c.n_layer == 2 && c.n_nextn == 1
+    assert c.n_embd == 256 && c.n_vocab == 1000 && c.n_head == 64
+    assert c.kind[0] is .Kda && c.kind[1] is .Dsa && c.kind[2] is .Kda
+    assert glm_n_kda(c) == 1 && glm_n_dsa(c) == 1
+    assert c.hc_n == 4 && c.weights_norm && c.weights_scale == 1.5
+    assert c.k_mla == 256 && c.idx_top_k == 8 && c.clamp_exp.len() == 3
+    assert c.n_ctx_train == 4096 && c.gate_lower_bound == -5.0
+}
+
+test "glm config rejects bad files" {
+    let g = glm_test_gguf()
+    g.meta.insert("general.architecture", .Str("qwen3"))
+    assert glm_err(g) == "architecture 'qwen3' is not glm5-next"
+    let g2 = glm_test_gguf()
+    g2.meta.insert(glm_key("expert_gating_func"), .U32(1))
+    assert glm_err(g2) == "only sigmoid expert gating (2) is supported"
+    let g3 = glm_test_gguf()
+    g3.meta.insert(glm_key("hyper_connection.count"), .U32(2))
+    assert glm_err(g3) == "only 4 hyper-connection streams are supported"
+    let g4 = glm_test_gguf()
+    g4.meta.insert(glm_key("nextn_predict_layers"), .U32(9))
+    assert glm_err(g4) == "nextn_predict_layers > block_count"
+    let g5 = glm_test_gguf()
+    g5.meta.insert(glm_key("kda.head_dim"), .U32(64))
+    assert glm_err(g5) == "unexpected KDA dimensions"
+}
+
+test "glm expected tensors and validate" {
+    let c = glm_config_from_gguf(glm_test_gguf())?
+    let exp = glm_expected_tensors(c)
+    // 3 global + 26 (Kda dense) + 31 (Dsa MoE) + 29
+    // (Kda NextN) = 89.
+    assert exp.len() == 89
+    assert exp[0] == ("token_embd.weight", [256, 1000])
+    assert exp[3] == ("blk.0.attn_norm.weight", [256])
+    // A file holding exactly the expected tensors
+    // validates; trailing 1s in dims are trimmed.
+    let g = glm_test_gguf()
+    for (n, d) in exp {
+        g.tensors.insert(n.clone(), TensorInfo { name: n.clone(), dims: d.clone(), ty: 0, offset: 0, file: 0 })
+    }
+    g.tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [256, 1000, 1], ty: 0, offset: 0, file: 0 })
+    assert glm_validate(c, g) is .None
+    // A missing tensor is reported by name.
+    let g2 = glm_test_gguf()
+    for (n, d) in exp {
+        if n != "blk.1.indexer.proj.weight" {
+            g2.tensors.insert(n.clone(), TensorInfo { name: n.clone(), dims: d.clone(), ty: 0, offset: 0, file: 0 })
+        }
+    }
+    if glm_validate(c, g2) is .Some(rep) {
+        assert rep.contains("1 tensor problems:") && rep.contains("missing tensor blk.1.indexer.proj.weight")
+    } else {
+        assert false
+    }
+}
+
+test "glm gpu defaults and stop ids" {
+    assert glm_gpu_defaults(true, false, false, false).is_empty()
+    assert glm_gpu_defaults(false, true, true, true).is_empty()
+    let d = glm_gpu_defaults(false, false, true, false)
+    assert d == [("STRATA_DS_GPU", "1"), ("STRATA_GLM_PREFETCH", "2")]
+    assert glm_stop_ids([2, 3], .Some(3), .Some(9)) == [2, 3, 9]
+    assert glm_stop_ids([2], .None, .Some(2)) == [2]
+}
