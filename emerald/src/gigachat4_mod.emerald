@@ -1,0 +1,347 @@
+// EmeraldStrata — emerald/src/gigachat4_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gigachat4/mod.rs (120 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 18): the family's CONFIG is
+// ported completely. GIGA_ARCH ("gigachat4", read
+// from the oracle source), GigaConfig and
+// giga_config_from_gguf in full:
+//   - n_layer = block_count - nextn_predict_layers
+//     (default 0; the subtraction is the oracle's
+//     wrapping usize arithmetic, so an over-large
+//     nextn fails at the recurrent coverage ensure,
+//     as the release build does);
+//   - the recurrent layer table (the
+//     attention.recurrent_layers array read as
+//     floats, nonzero is recurrent) kept at its
+//     full file length, with the ensure that it
+//     covers n_layer, and its message;
+//   - the variant ensures: expert_gating_func == 2,
+//     expert_shared_count == 1,
+//     attention.head_count_kv == 1 ("unsupported
+//     GigaChat 4 variant");
+//   - the MLA shape ensure: key_length ==
+//     kv_lora_rank + rope dimension_count,
+//     value_length == kv_lora_rank, n_rot <
+//     key_length_mla ("unsupported GigaChat 4
+//     attention shape");
+//   - the YaRN block: rope_scale is the scaling
+//     factor only when rope.scaling.type is "yarn"
+//     (else 1.0), rope_ctx_orig is the scaling
+//     original context only under YaRN (else the
+//     trained context), beta_fast / beta_slow
+//     default 32.0 / 1.0, and yarn_log_mul is the
+//     file's yarn_log_multiplier divided by 0.1
+//     (llama.cpp reads the GGUF value as 0.1 times
+//     the multiplier), 0.0 when absent;
+//   - giga_mscale: the YaRN magnitude scale of the
+//     attention scores (1 + 0.1 * yarn_log_mul *
+//     ln(rope_scale) when rope_scale > 1, else 1);
+//   - n_ctx through giga_ctx_limit (crate::
+//     ctx_limit over a supplied global override,
+//     the hy4_mod pattern), n_vocab from
+//     token_embd.weight, the indexer and SSM
+//     (Gated DeltaNet) blocks, the expert block,
+//     clamp_exp / clamp_shexp arrays, and
+//     final_logit_softcapping defaulting to 0.0.
+// The oracle file has no Rust tests; the tests
+// below are the port's own over a synthetic GGUF.
+//
+// Declared differences: the oracle's n_ctx reads
+// the process-global CTX atomic through
+// crate::ctx_limit; here the global override is a
+// caller-supplied parameter of
+// giga_config_from_gguf_with_ctx. The MTP static
+// (an AtomicBool set before the model loads) is
+// process state, not config: it is NOT PORTED,
+// declared. anyhow::Result becomes
+// fails { GigaError } with the oracle's message
+// text carried in Msg; a missing or mistyped
+// required key fails with the key name, as the
+// oracle's with_context does.
+
+namespace emeraldstrata
+
+pub enum GigaError {
+    Msg { msg: str },
+}
+
+// GGUF architecture of GigaChat 4.
+pub const GIGA_ARCH: str = "gigachat4"
+
+@derive(Show)
+pub struct GigaConfig {
+    pub n_layer: u64,
+    pub n_ctx: u64,
+    pub n_embd: u64,
+    pub n_vocab: u64,
+    pub eps: f32,
+    pub recurrent: Vec<bool>,
+    pub n_head: u64,
+    pub q_lora: u64,
+    pub kv_lora: u64,
+    pub k_mla: u64,
+    pub v_mla: u64,
+    pub n_rot: u64,
+    pub rope_base: f32,
+    pub rope_scale: f32,
+    pub rope_ctx_orig: u64,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub yarn_log_mul: f32,
+    pub idx_n_head: u64,
+    pub idx_head_dim: u64,
+    pub idx_top_k: u64,
+    pub ssm_conv: u64,
+    pub ssm_d_state: u64,
+    pub ssm_n_group: u64,
+    pub ssm_dt_rank: u64,
+    pub ssm_d_inner: u64,
+    pub n_expert: u64,
+    pub n_used: u64,
+    pub n_dense: u64,
+    pub expert_scale: f32,
+    pub expert_norm: bool,
+    pub clamp_exp: Vec<f32>,
+    pub clamp_shexp: Vec<f32>,
+    pub softcap: f32,
+}
+
+priv fn giga_key(s: str) -> str {
+    std.text.join([GIGA_ARCH.clone(), ".", s.clone()], "")
+}
+
+priv fn giga_u(g: Gguf, s: str) -> u64 fails { GigaError } {
+    let key = giga_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn giga_f(g: Gguf, s: str) -> f32 fails { GigaError } {
+    let key = giga_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn giga_arr(g: Gguf, s: str) -> Vec<f32> fails { GigaError } {
+    let key = giga_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<f32> = Vec.new()
+            for e in a {
+                if e.as_f32() is .Some(x) { out.push(x) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else {
+            fail .Msg { msg: key }
+        }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn giga_u_or(g: Gguf, s: str, def: u64) -> u64 {
+    let key = giga_key(s)
+    if g.meta.lookup(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { def }
+    } else {
+        def
+    }
+}
+
+priv fn giga_f_or(g: Gguf, s: str, def: f32) -> f32 {
+    let key = giga_key(s)
+    if g.meta.lookup(key) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { def }
+    } else {
+        def
+    }
+}
+
+// crate::ctx_limit: the global override when set,
+// else the trained length (the hy4 pattern).
+pub fn giga_ctx_limit(global_override: u64, trained: u64) -> u64 {
+    if global_override != 0 { global_override } else { trained }
+}
+
+pub fn giga_config_from_gguf(g: Gguf) -> GigaConfig fails { GigaError } {
+    giga_config_from_gguf_with_ctx(g, 0)?
+}
+
+pub fn giga_config_from_gguf_with_ctx(g: Gguf, ctx_global: u64) -> GigaConfig fails { GigaError } {
+    let blocks = giga_u(g, "block_count")?
+    let nextn = giga_u_or(g, "nextn_predict_layers", 0)
+    let n_layer = std.u64.wrapping_sub(blocks, nextn)
+    let rec_arr = giga_arr(g, "attention.recurrent_layers")?
+    let recurrent: Vec<bool> = Vec.new()
+    for v in rec_arr { recurrent.push(v != 0.0) }
+    if recurrent.len() < n_layer {
+        fail .Msg { msg: "attention.recurrent_layers does not cover ${n_layer} layers" }
+    }
+    if giga_u(g, "expert_gating_func")? != 2 || giga_u(g, "expert_shared_count")? != 1 || giga_u(g, "attention.head_count_kv")? != 1 {
+        fail .Msg { msg: "unsupported GigaChat 4 variant" }
+    }
+    let k_mla = giga_u(g, "attention.key_length_mla")?
+    let v_mla = giga_u(g, "attention.value_length_mla")?
+    let kv_lora = giga_u(g, "attention.kv_lora_rank")?
+    let n_rot = giga_u(g, "rope.dimension_count")?
+    if giga_u(g, "attention.key_length")? != kv_lora + n_rot || giga_u(g, "attention.value_length")? != kv_lora || n_rot >= k_mla {
+        fail .Msg { msg: "unsupported GigaChat 4 attention shape" }
+    }
+    let yarn = if g.meta.lookup(giga_key("rope.scaling.type")) is .Some(v) {
+        v.as_str() is .Some(t) && t == "yarn"
+    } else {
+        false
+    }
+    let trained = giga_u(g, "context_length")?
+    let embd_t = if g.tensors.lookup("token_embd.weight") is .Some(t) { t } else { fail .Msg { msg: "missing token_embd.weight" } }
+    GigaConfig {
+        n_ctx: giga_ctx_limit(ctx_global, trained),
+        n_layer: n_layer,
+        n_embd: giga_u(g, "embedding_length")?,
+        n_vocab: embd_t.dims[1],
+        eps: giga_f(g, "attention.layer_norm_rms_epsilon")?,
+        recurrent: recurrent,
+        n_head: giga_u(g, "attention.head_count")?,
+        q_lora: giga_u(g, "attention.q_lora_rank")?,
+        kv_lora: kv_lora,
+        k_mla: k_mla,
+        v_mla: v_mla,
+        n_rot: n_rot,
+        rope_base: giga_f(g, "rope.freq_base")?,
+        rope_scale: if yarn { giga_f(g, "rope.scaling.factor")? } else { 1.0 },
+        rope_ctx_orig: if yarn { giga_u(g, "rope.scaling.original_context_length")? } else { trained },
+        beta_fast: giga_f_or(g, "rope.scaling.yarn_beta_fast", 32.0),
+        beta_slow: giga_f_or(g, "rope.scaling.yarn_beta_slow", 1.0),
+        yarn_log_mul: if g.meta.lookup(giga_key("rope.scaling.yarn_log_multiplier")) is .Some(v) {
+            if v.as_f32() is .Some(x) { x / 0.1 } else { 0.0 }
+        } else {
+            0.0
+        },
+        idx_n_head: giga_u(g, "attention.indexer.head_count")?,
+        idx_head_dim: giga_u(g, "attention.indexer.key_length")?,
+        idx_top_k: giga_u(g, "attention.indexer.top_k")?,
+        ssm_conv: giga_u(g, "ssm.conv_kernel")?,
+        ssm_d_state: giga_u(g, "ssm.state_size")?,
+        ssm_n_group: giga_u(g, "ssm.group_count")?,
+        ssm_dt_rank: giga_u(g, "ssm.time_step_rank")?,
+        ssm_d_inner: giga_u(g, "ssm.inner_size")?,
+        n_expert: giga_u(g, "expert_count")?,
+        n_used: giga_u(g, "expert_used_count")?,
+        n_dense: giga_u(g, "leading_dense_block_count")?,
+        expert_scale: giga_f(g, "expert_weights_scale")?,
+        expert_norm: giga_u(g, "expert_weights_norm")? != 0,
+        clamp_exp: giga_arr(g, "swiglu_clamp_exp")?,
+        clamp_shexp: giga_arr(g, "swiglu_clamp_shexp")?,
+        softcap: giga_f_or(g, "final_logit_softcapping", 0.0),
+    }
+}
+
+// YaRN magnitude scale of the attention scores
+// (llama.cpp yarn_kq_scale with attn_factor 1).
+pub fn giga_mscale(c: GigaConfig) -> f32 {
+    if c.rope_scale > 1.0 {
+        1.0 + 0.1 * c.yarn_log_mul * std.f32.ln(c.rope_scale)
+    } else {
+        1.0
+    }
+}
+
+priv fn giga_test_gguf(yarn: bool, rec_len: u64) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert(giga_key("block_count"), .U32(4))
+    meta.insert(giga_key("nextn_predict_layers"), .U32(1))
+    meta.insert(giga_key("context_length"), .U32(8192))
+    meta.insert(giga_key("embedding_length"), .U32(256))
+    meta.insert(giga_key("attention.layer_norm_rms_epsilon"), .F32(0.00001))
+    meta.insert(giga_key("attention.head_count"), .U32(16))
+    meta.insert(giga_key("attention.q_lora_rank"), .U32(512))
+    meta.insert(giga_key("attention.kv_lora_rank"), .U32(512))
+    meta.insert(giga_key("attention.key_length_mla"), .U32(576))
+    meta.insert(giga_key("attention.value_length_mla"), .U32(512))
+    meta.insert(giga_key("attention.key_length"), .U32(576))
+    meta.insert(giga_key("attention.value_length"), .U32(512))
+    meta.insert(giga_key("rope.dimension_count"), .U32(64))
+    meta.insert(giga_key("rope.freq_base"), .F32(10000.0))
+    meta.insert(giga_key("attention.indexer.head_count"), .U32(8))
+    meta.insert(giga_key("attention.indexer.key_length"), .U32(128))
+    meta.insert(giga_key("attention.indexer.top_k"), .U32(512))
+    meta.insert(giga_key("ssm.conv_kernel"), .U32(4))
+    meta.insert(giga_key("ssm.state_size"), .U32(128))
+    meta.insert(giga_key("ssm.group_count"), .U32(8))
+    meta.insert(giga_key("ssm.time_step_rank"), .U32(32))
+    meta.insert(giga_key("ssm.inner_size"), .U32(1024))
+    meta.insert(giga_key("expert_count"), .U32(256))
+    meta.insert(giga_key("expert_used_count"), .U32(8))
+    meta.insert(giga_key("leading_dense_block_count"), .U32(1))
+    meta.insert(giga_key("expert_weights_scale"), .F32(1.0))
+    meta.insert(giga_key("expert_weights_norm"), .U32(1))
+    meta.insert(giga_key("expert_gating_func"), .U32(2))
+    meta.insert(giga_key("expert_shared_count"), .U32(1))
+    meta.insert(giga_key("attention.head_count_kv"), .U32(1))
+    let rec: Vec<Value> = Vec.new()
+    for i in 0..rec_len { rec.push(.U32(if i % 2 == 0 { 1u32 } else { 0u32 })) }
+    meta.insert(giga_key("attention.recurrent_layers"), .Arr(rec))
+    let clamp: Vec<Value> = Vec.new()
+    for _ in 0..4u64 { clamp.push(.F32(10.0)) }
+    meta.insert(giga_key("swiglu_clamp_exp"), .Arr(clamp.clone()))
+    meta.insert(giga_key("swiglu_clamp_shexp"), .Arr(clamp))
+    if yarn {
+        meta.insert(giga_key("rope.scaling.type"), .Str("yarn"))
+        meta.insert(giga_key("rope.scaling.factor"), .F32(2.0))
+        meta.insert(giga_key("rope.scaling.original_context_length"), .U32(4096))
+        meta.insert(giga_key("rope.scaling.yarn_log_multiplier"), .F32(0.1))
+        meta.insert(giga_key("rope.scaling.yarn_beta_fast"), .F32(16.0))
+    }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [256, 1000], ty: 0, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+priv fn giga_err(g: Gguf) -> str {
+    try { giga_config_from_gguf(g)?; "" } catch { GigaError.Msg { msg } => msg }
+}
+
+test "gigachat4 config derives layers and blocks" {
+    let c = giga_config_from_gguf(giga_test_gguf(false, 4))?
+    assert c.n_layer == 3
+    assert c.n_ctx == 8192
+    assert c.n_vocab == 1000
+    assert c.recurrent.len() == 4
+    assert c.recurrent[0] && !c.recurrent[1] && c.recurrent[2]
+    assert c.rope_scale == 1.0 && c.rope_ctx_orig == 8192
+    assert c.beta_fast == 32.0 && c.beta_slow == 1.0
+    assert c.yarn_log_mul == 0.0 && c.softcap == 0.0
+    assert giga_mscale(c) == 1.0
+    assert c.k_mla == 576 && c.kv_lora == 512 && c.n_rot == 64
+    assert c.idx_top_k == 512 && c.ssm_d_state == 128 && c.n_expert == 256
+    assert c.expert_norm && c.clamp_exp.len() == 4
+}
+
+test "gigachat4 config yarn scaling" {
+    let c = giga_config_from_gguf(giga_test_gguf(true, 4))?
+    assert c.rope_scale == 2.0 && c.rope_ctx_orig == 4096
+    assert c.beta_fast == 16.0 && c.beta_slow == 1.0
+    assert std.f32.abs(c.yarn_log_mul - 1.0) < 1e-6
+    // mscale = 1 + 0.1 * 1 * ln 2.
+    assert std.f32.abs(giga_mscale(c) - 1.0693147) < 1e-6
+}
+
+test "gigachat4 config rejects bad files" {
+    assert giga_err(giga_test_gguf(false, 2)).contains("does not cover 3 layers")
+    let g = giga_test_gguf(false, 4)
+    g.meta.insert(giga_key("expert_gating_func"), .U32(1))
+    assert giga_err(g) == "unsupported GigaChat 4 variant"
+    let g2 = giga_test_gguf(false, 4)
+    g2.meta.insert(giga_key("attention.key_length"), .U32(500))
+    assert giga_err(g2) == "unsupported GigaChat 4 attention shape"
+}
