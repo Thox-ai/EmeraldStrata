@@ -1,0 +1,1307 @@
+// Port of src/sandbox.rs (831 lines) - the chat page's command
+// sandbox: per-chat workspaces, the folder policy, the file routes'
+// decisions and the docker argument builder.
+//
+// Mapping note (Phase 25/28): sandbox::chat_ok and sandbox::query
+// are transcribed canonically in chats.emerald as chats_chat_ok and
+// chats_query; this port calls those, no divergent copies.
+// sandbox::project_folder, which chats.emerald consumed as a
+// supplied outcome, is ported here as a decision (sbx_workspace /
+// sbx_project_folder over supplied project files and folder facts),
+// superseding that note.
+//
+// Ported completely: path_ok, the workspace / project_folder /
+// real_folder decisions over supplied facts (canonical path or its
+// absence, is_dir, the canonical home, the system folders'
+// canonical forms, the store path - compared component-wise as
+// Rust's Path::starts_with does, including the /private/var
+// behaviour, which enters through the supplied canonical form of
+// /var), lock_key over supplied canonicalisation outcomes, inside
+// over supplied per-prefix link flags, the list walk over a supplied
+// directory tree, changed, the read / write / delete decisions, the
+// Busy state machine over a supplied counts list (the 5 s wait loop
+// is an outcome, not a sleep), last_line, status and setup shapes
+// over supplied docker outcomes, docker_args verbatim (including
+// the CSV-style quote doubling and the Windows verbatim-path
+// transform as a pure function), the git walk / git_mount decisions
+// / git ids / drop_new_git selection over supplied trees and facts,
+// run's validation and answer composition over a supplied exec
+// outcome, the route table, content_type, and answer's decision
+// tree over supplied per-route outcomes (JSON bodies are built with
+// the chat port's ChatJson and dumped with chat_value_dump, the
+// serde-compact sorted form the oracle's Value::to_string makes).
+//
+// NOT PORTED, declared: exec and every docker process spawn, the
+// drain threads and kill/rm loops, all std::fs operations (their
+// outcomes arrive supplied), Busy mutex/Drop mechanics (the state
+// transitions are ported), setup's exec, and docker_bind_source's
+// canonical-equality check (its outcome arrives supplied).
+
+namespace emeraldstrata
+
+pub struct SbxFail { pub status: str, pub msg: str }
+
+priv fn sbx_bad(move msg: str) -> SbxFail {
+    SbxFail { status: "400 Bad Request", msg: msg }
+}
+
+priv fn sbx_conflict() -> SbxFail {
+    SbxFail { status: "409 Conflict", msg: "a command is running in this chat, try again when it ends" }
+}
+
+pub const SBX_MAX_COMMAND: u64 = 16384
+pub const SBX_MAX_OUTPUT: u64 = 65536
+pub const SBX_MAX_FILE: u64 = 33554432
+pub const SBX_MAX_FILES: u64 = 1000
+pub const SBX_DEFAULT_TIMEOUT: u64 = 20
+pub const SBX_MAX_TIMEOUT: u64 = 60
+pub const SBX_MAX_GITS: u64 = 64
+
+pub fn sbx_default_image() -> str { "rustingstrata-sandbox:1" }
+
+// The embedded Dockerfile, byte-identical to src/sandbox.Dockerfile
+// (431 bytes, SHA-256
+// 3024799e465ac18166862435c03896684656a01cd5ab9893d0fd903c5c9ecc8d).
+pub fn sbx_dockerfile() -> str {
+    "FROM alpine:3.21\n\n# The image for the commands a model runs (`serve`, POST /api/sandbox/setup). Keep the package list small.\n# openpyxl lets the model write real .xlsx workbooks. A change here needs a new tag in `sandbox::DEFAULT_IMAGE`.\nRUN apk add --no-cache bash coreutils findutils grep sed gawk git make build-base jq zip unzip python3 py3-pip py3-pytest py3-openpyxl nodejs npm rust cargo\nUSER 65534:65534\nWORKDIR /workspace\n"
+}
+
+// image(): STRATA_SANDBOX_IMAGE (supplied) or the default.
+pub fn sbx_image(env_value: Option<str>) -> str {
+    if env_value is .Some(v) {
+        if !v.is_empty() { return v.clone() }
+    }
+    sbx_default_image()
+}
+
+// ---- paths as strings, compared component-wise ----
+
+priv fn sbx_parts(p: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c in p.split("/") {
+        if !c.is_empty() { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn sbx_is_abs(p: str) -> bool { p.starts_with("/") }
+
+// Rust Path::starts_with: component-wise, root must agree.
+priv fn sbx_starts_with(path: str, prefix: str) -> bool {
+    if prefix.is_empty() { return true }
+    if sbx_is_abs(path) != sbx_is_abs(prefix) { return false }
+    let pp = sbx_parts(prefix)
+    let pa = sbx_parts(path)
+    if pp.len() > pa.len() { return false }
+    for i in 0..pp.len() {
+        if pa[i] != pp[i] { return false }
+    }
+    true
+}
+
+priv fn sbx_join(a: str, b: str) -> str {
+    if a.ends_with("/") { "${a}${b}" } else { "${a}/${b}" }
+}
+
+priv fn sbx_parent(p: str) -> Option<str> {
+    let parts = sbx_parts(p.clone())
+    if parts.is_empty() { return .None }
+    if parts.len() == 1 { return .Some("/".clone()) }
+    let out = "".clone()
+    for i in 0..parts.len() - 1 { out = "${out}/${parts[i]}" }
+    .Some(out)
+}
+
+priv fn sbx_file_name(p: str) -> Option<str> {
+    let parts = sbx_parts(p.clone())
+    if parts.is_empty() { return .None }
+    .Some(parts[parts.len() - 1].clone())
+}
+
+priv fn sbx_ascii_upper(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b {
+        out.push(if c >= 97 && c <= 122 { c - 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn sbx_ascii_eq_ignore_case(a: str, b: str) -> bool {
+    sbx_ascii_upper(a) == sbx_ascii_upper(b)
+}
+
+// ---- path_ok (complete) ----
+
+priv fn sbx_is_device_part(c: str) -> bool {
+    let segs = c.split(".")
+    let head = if segs.is_empty() { "".clone() } else { segs[0].clone() }
+    let s = sbx_ascii_upper(head)
+    if s == "CON" || s == "PRN" || s == "AUX" || s == "NUL" { return true }
+    if s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) {
+        let b = std.bytes.of_str(s.clone())
+        return b[3] >= 48 && b[3] <= 57
+    }
+    false
+}
+
+pub fn sbx_path_ok(p: str) -> bool {
+    if p.is_empty() || p.len() > 512 { return false }
+    let b = std.bytes.of_str(p.clone())
+    for c in b {
+        if c == 0 || c == 92 || c == 58 || c == 10 || c == 13 { return false }
+    }
+    for part in p.split("/") {
+        if part.is_empty() { return false }
+        if part.ends_with(".") || part.ends_with(" ") { return false }
+        if sbx_is_device_part(part.clone()) { return false }
+    }
+    true
+}
+
+// ---- the folder policy over supplied facts ----
+
+// Everything real_folder reads from the machine, supplied.
+pub struct SbxFacts {
+    pub canon: Option<str>,
+    pub is_dir: bool,
+    pub home: Option<str>,
+    pub is_unix: bool,
+    pub sys_canon: Vec<Option<str>>,
+    pub store: str,
+}
+
+pub fn sbx_system_dirs() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/root", "/opt", "/run", "/nix"] {
+        out.push(s.clone())
+    }
+    out
+}
+
+pub fn sbx_real_folder(f: str, facts: SbxFacts) -> str fails { SbxFail } {
+    if !sbx_is_abs(f.clone()) { fail sbx_bad("folder must be a full path") }
+    if facts.canon is .None { fail sbx_bad("no such folder") }
+    let c = (facts.canon ?? "").clone()
+    if !facts.is_dir { fail sbx_bad("not a folder") }
+    if sbx_parts(c.clone()).is_empty() { fail sbx_bad("the disk root cannot be a project folder") }
+    if facts.home is .Some(h) {
+        if sbx_starts_with(h.clone(), c.clone()) {
+            fail sbx_bad("the home folder, or a folder that holds it, cannot be a project folder")
+        }
+        if sbx_starts_with(c.clone(), h.clone()) {
+            let hp = sbx_parts(h.clone())
+            let cp = sbx_parts(c.clone())
+            if cp.len() > hp.len() && cp[hp.len()].starts_with(".") {
+                fail sbx_bad("a hidden folder of home (settings, keys) cannot be a project folder")
+            }
+        }
+    }
+    let under_home = if facts.home is .Some(h) { sbx_starts_with(c.clone(), h.clone()) } else { false }
+    if facts.is_unix && !under_home {
+        let dirs = sbx_system_dirs()
+        for i in 0..dirs.len() {
+            if sbx_starts_with(c.clone(), dirs[i].clone()) { fail sbx_bad("a system folder cannot be a project folder") }
+            if i < facts.sys_canon.len() && facts.sys_canon[i] is .Some(cs) {
+                if sbx_starts_with(c.clone(), cs.clone()) { fail sbx_bad("a system folder cannot be a project folder") }
+            }
+        }
+    }
+    if sbx_starts_with(c.clone(), facts.store.clone()) || sbx_starts_with(facts.store.clone(), c.clone()) {
+        fail sbx_bad("the server's own folder cannot be a project folder")
+    }
+    c
+}
+
+// One other project's file, for project_folder's overlap scan.
+pub struct SbxOther {
+    pub name: str,
+    pub text: Option<str>,
+    pub facts: SbxFacts,
+}
+
+priv fn sbx_folder_field(text: Option<str>) -> Option<str> {
+    if text is .None { return .None }
+    let v = chat_json_parse(text ?? "") ?? .Null
+    let f = chat_json_as_str(chat_json_get(v, "folder"))?
+    if f.is_empty() { return .None }
+    .Some(f)
+}
+
+pub fn sbx_project_folder(id: str, f: str, facts: SbxFacts, others: Vec<SbxOther>) -> str fails { SbxFail } {
+    let c = sbx_real_folder(f, facts)?
+    let own = "${id}.json"
+    for o in others {
+        if o.name == own { continue }
+        if sbx_folder_field(o.text.clone()) is .Some(of) {
+            let oc = try { sbx_real_folder(of, o.facts.clone())? } catch { _ => continue }
+            if sbx_starts_with(c.clone(), oc.clone()) || sbx_starts_with(oc.clone(), c.clone()) {
+                fail sbx_bad("another project already uses this folder")
+            }
+        }
+    }
+    c
+}
+
+pub fn sbx_workspace(root: str, chat: str, project_text: Option<str>, facts: SbxFacts, others: Vec<SbxOther>) -> str fails { SbxFail } {
+    if !chats_chat_ok(chat.clone()) {
+        fail sbx_bad("chat id must be 6 to 40 letters a-z and digits")
+    }
+    if sbx_folder_field(project_text) is .Some(f) {
+        return sbx_project_folder(chat, f, facts, others)?
+    }
+    sbx_join(sbx_join(root, "workspaces"), chat)
+}
+
+// lock_key over supplied canonicalisation outcomes, one per
+// ancestor of ws starting at ws itself.
+pub fn sbx_lock_key(ws: str, canons: Vec<Option<str>>) -> str {
+    let anc: Vec<str> = Vec.new()
+    let cur = ws.clone()
+    anc.push(cur.clone())
+    while sbx_parent(cur.clone()) is .Some(p) {
+        if p == cur { break }
+        anc.push(p.clone())
+        cur = p.clone()
+    }
+    let rest: Vec<str> = Vec.new()
+    for i in 0..anc.len() {
+        if i < canons.len() {
+            if canons[i] is .Some(c) {
+                let out = c.clone()
+                let j = rest.len()
+                while j > 0 {
+                    j = j - 1
+                    out = sbx_join(out.clone(), rest[j].clone())
+                }
+                return out
+            }
+        }
+        if sbx_file_name(anc[i].clone()) is .Some(n) { rest.push(n) }
+    }
+    ws.clone()
+}
+
+// inside over supplied per-prefix link flags: flags[i] says whether
+// the path formed by the first i components (0 = ws itself) is a
+// symlink.
+pub fn sbx_inside(ws: str, rel: str, links: Vec<bool>) -> str fails { SbxFail } {
+    if !sbx_path_ok(rel.clone()) {
+        fail sbx_bad("file path must be relative, without .. or a drive")
+    }
+    for part in rel.split("/") {
+        if sbx_ascii_eq_ignore_case(part.clone(), ".git") || sbx_ascii_upper(part.clone()).starts_with("GIT~") {
+            fail sbx_bad("files in .git cannot be read or changed from here")
+        }
+    }
+    let p = ws.clone()
+    let i: u64 = 0
+    for part in rel.split("/") {
+        if i < links.len() && links[i] { fail sbx_bad("file path goes through a link") }
+        p = sbx_join(p.clone(), part.clone())
+        i = i + 1
+    }
+    p
+}
+
+// ---- entries, the list walk, changed ----
+
+pub struct SbxEntry {
+    pub path: str,
+    pub bytes: u64,
+    pub modified: u64,
+}
+
+// A supplied directory tree node: kind 0 file, 1 dir, 2 other (a
+// link or anything else - never entered, never listed).
+pub struct SbxNode {
+    pub name: str,
+    pub kind: u64,
+    pub bytes: u64,
+    pub modified: u64,
+    pub children: Vec<SbxNode>,
+}
+
+priv fn sbx_walk(node: SbxNode, rel: str, depth: u64, budget: u64) -> Vec<SbxEntry> {
+    let out: Vec<SbxEntry> = Vec.new()
+    for child in node.children {
+        if out.len() >= budget { return out }
+        let name = child.name.clone()
+        if child.kind == 1 && (name == ".git" || name == "node_modules" || name == "target") { continue }
+        let path = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if child.kind == 1 && depth < 32 {
+            let sub = sbx_walk(child.clone(), path, depth + 1, budget - out.len())
+            for e in sub { out.push(e.clone()) }
+        } else if child.kind == 0 {
+            out.push(SbxEntry { path: path, bytes: child.bytes, modified: child.modified })
+        }
+    }
+    out
+}
+
+pub fn sbx_list(root_node: SbxNode) -> Vec<SbxEntry> {
+    let out = sbx_walk(root_node, "", 0, SBX_MAX_FILES)
+    // Insertion sort by path, as the oracle's sort_by on path.
+    let sorted: Vec<SbxEntry> = Vec.new()
+    for e in out {
+        let rebuilt: Vec<SbxEntry> = Vec.new()
+        let placed = false
+        for s in sorted {
+            if !placed && e.path < s.path {
+                rebuilt.push(e.clone())
+                placed = true
+            }
+            rebuilt.push(s.clone())
+        }
+        if !placed { rebuilt.push(e.clone()) }
+        sorted = rebuilt
+    }
+    sorted
+}
+
+pub fn sbx_changed(before: Vec<SbxEntry>, after: Vec<SbxEntry>) -> Vec<SbxEntry> {
+    let out: Vec<SbxEntry> = Vec.new()
+    for a in after {
+        let found = false
+        for b in before.view_of() {
+            if a.path == b.path && a.bytes == b.bytes && a.modified == b.modified { found = true }
+        }
+        if !found { out.push(a.clone()) }
+    }
+    out
+}
+
+// ---- read / write / delete decisions ----
+
+pub struct SbxMeta {
+    pub exists: bool,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub len: u64,
+}
+
+pub fn sbx_read_check(rel: str, meta: SbxMeta) -> () fails { SbxFail } {
+    if !meta.is_file {
+        fail SbxFail { status: "404 Not Found", msg: "no file ${rel}" }
+    }
+    if meta.len > SBX_MAX_FILE {
+        fail SbxFail { status: "413 Content Too Large", msg: "the file is over 32 MB" }
+    }
+}
+
+// (target path, temp path) for a write; nanos supplies the temp name.
+pub fn sbx_write_plan(ws: str, rel: str, len: u64, links: Vec<bool>, nanos: u64) -> (str, str) fails { SbxFail } {
+    if len > SBX_MAX_FILE {
+        fail SbxFail { status: "413 Content Too Large", msg: "the file is over 32 MB" }
+    }
+    let p = sbx_inside(ws, rel, links)?
+    let dir = sbx_parent(p.clone()) ?? "/"
+    (p, "${dir}/.strata-${nanos}.tmp")
+}
+
+// Delete action: 0 nothing to do (Ok), 1 remove a file or link,
+// 2 remove a whole folder.
+pub fn sbx_delete_plan(rel: Option<str>, meta: SbxMeta) -> u64 fails { SbxFail } {
+    if !meta.exists {
+        if rel is .Some(_) {
+            fail SbxFail { status: "404 Not Found", msg: "no such file" }
+        }
+        return 0
+    }
+    if meta.is_dir { 2 } else { 1 }
+}
+
+// ---- the Busy state machine over a supplied counts list ----
+
+pub fn sbx_busy_get(counts: [(str, i64)], key: str) -> i64 {
+    for (k, n) in counts {
+        if k == key { return n }
+    }
+    0
+}
+
+priv fn sbx_busy_set(counts: Vec<(str, i64)>, key: str, value: Option<i64>) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = Vec.new()
+    for (k, n) in counts {
+        if k != key { out.push((k.clone(), n)) }
+    }
+    if value is .Some(v) { out.push((key.clone(), v)) }
+    out
+}
+
+// run: outcome 0 acquired, 1 conflict, 2 would wait (the oracle
+// sleeps and retries; deadline says the 5 s are up).
+pub fn sbx_busy_run(counts: Vec<(str, i64)>, key: str, deadline: bool) -> (Vec<(str, i64)>, u64) {
+    let n = sbx_busy_get(counts.view_of(), key.clone())
+    if n == 0 { return (sbx_busy_set(counts, key, .Some(-1)), 0) }
+    if n < 0 || deadline { return (counts.clone(), 1) }
+    (counts.clone(), 2)
+}
+
+pub fn sbx_busy_file(counts: Vec<(str, i64)>, key: str) -> (Vec<(str, i64)>, bool) {
+    let n = sbx_busy_get(counts.view_of(), key.clone())
+    if n < 0 { return (counts.clone(), false) }
+    (sbx_busy_set(counts, key, .Some(n + 1)), true)
+}
+
+pub fn sbx_busy_drop(counts: Vec<(str, i64)>, key: str) -> Vec<(str, i64)> {
+    let n = sbx_busy_get(counts.view_of(), key.clone())
+    let left = if n < 0 { 0 } else { n - 1 }
+    if left == 0 { return sbx_busy_set(counts, key, .None) }
+    sbx_busy_set(counts, key, .Some(left))
+}
+
+// ---- docker outcomes, status, setup ----
+
+pub struct SbxDockerOut {
+    pub spawn_err: Option<str>,
+    pub late: bool,
+    pub code: Option<i64>,
+    pub err: Vec<u8>,
+}
+
+pub fn sbx_last_line(b: Vec<u8>) -> str {
+    let text = std.text.from_utf8_lossy(b.view_of())
+    let last = "no message".clone()
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { last = t.clone() }
+    }
+    last
+}
+
+pub fn sbx_status(image: str, version: SbxDockerOut, inspect_ok: bool, inspect_code: Option<i64>) -> ChatJson {
+    let err: Option<str> = if version.spawn_err is .Some(e) {
+        .Some(e.clone())
+    } else if version.late {
+        .Some("Docker does not answer".clone())
+    } else if version.code != .Some(0) {
+        .Some("Docker does not answer: ${sbx_last_line(version.err.clone())}")
+    } else {
+        .None
+    }
+    let ready = err is .None && inspect_ok && inspect_code == .Some(0)
+    let errj: ChatJson = if err is .Some(e) { .Str(e.clone()) } else { .Null }
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("available", .Bool(err is .None)))
+    pairs.push(("ready", .Bool(ready)))
+    pairs.push(("image", .Str(image.clone())))
+    pairs.push(("error", errj))
+    .Obj(pairs)
+}
+
+pub fn sbx_setup_plan(image: str) -> (Vec<str>, bool) {
+    if image == sbx_default_image() {
+        (sbx_strs(["build", "-t", image.clone(), "-"]), true)
+    } else {
+        (sbx_strs(["pull", image.clone()]), false)
+    }
+}
+
+pub fn sbx_setup_check(image: str, out: SbxDockerOut) -> () fails { SbxFail } {
+    if out.spawn_err is .Some(e) {
+        fail SbxFail { status: "502 Bad Gateway", msg: e.clone() }
+    }
+    if out.code != .Some(0) {
+        fail SbxFail { status: "502 Bad Gateway", msg: "could not make the image ${image}: ${sbx_last_line(out.err.clone())}" }
+    }
+}
+
+priv fn sbx_strs(vals: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for v in vals { out.push(v.clone()) }
+    out
+}
+
+// Byte-wise replace (the needles here are ASCII, which never
+// appears inside a multi-byte UTF-8 sequence).
+priv fn sbx_replace_byte(s: str, from: u8, to: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out = "".clone()
+    let chunk: Vec<u8> = Vec.new()
+    for c in b {
+        if c == from {
+            out = "${out}${std.text.from_utf8_lossy(chunk.view_of())}${to}"
+            chunk = Vec.new()
+        } else {
+            chunk.push(c)
+        }
+    }
+    "${out}${std.text.from_utf8_lossy(chunk.view_of())}"
+}
+
+// ---- docker_args ----
+
+// windows_mount_path as a pure string function: a verbatim path
+// (\\?\...) names its ordinary form; anything else is None. The
+// oracle also requires the path be absolute with a verbatim prefix
+// component, which the \\?\ form itself guarantees.
+pub fn sbx_windows_mount_path(p: str) -> Option<str> {
+    if !p.starts_with("\\\\?\\") { return .None }
+    let rest = p[4..p.len()].clone()
+    if rest.starts_with("UNC\\") {
+        return .Some("\\\\${rest[4..rest.len()]}")
+    }
+    .Some(rest)
+}
+
+// docker_bind_source: the verbatim form when it canonicalises to
+// the same folder (supplied), else the path as written.
+pub fn sbx_docker_bind_source(path: str, is_windows: bool, canon_matches: bool) -> str {
+    if is_windows && canon_matches {
+        if sbx_windows_mount_path(path.clone()) is .Some(o) { return o }
+    }
+    path.clone()
+}
+
+priv fn sbx_quote(s: str) -> str {
+    sbx_replace_byte(s, 34, "\"\"")
+}
+
+pub fn sbx_docker_args(name: str, image: str, ws_bind: str, user: Option<(u64, u64)>, net: bool, git: Vec<(str, str)>, timeout: u64, command: str) -> Vec<str> {
+    let a: Vec<str> = Vec.new()
+    for s in ["run", "--rm", "--init", "--pull", "never", "--name", name.clone()] { a.push(s.clone()) }
+    if !net {
+        a.push("--network")
+        a.push("none")
+    }
+    let (u, g): (u64, u64) = user ?? (65534, 65534)
+    let src = sbx_quote(ws_bind)
+    for s in ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--pids-limit", "128", "--memory", "512m",
+        "--memory-swap", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--workdir", "/workspace",
+        "--env", "HOME=/tmp", "--stop-timeout", "1"] { a.push(s.clone()) }
+    a.push("--user")
+    a.push("${u}:${g}")
+    a.push("--mount")
+    a.push("type=bind,\"src=${src}\",dst=/workspace")
+    for (gsrc, rel) in git {
+        a.push("--mount")
+        a.push("type=bind,\"src=${sbx_quote(gsrc)}\",\"dst=/workspace/${sbx_quote(rel)}\",readonly")
+    }
+    a.push(image.clone())
+    a.push("/bin/sh")
+    a.push("-c")
+    a.push("ulimit -f 65536; (sleep ${timeout + 2}; kill -9 -1) >/dev/null 2>&1 & exec /bin/sh -c \"$1\"")
+    a.push("sh")
+    a.push(command.clone())
+    a
+}
+
+// ---- git: the walk, mounts, ids, removal selection ----
+
+// Every .git entry (any case) under the supplied tree, as paths
+// relative to the root, in the oracle's stack-walk order. The
+// elapsed-limit decision arrives supplied (over_limit).
+pub fn sbx_gits(node: SbxNode, over_limit: bool) -> Vec<str> fails { SbxFail } {
+    if over_limit {
+        fail sbx_bad("this folder is too big to check for .git folders; use a smaller folder")
+    }
+    let out: Vec<str> = Vec.new()
+    let todo: Vec<(SbxNode, str)> = Vec.new()
+    todo.push((node.clone(), "".clone()))
+    while !todo.is_empty() {
+        let (dir, rel) = todo.pop() ?? (SbxNode { name: "", kind: 2, bytes: 0, modified: 0, children: Vec.new() }, "".clone())
+        for child in dir.children {
+            let name = child.name.clone()
+            let path = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+            if sbx_ascii_eq_ignore_case(name.clone(), ".git") {
+                out.push(path)
+            } else if child.kind == 1 {
+                todo.push((child.clone(), path))
+            }
+        }
+    }
+    out
+}
+
+pub enum SbxGitId { Ino(u64, u64), Path(str) }
+
+pub fn sbx_git_id(is_unix: bool, is_link: bool, dev: u64, ino: u64, path: str) -> SbxGitId {
+    if is_unix && !is_link { return .Ino(dev, ino) }
+    .Path(path.clone())
+}
+
+priv fn sbx_git_id_eq(a: SbxGitId, b: SbxGitId) -> bool {
+    if a is .Ino(d1, i1) {
+        if b is .Ino(d2, i2) { return d1 == d2 && i1 == i2 }
+        return false
+    }
+    if a is .Path(p1) {
+        if b is .Path(p2) { return p1 == p2 }
+    }
+    false
+}
+
+// One .git entry's supplied facts, for git_mount's decision.
+pub struct SbxGitFact {
+    pub rel: Option<str>,
+    pub is_link: bool,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub canon: Option<str>,
+}
+
+pub fn sbx_git_mount(ws_canon: Option<str>, facts: Vec<SbxGitFact>, is_windows: bool) -> Vec<(str, str)> fails { SbxFail } {
+    if ws_canon is .None { return Vec.new() }
+    let w = (ws_canon ?? "").clone()
+    let out: Vec<(str, str)> = Vec.new()
+    for g in facts {
+        if g.is_link { fail sbx_bad("this folder's .git is a link, remove it first") }
+        if !g.is_dir && !g.is_file { continue }
+        if g.canon is .None || g.rel is .None {
+            fail sbx_bad("this folder has a .git in a folder whose name cannot be mounted; rename that folder")
+        }
+        let canon = (g.canon ?? "").clone()
+        let rel = (g.rel ?? "").clone()
+        if canon != sbx_join(w.clone(), rel.clone()) {
+            fail sbx_bad("this folder has a .git in a folder whose name cannot be mounted; rename that folder")
+        }
+        if !is_windows && rel.contains("\\") {
+            fail sbx_bad("this folder has a .git in a folder whose name cannot be mounted; rename that folder")
+        }
+        if out.len() >= SBX_MAX_GITS {
+            fail sbx_bad("this folder has more than 64 .git folders")
+        }
+        out.push((canon, sbx_replace_byte(rel, 92, "/")))
+    }
+    out
+}
+
+// One .git entry after a command: its id (None when git_id itself
+// failed) and whether its metadata could be read at all.
+pub struct SbxGitNow {
+    pub path: str,
+    pub id: Option<SbxGitId>,
+    pub meta_ok: bool,
+}
+
+// drop_new_git's selection: the paths it removes.
+pub fn sbx_drop_new_git(current: Vec<SbxGitNow>, before: Vec<SbxGitId>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for g in current {
+        if g.id is .Some(id) {
+            let kept = false
+            for b in before.view_of() {
+                if sbx_git_id_eq(id.clone(), b.clone()) { kept = true }
+            }
+            if kept { continue }
+        }
+        if !g.meta_ok { continue }
+        out.push(g.path.clone())
+    }
+    out
+}
+
+// ---- run ----
+
+pub fn sbx_run_check(command: str) -> () fails { SbxFail } {
+    if command.trim().is_empty() || command.len() > SBX_MAX_COMMAND {
+        fail sbx_bad("command must be 1 to 16384 bytes")
+    }
+    let b = std.bytes.of_str(command.clone())
+    for c in b {
+        if c == 0 { fail sbx_bad("command has a NUL byte") }
+    }
+}
+
+pub fn sbx_run_secs(timeout: Option<u64>) -> u64 {
+    let t = timeout ?? SBX_DEFAULT_TIMEOUT
+    if t < 1 { 1 } else if t > SBX_MAX_TIMEOUT { SBX_MAX_TIMEOUT } else { t }
+}
+
+pub fn sbx_run_name(chat: str, nanos: u64) -> str {
+    "strata-sandbox-${chat}-${nanos}"
+}
+
+pub struct SbxExecOut {
+    pub code: Option<i64>,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    pub cut: bool,
+    pub late: bool,
+}
+
+pub fn sbx_run_value(o: SbxExecOut, elapsed_secs: u64, secs: u64, real: bool, dropped_git: bool, before: Vec<SbxEntry>, after: Vec<SbxEntry>) -> ChatJson {
+    let timed_out = o.late || (o.code == .Some(137) && elapsed_secs >= secs)
+    let err = std.text.from_utf8_lossy(o.err.view_of())
+    if real && dropped_git {
+        if !err.is_empty() && !err.ends_with("\n") { err = "${err}\n" }
+        err = "${err}.git cannot be made in a folder on this computer: it was removed\n"
+    }
+    let files: Vec<ChatJson> = Vec.new()
+    for e in sbx_changed(before.clone(), after.clone()) {
+        let fp: Vec<(str, ChatJson)> = Vec.new()
+        fp.push(("path", .Str(e.path.clone())))
+        fp.push(("bytes", .Num("${e.bytes}")))
+        files.push(.Obj(fp))
+    }
+    let codej: ChatJson = if o.late { .Null } else if o.code is .Some(n) { .Num("${n}") } else { .Null }
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("exit_code", codej))
+    pairs.push(("stdout", .Str(std.text.from_utf8_lossy(o.out.view_of()))))
+    pairs.push(("stderr", .Str(err)))
+    pairs.push(("timed_out", .Bool(timed_out)))
+    pairs.push(("truncated", .Bool(o.cut)))
+    pairs.push(("files", .Arr(files)))
+    .Obj(pairs)
+}
+
+// ---- routes, content types, JSON field helpers ----
+
+pub fn sbx_route(method: str, route: str) -> bool {
+    if method == "GET" {
+        return route == "/api/sandbox" || route == "/api/sandbox/files" || route == "/api/sandbox/file"
+    }
+    if method == "POST" {
+        return route == "/api/sandbox/setup" || route == "/api/sandbox/run" || route == "/api/sandbox/file" || route == "/api/sandbox/delete"
+    }
+    false
+}
+
+pub fn sbx_content_type(path: str) -> str {
+    let b = std.bytes.of_str(path.clone())
+    let dot: i64 = -1
+    for i in 0..b.len() {
+        if b[i] == 46 { dot = i.to_i64() }
+    }
+    let ext = if dot < 0 { "".clone() } else { sbx_ascii_lower(path[(dot + 1).to_u64()..path.len()].clone()) }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    for t in ["txt", "md", "csv", "tsv", "json", "py", "rs", "js", "ts", "c", "h", "cpp", "go", "java", "sh", "toml", "yaml", "yml", "log", "html", "htm", "svg", "css", "xml"] {
+        if ext == t { return "text/plain; charset=utf-8" }
+    }
+    "application/octet-stream"
+}
+
+priv fn sbx_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b {
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// serde's as_u64: a plain unsigned integer literal that fits.
+pub fn sbx_json_u64(j: ChatJson) -> Option<u64> {
+    if j is .Num(tx) {
+        return try { .Some(std.num.parse_u64(tx.clone())?) } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn sbx_json_str(j: ChatJson, k: str) -> str {
+    chat_json_as_str(chat_json_get(j, k)) ?? ""
+}
+
+// ---- answer ----
+
+pub enum SbxRes { Ok(str), Fail(SbxFail) }
+pub enum SbxSetupOut { NotRun, Done, Fail(SbxFail) }
+pub enum SbxRunRes { NotRun, Value(ChatJson), Fail(SbxFail) }
+pub enum SbxReadRes { NotRun, Bytes(Vec<u8>), Fail(SbxFail) }
+pub enum SbxWriteRes { NotRun, Written(u64), Fail(SbxFail) }
+pub enum SbxDelRes { NotRun, Done, Fail(SbxFail) }
+
+// Everything answer reads from the world, supplied per route.
+pub struct SbxAnswerIn {
+    pub ws: SbxRes,
+    pub lock: str,
+    pub busy: Vec<(str, i64)>,
+    pub status: ChatJson,
+    pub setup_out: SbxSetupOut,
+    pub run_out: SbxRunRes,
+    pub files: Vec<SbxEntry>,
+    pub read_out: SbxReadRes,
+    pub write_out: SbxWriteRes,
+    pub delete_out: SbxDelRes,
+}
+
+pub enum SbxAnswerRes { Triple(str, str, Vec<u8>), Fail(SbxFail) }
+
+priv fn sbx_js(move st: str, v: ChatJson) -> SbxAnswerRes {
+    .Triple(st, "Content-Type: application/json\r\n", std.bytes.of_str(chat_value_dump(v)))
+}
+
+priv fn sbx_route_of(path: str) -> str {
+    let b = std.bytes.of_str(path.clone())
+    for i in 0..b.len() {
+        if b[i] == 63 { return path[0..i].clone() }
+    }
+    path.clone()
+}
+
+priv fn sbx_answer_inner(root: str, method: str, path: str, body: str, inn: SbxAnswerIn) -> SbxAnswerRes {
+    let route = sbx_route_of(path.clone())
+    let v = chat_json_parse(body.clone()) ?? .Null
+    let file_route = (method == "GET" && (route == "/api/sandbox/files" || route == "/api/sandbox/file"))
+        || (method == "POST" && (route == "/api/sandbox/file" || route == "/api/sandbox/delete"))
+    if file_route {
+        if inn.ws is .Fail(f) { return .Fail(f.clone()) }
+        if sbx_busy_get(inn.busy.view_of(), inn.lock.clone()) < 0 {
+            return .Fail(sbx_conflict())
+        }
+    }
+    if method == "GET" && route == "/api/sandbox" {
+        return sbx_js("200 OK", inn.status.clone())
+    }
+    if method == "POST" && route == "/api/sandbox/setup" {
+        if inn.setup_out is .Fail(f) { return .Fail(f.clone()) }
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("ready", .Bool(true)))
+        return sbx_js("200 OK", .Obj(pairs))
+    }
+    if method == "POST" && route == "/api/sandbox/run" {
+        if inn.run_out is .Fail(f) { return .Fail(f.clone()) }
+        if inn.run_out is .Value(val) { return sbx_js("200 OK", val) }
+        return sbx_js("200 OK", .Null)
+    }
+    if method == "GET" && route == "/api/sandbox/files" {
+        if inn.ws is .Fail(f) { return .Fail(f.clone()) }
+        let items: Vec<ChatJson> = Vec.new()
+        for e in inn.files {
+            let fp: Vec<(str, ChatJson)> = Vec.new()
+            fp.push(("path", .Str(e.path.clone())))
+            fp.push(("bytes", .Num("${e.bytes}")))
+            fp.push(("modified", .Num("${e.modified}")))
+            items.push(.Obj(fp))
+        }
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("files", .Arr(items)))
+        return sbx_js("200 OK", .Obj(pairs))
+    }
+    if method == "GET" && route == "/api/sandbox/file" {
+        if inn.ws is .Fail(f) { return .Fail(f.clone()) }
+        let rel = chats_query(path.clone(), "path") ?? ""
+        if inn.read_out is .Fail(f) { return .Fail(f.clone()) }
+        if inn.read_out is .Bytes(b) {
+            return .Triple("200 OK", "Content-Type: ${sbx_content_type(rel)}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\n", b.clone())
+        }
+        return sbx_js("200 OK", .Null)
+    }
+    if method == "POST" && route == "/api/sandbox/file" {
+        if inn.ws is .Fail(f) { return .Fail(f.clone()) }
+        let content = chat_json_as_str(chat_json_get(v.clone(), "content"))
+        let b64 = chat_json_as_str(chat_json_get(v.clone(), "base64"))
+        if content is .None && b64 is .None {
+            return .Fail(sbx_bad("give content or base64"))
+        }
+        if content is .None {
+            // The decode itself is validated here; the bytes the
+            // write stores arrive with the supplied write outcome.
+            try { img_base64_decode(b64 ?? "")?; } catch { _ => return .Fail(sbx_bad("base64 does not decode")) }
+        }
+        if inn.write_out is .Fail(f) { return .Fail(f.clone()) }
+        if inn.write_out is .Written(n) {
+            let pairs: Vec<(str, ChatJson)> = Vec.new()
+            pairs.push(("bytes", .Num("${n}")))
+            return sbx_js("200 OK", .Obj(pairs))
+        }
+        return sbx_js("200 OK", .Null)
+    }
+    if method == "POST" && route == "/api/sandbox/delete" {
+        if inn.ws is .Fail(f) { return .Fail(f.clone()) }
+        let ws = if inn.ws is .Ok(w) { w.clone() } else { "".clone() }
+        let path_field = chat_json_get(v.clone(), "path")
+        if path_field is .Null && !sbx_starts_with(ws.clone(), sbx_join(root.clone(), "workspaces")) {
+            return .Fail(sbx_bad("a folder on this computer is never deleted whole"))
+        }
+        if inn.delete_out is .Fail(f) { return .Fail(f.clone()) }
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("deleted", .Bool(true)))
+        return sbx_js("200 OK", .Obj(pairs))
+    }
+    let ep: Vec<(str, ChatJson)> = Vec.new()
+    ep.push(("message", .Str("no such route")))
+    ep.push(("type", .Str("not_found_error")))
+    let pairs2: Vec<(str, ChatJson)> = Vec.new()
+    pairs2.push(("error", .Obj(ep)))
+    sbx_js("404 Not Found", .Obj(pairs2))
+}
+
+pub fn sbx_answer(root: str, method: str, path: str, body: str, inn: SbxAnswerIn) -> (str, str, Vec<u8>) {
+    let r = sbx_answer_inner(root, method, path, body, inn)
+    if r is .Triple(st, headers, b) { return (st.clone(), headers.clone(), b.clone()) }
+    if r is .Fail(f) {
+        let ty = if f.status.starts_with("4") { "invalid_request_error" } else { "server_error" }
+        let ep: Vec<(str, ChatJson)> = Vec.new()
+        ep.push(("message", .Str(f.msg.clone())))
+        ep.push(("type", .Str(ty)))
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("error", .Obj(ep)))
+        return (f.status.clone(), "Content-Type: application/json\r\n", std.bytes.of_str(chat_value_dump(.Obj(pairs))))
+    }
+    ("500 Internal Server Error", "Content-Type: application/json\r\n", Vec.new())
+}
+
+// ---- tests ----
+
+priv fn sbx_repeat(s: str, n: u64) -> str {
+    let out = "".clone()
+    for _ in 0..n { out = "${out}${s}" }
+    out
+}
+
+priv fn sbx_err_text(e: SbxFail) -> str { e.msg.clone() }
+
+priv fn sbx_node(move name: str, kind: u64, move children: Vec<SbxNode>) -> SbxNode {
+    SbxNode { name: name, kind: kind, bytes: 0, modified: 0, children: children }
+}
+
+priv fn sbx_file_node(move name: str, bytes: u64, modified: u64) -> SbxNode {
+    SbxNode { name: name, kind: 0, bytes: bytes, modified: modified, children: Vec.new() }
+}
+
+priv fn sbx_facts(canon: Option<str>, is_dir: bool, home: Option<str>, store: str) -> SbxFacts {
+    let sys: Vec<Option<str>> = Vec.new()
+    for _ in 0..15 { sys.push(.None) }
+    SbxFacts { canon: canon.clone(), is_dir: is_dir, home: home.clone(), is_unix: true, sys_canon: sys, store: store.clone() }
+}
+
+priv fn sbx_has_pair(a: [str], k: str, v: str) -> bool {
+    if a.len() < 2 { return false }
+    for i in 0..a.len() - 1 {
+        if a[i] == k && a[i + 1] == v { return true }
+    }
+    false
+}
+
+test "sbx ids and paths" {
+    // Ported verbatim from the oracle's ids_and_paths (chat_ok and
+    // query are the canonical chats.emerald transcriptions).
+    for id in ["abc123", "k3j4h5g6f7d8s9a0", sbx_repeat("a", 40)] { assert chats_chat_ok(id) }
+    for id in ["", "abc12", "ABC123", "abc-123", "../etc", "abc 123", sbx_repeat("a", 41)] { assert !chats_chat_ok(id) }
+    for p in ["a.txt", "src/main.py", "a/b/c.d", ".hidden", "cone.txt/com10"] { assert sbx_path_ok(p) }
+    let nul = std.text.from_utf8_lossy([120, 0, 121])
+    for p in ["", "/etc/passwd", "../x", "a/../x", "a//b", "a/./b", "a/", nul, "a\\b", "C:/x", "C:x", "\\\\srv\\s", "a:stream",
+        "NUL", "con.txt", "a/COM1", "a./b", "a ", "x.txt.", "lpt9.log", "a\nb", sbx_repeat("a", 513)] { assert !sbx_path_ok(p) }
+    for p in [".git/hooks/pre-commit", "a/.GIT/config", ".git", ".git./config", ".git /x", "GIT~1/config"] {
+        let r = try { sbx_inside("/w", p, Vec.new())?; false } catch { _ => true }
+        assert r
+    }
+    assert (try { sbx_inside("/w", ".gitignore", Vec.new())?; true } catch { _ => false })
+    assert chats_query("/f?chat=abc123&path=a%2Fb+c.txt", "path") == .Some("a/b c.txt")
+    assert chats_query("/f?chat=abc123", "path") is .None
+    assert chats_query("/f?path=%zz", "path") is .None
+    for p in ["a.html", "b.SVG", "c.htm", "d.xhtml", "e", "f.pdf"] {
+        assert !sbx_content_type(p).contains("html") && !sbx_content_type(p).contains("svg")
+    }
+}
+
+test "sbx workspace and project folders" {
+    // The decision segments of the oracle's project_folders.
+    let root = "/r"
+    let nofile: Option<str> = .None
+    let w1 = sbx_workspace(root, "proj0001", nofile, sbx_facts(.None, false, .None, root), Vec.new())?
+    assert w1 == "/r/workspaces/proj0001"
+    let w2 = sbx_workspace(root, "proj0001", .Some("{\"folder\": \"\"}"), sbx_facts(.None, false, .None, root), Vec.new())?
+    assert w2 == "/r/workspaces/proj0001"
+    let real_facts = sbx_facts(.Some("/real"), true, .Some("/home/u"), root)
+    let w3 = sbx_workspace(root, "proj0002", .Some("{\"folder\": \"/real\"}"), real_facts, Vec.new())?
+    assert w3 == "/real"
+    // Refusals, each with its oracle text.
+    let cases: Vec<(SbxFacts, str)> = Vec.new()
+    cases.push((sbx_facts(.Some("/"), true, .Some("/home/u"), root), "the disk root cannot be a project folder"))
+    cases.push((sbx_facts(.Some("/home/u"), true, .Some("/home/u"), root), "the home folder, or a folder that holds it, cannot be a project folder"))
+    cases.push((sbx_facts(.Some("/r"), true, .Some("/home/u"), "/r"), "the server's own folder cannot be a project folder"))
+    cases.push((sbx_facts(.Some("/r/projects"), true, .Some("/home/u"), "/r"), "the server's own folder cannot be a project folder"))
+    cases.push((sbx_facts(.Some("/t"), true, .Some("/home/u"), "/t/store"), "the server's own folder cannot be a project folder"))
+    cases.push((sbx_facts(.Some("/real/a.txt"), false, .Some("/home/u"), root), "not a folder"))
+    cases.push((sbx_facts(.None, false, .Some("/home/u"), root), "no such folder"))
+    for (facts, want) in cases {
+        let got = try { sbx_real_folder("/x", facts)?; "ok" } catch { e => sbx_err_text(e) }
+        assert got == want
+    }
+    let rel = try { sbx_real_folder("real", sbx_facts(.None, false, .None, root))?; "ok" } catch { e => sbx_err_text(e) }
+    assert rel == "folder must be a full path"
+    // The lock key is the folder's real path.
+    let c1: Vec<Option<str>> = Vec.new()
+    c1.push(.Some("/real"))
+    assert sbx_lock_key("/t/link", c1) == "/real"
+    let c2: Vec<Option<str>> = Vec.new()
+    c2.push(.None)
+    c2.push(.None)
+    c2.push(.Some("/real"))
+    assert sbx_lock_key("/t/link/new/x", c2) == "/real/new/x"
+}
+
+test "sbx real folder refusals" {
+    // The decision segments of the oracle's real_folder_refusals.
+    let home = "/home/u"
+    // Home and every folder around it.
+    for f in ["/", "/home", "/home/u"] {
+        let got = try { sbx_real_folder(f.clone(), sbx_facts(.Some(f.clone()), true, .Some(home.clone()), "/store"))?; "ok" } catch { e => sbx_err_text(e) }
+        assert got != "ok"
+    }
+    // Hidden folders of home and what is inside them.
+    for f in ["/home/u/.x", "/home/u/.x/sub"] {
+        let got = try { sbx_real_folder(f.clone(), sbx_facts(.Some(f.clone()), true, .Some(home.clone()), "/store"))?; "ok" } catch { e => sbx_err_text(e) }
+        assert got.contains("hidden")
+    }
+    // System folders (the /private/var arm enters via /var's
+    // supplied canonical form).
+    for f in ["/etc", "/usr/lib", "/var/tmp", "/private/var/tmp"] {
+        let facts = sbx_facts(.Some(f.clone()), true, .Some(home.clone()), "/store")
+        if f == "/private/var/tmp" {
+            facts.sys_canon[10] = .Some("/private/var")
+        }
+        let got = try { sbx_real_folder(f.clone(), facts)?; "ok" } catch { e => sbx_err_text(e) }
+        assert got == "a system folder cannot be a project folder"
+    }
+    // A normal folder under home and a scratch folder are fine.
+    assert sbx_real_folder("/home/u/Code/x", sbx_facts(.Some("/home/u/Code/x"), true, .Some(home.clone()), "/store"))? == "/home/u/Code/x"
+    assert sbx_real_folder("/tmp/x", sbx_facts(.Some("/tmp/x"), true, .Some(home.clone()), "/store"))? == "/tmp/x"
+}
+
+test "sbx git mounts and drop selection" {
+    // The decision segments of the oracle's git_mounts_only_a_real_git.
+    let tree = sbx_node("", 1, Vec.new())
+    assert sbx_gits(tree, false)?.is_empty()
+    let deep = sbx_node("root", 1, sbx_nodes2(
+        sbx_node("a", 1, sbx_nodes1(sbx_node("b", 1, sbx_nodes1(sbx_node(".git", 1, Vec.new()))))),
+        sbx_node("old", 1, sbx_nodes1(sbx_node(".git", 1, Vec.new())))))
+    let found = sbx_gits(deep, false)?
+    assert found.len() == 2 && found.contains("a/b/.git") && found.contains("old/.git")
+    let over = try { sbx_gits(sbx_node("r", 1, Vec.new()), true)?; "ok" } catch { e => sbx_err_text(e) }
+    assert over == "this folder is too big to check for .git folders; use a smaller folder"
+    // Mounts: none, a real dir, a real file, a link.
+    assert sbx_git_mount(.Some("/w"), Vec.new(), false)?.is_empty()
+    let dir_fact = SbxGitFact { rel: .Some(".git"), is_link: false, is_dir: true, is_file: false, canon: .Some("/w/.git") }
+    assert sbx_git_mount(.Some("/w"), sbx_facts1(dir_fact), false)? == sbx_mount1()
+    let file_fact = SbxGitFact { rel: .Some(".git"), is_link: false, is_dir: false, is_file: true, canon: .Some("/w/.git") }
+    assert sbx_git_mount(.Some("/w"), sbx_facts1(file_fact), false)? == sbx_mount1()
+    let link_fact = SbxGitFact { rel: .Some(".git"), is_link: true, is_dir: false, is_file: false, canon: .Some("/etc") }
+    let link_err = try { sbx_git_mount(.Some("/w"), sbx_facts1(link_fact), false)?; "ok" } catch { e => sbx_err_text(e) }
+    assert link_err == "this folder's .git is a link, remove it first"
+    let backslash_fact = SbxGitFact { rel: .Some("x\\y/.git"), is_link: false, is_dir: true, is_file: false, canon: .Some("/w/x\\y/.git") }
+    let odd_err = try { sbx_git_mount(.Some("/w"), sbx_facts1(backslash_fact), false)?; "ok" } catch { e => sbx_err_text(e) }
+    assert odd_err.contains("cannot be mounted")
+    let many: Vec<SbxGitFact> = Vec.new()
+    for i in 0..65 {
+        many.push(SbxGitFact { rel: .Some("g${i}/.git"), is_link: false, is_dir: true, is_file: false, canon: .Some("/w/g${i}/.git") })
+    }
+    let many_err = try { sbx_git_mount(.Some("/w"), many, false)?; "ok" } catch { e => sbx_err_text(e) }
+    assert many_err == "this folder has more than 64 .git folders"
+    // Drop selection: kept by id even when moved; a new one at the
+    // old path goes.
+    let before: Vec<SbxGitId> = Vec.new()
+    before.push(.Ino(1, 2))
+    let cur: Vec<SbxGitNow> = Vec.new()
+    cur.push(SbxGitNow { path: "/w/.git", id: .Some(.Ino(1, 2)), meta_ok: true })
+    assert sbx_drop_new_git(cur, before.clone()).is_empty()
+    let cur2: Vec<SbxGitNow> = Vec.new()
+    cur2.push(SbxGitNow { path: "/w/moved/.git", id: .Some(.Ino(1, 2)), meta_ok: true })
+    cur2.push(SbxGitNow { path: "/w/swap/.git", id: .Some(.Ino(1, 3)), meta_ok: true })
+    assert sbx_drop_new_git(cur2, before.clone()) == sbx_strs1("/w/swap/.git")
+    let cur3: Vec<SbxGitNow> = Vec.new()
+    cur3.push(SbxGitNow { path: "/w/.git", id: .Some(.Ino(1, 2)), meta_ok: true })
+    assert sbx_drop_new_git(cur3, Vec.new()) == sbx_strs1("/w/.git")
+}
+
+priv fn sbx_nodes1(move a: SbxNode) -> Vec<SbxNode> {
+    let out: Vec<SbxNode> = Vec.new()
+    out.push(a)
+    out
+}
+
+priv fn sbx_nodes2(move a: SbxNode, move b: SbxNode) -> Vec<SbxNode> {
+    let out: Vec<SbxNode> = Vec.new()
+    out.push(a)
+    out.push(b)
+    out
+}
+
+priv fn sbx_facts1(move f: SbxGitFact) -> Vec<SbxGitFact> {
+    let out: Vec<SbxGitFact> = Vec.new()
+    out.push(f)
+    out
+}
+
+priv fn sbx_mount1() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("/w/.git", ".git"))
+    out
+}
+
+priv fn sbx_strs1(a: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out
+}
+
+test "sbx files list and diff" {
+    // The decision segments of files_round_trip_and_diff and the
+    // list shape of project_folders.
+    let tree = sbx_node("real", 1, sbx_nodes3(
+        sbx_file_node("a.txt", 1, 100),
+        sbx_node("node_modules", 1, sbx_nodes1(sbx_node("x", 1, sbx_nodes1(sbx_file_node("b.js", 1, 100))))),
+        sbx_node(".git", 1, sbx_nodes1(sbx_file_node("HEAD", 1, 100)))))
+    let listed = sbx_list(tree)
+    assert listed.len() == 1 && listed[0].path == "a.txt"
+    let unsorted = sbx_node("r", 1, sbx_nodes2(sbx_file_node("z.txt", 1, 1), sbx_file_node("a.txt", 1, 1)))
+    let sorted = sbx_list(unsorted)
+    assert sorted.len() == 2 && sorted[0].path == "a.txt" && sorted[1].path == "z.txt"
+    let before: Vec<SbxEntry> = Vec.new()
+    before.push(SbxEntry { path: "a/b.txt", bytes: 2, modified: 10 })
+    let after: Vec<SbxEntry> = Vec.new()
+    after.push(SbxEntry { path: "a/b.txt", bytes: 5, modified: 20 })
+    after.push(SbxEntry { path: "c.txt", bytes: 1, modified: 30 })
+    let ch = sbx_changed(before.clone(), after.clone())
+    assert ch.len() == 2 && ch[0].path == "a/b.txt" && ch[1].path == "c.txt"
+    assert sbx_changed(after.clone(), after.clone()).is_empty()
+    let missing = try { sbx_read_check("nope", SbxMeta { exists: false, is_file: false, is_dir: false, len: 0 })?; "ok" } catch { e => e.status }
+    assert missing == "404 Not Found"
+    let big = try { sbx_read_check("f", SbxMeta { exists: true, is_file: true, is_dir: false, len: SBX_MAX_FILE + 1 })?; "ok" } catch { e => e.status }
+    assert big == "413 Content Too Large"
+    let no_rel = try { sbx_delete_plan(.None, SbxMeta { exists: false, is_file: false, is_dir: false, len: 0 })?; "ok" } catch { e => e.status }
+    assert no_rel == "ok"
+}
+
+priv fn sbx_nodes3(move a: SbxNode, move b: SbxNode, move c: SbxNode) -> Vec<SbxNode> {
+    let out: Vec<SbxNode> = Vec.new()
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out
+}
+
+test "sbx windows docker bind paths" {
+    // Port's-own, from the oracle's cfg(windows) test values.
+    assert sbx_windows_mount_path("\\\\?\\C:\\project, notes") == .Some("C:\\project, notes")
+    assert sbx_windows_mount_path("\\\\?\\UNC\\server\\share\\project") == .Some("\\\\server\\share\\project")
+    assert sbx_windows_mount_path("C:\\project") is .None
+    assert sbx_docker_bind_source("\\\\?\\C:\\project, notes", true, true) == "C:\\project, notes"
+    assert sbx_docker_bind_source("\\\\?\\C:\\project, notes", true, false) == "\\\\?\\C:\\project, notes"
+    assert sbx_docker_bind_source("/w,s", false, false) == "/w,s"
+}
+
+test "sbx docker args lock the container down" {
+    // Ported verbatim from the oracle's docker_args_lock_the_container_down.
+    let git0: Vec<(str, str)> = Vec.new()
+    let a = sbx_docker_args("n", "img", "/w,s", .Some((1000, 1000)), false, git0, 20, "echo hi")
+    for (k, v) in [("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges:true"), ("--user", "1000:1000"), ("--pull", "never"),
+        ("--pids-limit", "128"), ("--memory", "512m"), ("--memory-swap", "512m"), ("--cpus", "1"), ("--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"),
+        ("--mount", "type=bind,\"src=/w,s\",dst=/workspace"), ("--name", "n")] {
+        assert sbx_has_pair(a.view_of(), k, v)
+    }
+    for f in ["--read-only", "--rm", "--init"] { assert a.contains(f) }
+    for x in a.view_of() { assert x != "--privileged" && !x.contains("docker.sock") }
+    assert a[a.len() - 1] == "echo hi"
+    assert a[a.len() - 3].contains("sleep 22")
+    let open = sbx_docker_args("n", "img", "/w", .None, true, Vec.new(), 20, "x")
+    assert !open.contains("--network") && sbx_has_pair(open.view_of(), "--user", "65534:65534")
+    let mounts: u64 = 0
+    for x in a.view_of() { if x == "--mount" { mounts = mounts + 1 } }
+    assert mounts == 1
+    let git2: Vec<(str, str)> = Vec.new()
+    git2.push(("/w,s/.git", ".git"))
+    git2.push(("/w,s/a/.git", "a/.git"))
+    let g = sbx_docker_args("n", "img", "/w,s", .None, false, git2, 20, "x")
+    let m: Vec<str> = Vec.new()
+    for i in 0..g.len() - 1 {
+        if g[i] == "--mount" { m.push(g[i + 1].clone()) }
+    }
+    let want: Vec<str> = Vec.new()
+    want.push("type=bind,\"src=/w,s\",dst=/workspace")
+    want.push("type=bind,\"src=/w,s/.git\",\"dst=/workspace/.git\",readonly")
+    want.push("type=bind,\"src=/w,s/a/.git\",\"dst=/workspace/a/.git\",readonly")
+    assert m == want
+}
+
+test "sbx a running command locks its chat" {
+    // The state-machine segments of the oracle's
+    // a_running_command_locks_its_chat (the wait is an outcome).
+    let counts: Vec<(str, i64)> = Vec.new()
+    let (c1, o1) = sbx_busy_run(counts, "busyaa1", false)
+    assert o1 == 0 && sbx_busy_get(c1.view_of(), "busyaa1") == -1
+    let (_, ok_file) = sbx_busy_file(c1.clone(), "busyaa1")
+    assert !ok_file
+    let (_, o2) = sbx_busy_run(c1.clone(), "busyaa1", false)
+    assert o2 == 1
+    let c2 = sbx_busy_drop(c1, "busyaa1")
+    assert sbx_busy_get(c2.view_of(), "busyaa1") == 0
+    let (c3, f1) = sbx_busy_file(c2, "busyaa1")
+    let (c4, f2) = sbx_busy_file(c3, "busyaa1")
+    assert f1 && f2 && sbx_busy_get(c4.view_of(), "busyaa1") == 2
+    let (_, o3) = sbx_busy_run(c4.clone(), "busyaa1", false)
+    assert o3 == 2
+    let (_, o4) = sbx_busy_run(c4.clone(), "busyaa1", true)
+    assert o4 == 1
+    let c5 = sbx_busy_drop(sbx_busy_drop(c4, "busyaa1"), "busyaa1")
+    assert c5.is_empty()
+}
+
+priv fn sbx_inn(ws: SbxRes) -> SbxAnswerIn {
+    SbxAnswerIn {
+        ws: ws.clone(), lock: "/r/workspaces/proj0001", busy: Vec.new(),
+        status: .Null, setup_out: .NotRun, run_out: .NotRun,
+        files: Vec.new(), read_out: .NotRun, write_out: .NotRun, delete_out: .NotRun,
+    }
+}
+
+test "sbx status setup run and answer shapes" {
+    // Port's-own over supplied outcomes.
+    let ok_out = SbxDockerOut { spawn_err: .None, late: false, code: .Some(0), err: Vec.new() }
+    let st = sbx_status("img", ok_out, true, .Some(0))
+    assert chat_value_dump(st) == "{\"available\":true,\"error\":null,\"image\":\"img\",\"ready\":true}"
+    let err_out = SbxDockerOut { spawn_err: .None, late: false, code: .Some(1), err: std.bytes.of_str("boom\n") }
+    let st2 = sbx_status("img", err_out, false, .None)
+    assert chat_json_as_str(chat_json_get(st2, "error")) == .Some("Docker does not answer: boom")
+    let (plan, stdin_flag) = sbx_setup_plan(sbx_default_image())
+    assert stdin_flag && plan.len() == 4 && plan[0] == "build"
+    let (plan2, stdin2) = sbx_setup_plan("other:2")
+    assert !stdin2 && plan2.len() == 2 && plan2[0] == "pull"
+    assert sbx_run_secs(.None) == 20 && sbx_run_secs(.Some(0)) == 1 && sbx_run_secs(.Some(600)) == 60 && sbx_run_secs(.Some(30)) == 30
+    assert sbx_run_name("abc123", 42) == "strata-sandbox-abc123-42"
+    let bad_cmd = try { sbx_run_check("   ")?; "ok" } catch { e => sbx_err_text(e) }
+    assert bad_cmd == "command must be 1 to 16384 bytes"
+    // run's answer composition: the .git note and the changed files.
+    let o = SbxExecOut { code: .Some(0), out: std.bytes.of_str("hi"), err: Vec.new(), cut: false, late: false }
+    let before: Vec<SbxEntry> = Vec.new()
+    before.push(SbxEntry { path: "a.txt", bytes: 2, modified: 1 })
+    let after: Vec<SbxEntry> = Vec.new()
+    after.push(SbxEntry { path: "a.txt", bytes: 2, modified: 1 })
+    after.push(SbxEntry { path: "b.txt", bytes: 3, modified: 2 })
+    let val = sbx_run_value(o, 1, 20, true, true, before, after)
+    assert chat_json_as_str(chat_json_get(val, "stderr")) == .Some(".git cannot be made in a folder on this computer: it was removed\n")
+    assert chat_value_dump(val).contains("\"exit_code\":0")
+    assert chat_value_dump(val).contains("\"path\":\"b.txt\"")
+    // answer: unknown route, status, file bodies and refusals.
+    let (s404, _, b404) = sbx_answer("/r", "GET", "/api/nope", "", sbx_inn(.Ok("/r/workspaces/proj0001")))
+    assert s404 == "404 Not Found" && std.text.from_utf8_lossy(b404.view_of()).contains("no such route")
+    let inn2 = sbx_inn(.Ok("/r/workspaces/proj0001"))
+    inn2.status = sbx_status("img", SbxDockerOut { spawn_err: .None, late: false, code: .Some(0), err: Vec.new() }, true, .Some(0))
+    let (s200, h200, b200) = sbx_answer("/r", "GET", "/api/sandbox", "", inn2)
+    assert s200 == "200 OK" && h200 == "Content-Type: application/json\r\n" && std.text.from_utf8_lossy(b200.view_of()).contains("\"ready\":true")
+    let (s400, _, b400) = sbx_answer("/r", "POST", "/api/sandbox/file", "{}", sbx_inn(.Ok("/r/workspaces/proj0001")))
+    assert s400 == "400 Bad Request" && std.text.from_utf8_lossy(b400.view_of()).contains("give content or base64")
+    let (s400b, _, _) = sbx_answer("/r", "POST", "/api/sandbox/file", "{\"base64\": \"!!\"}", sbx_inn(.Ok("/r/workspaces/proj0001")))
+    assert s400b == "400 Bad Request"
+    let inn3 = sbx_inn(.Ok("/r/workspaces/proj0001"))
+    inn3.write_out = .Written(3)
+    let (s200w, _, b200w) = sbx_answer("/r", "POST", "/api/sandbox/file", "{\"chat\": \"proj0001\", \"path\": \"a.txt\", \"content\": \"abc\"}", inn3)
+    assert s200w == "200 OK" && std.text.from_utf8_lossy(b200w.view_of()) == "{\"bytes\":3}"
+    let inn4 = sbx_inn(.Ok("/r/workspaces/proj0001"))
+    inn4.read_out = .Bytes(std.bytes.of_str("hi"))
+    let (s200f, h200f, b200f) = sbx_answer("/r", "GET", "/api/sandbox/file?chat=proj0001&path=a.txt", "", inn4)
+    assert s200f == "200 OK" && h200f == "Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\n"
+    assert std.text.from_utf8_lossy(b200f.view_of()) == "hi"
+    // The whole-folder delete refusal for a folder on this computer.
+    let inn5 = sbx_inn(.Ok("/real"))
+    inn5.delete_out = .Done
+    let (s400d, _, b400d) = sbx_answer("/r", "POST", "/api/sandbox/delete", "{\"chat\": \"proj0002\"}", inn5)
+    assert s400d == "400 Bad Request" && std.text.from_utf8_lossy(b400d.view_of()).contains("never deleted whole")
+    let inn6 = sbx_inn(.Ok("/r/workspaces/proj0001"))
+    inn6.delete_out = .Done
+    let (s200d, _, _) = sbx_answer("/r", "POST", "/api/sandbox/delete", "{\"chat\": \"proj0001\"}", inn6)
+    assert s200d == "200 OK"
+    // A running command locks the file routes.
+    let inn7 = sbx_inn(.Ok("/r/workspaces/proj0001"))
+    inn7.busy.push(("/r/workspaces/proj0001", -1))
+    let (s409, _, _) = sbx_answer("/r", "GET", "/api/sandbox/files?chat=proj0001", "", inn7)
+    assert s409 == "409 Conflict"
+    // Routes.
+    assert sbx_route("GET", "/api/sandbox") && sbx_route("POST", "/api/sandbox/run") && !sbx_route("DELETE", "/api/sandbox") && !sbx_route("GET", "/api/sandbox/run")
+}
