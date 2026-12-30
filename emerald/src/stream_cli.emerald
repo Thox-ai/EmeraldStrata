@@ -1,0 +1,1067 @@
+// EmeraldStrata — emerald/src/stream_cli.emerald
+//
+// Port of src/stream_cli.rs (1,072 LOC): streaming options, telemetry
+// and calibration integration for the binary — the dense weight
+// streaming surface. Ported pure, over supplied data:
+//
+//   - WeightStreamMode::parse and WeightStreamConfig::resolve/validate
+//     (the types live in gpu_model's dense_stream.rs; their pure logic
+//     is transcribed here as ScStreamConfig values),
+//   - calibrated_dense_stream_config and Engine::stream_config_with,
+//   - Engine::validate_streaming_cli / validate_streaming_model (the
+//     model facts — MoE or not, the GGUF arch — arrive supplied),
+//   - Engine::apply_stream_calibration,
+//   - the CalibSettings streaming methods: dense_stream_active,
+//     stream_margin_mb, resolve_resident_layers, resolve_stream_config,
+//     add_search_knobs, apply_cli_search_options,
+//     apply_serve_stream_options, knob_values_label,
+//     log_fixed_stream_settings (as lines), stream_preset_keys,
+//     append_stream_bench_args, set_stream_bench_env (as env pairs),
+//   - prepare_dense_stream_settings' validation head and its explicit
+//     resident-values branches,
+//   - merge_dense_stream_calibration and the calibration JSON assembly
+//     of write_dense_stream_calibration, save_calibration's summary
+//     line, baseline_knobs_for,
+//   - dense_stream_bench_json, stream_cache_ram_with_cap,
+//     stream_config_label, extra_flag, and the two telemetry log lines
+//     (log_transfer_stats, log_streaming_model) as text builders.
+//
+// NOT PORTED, declared: opening GPU devices and runners
+// (open_runner_backends, resolve_stream_load_config, load_streaming),
+// the VRAM/RAM budget derivation inside prepare_dense_stream_settings
+// (GpuModel::stream_budget / coordinate_stream_budget — device work),
+// actually writing the calibration file or spawning bench children,
+// and DenseStreamStats production (a live GpuModel reports it; the
+// stats arrive here as supplied values). AsyncCopyCapability arrives
+// as its as_str() name. The main module's dense-stream stand-ins
+// (mn_dense_stream_active, build_space's dense branch,
+// mn_append_stream_bench_args, serve_calib_settings) delegate to this
+// module's functions.
+
+namespace emeraldstrata
+
+// A validated dense weight streaming configuration
+// (gpu_model::WeightStreamConfig; the mode is its as_str() name).
+pub struct ScStreamConfig {
+    pub mode: str,
+    pub buffers: u64,
+    pub prefetch: u64,
+}
+
+pub fn sc_cfg_sync() -> ScStreamConfig { ScStreamConfig { mode: "sync", buffers: 1, prefetch: 0 } }
+pub fn sc_cfg_async_single() -> ScStreamConfig { ScStreamConfig { mode: "async", buffers: 1, prefetch: 0 } }
+pub fn sc_cfg_async_double() -> ScStreamConfig { ScStreamConfig { mode: "async", buffers: 2, prefetch: 0 } }
+pub fn sc_cfg_async_double_prefetch() -> ScStreamConfig { ScStreamConfig { mode: "async", buffers: 2, prefetch: 1 } }
+
+pub fn sc_cfg_eq(a: ScStreamConfig, b: ScStreamConfig) -> bool {
+    a.mode == b.mode && a.buffers == b.buffers && a.prefetch == b.prefetch
+}
+
+// AsyncCopyCapability facts, from its as_str() name.
+pub fn sc_cap_supported(cap: str) -> bool { cap != "unsupported" }
+pub fn sc_cap_overlap(cap: str) -> bool { cap == "dedicated_copy_queue" }
+
+// WeightStreamMode::parse: trim, ASCII-lowercase, then the two names.
+pub fn sc_weight_stream_parse(s: str) -> str fails { CliError } {
+    let t = srv_lower_ascii(srv_trim(s.clone()))
+    if t == "sync" || t == "async" { return t.clone() }
+    fail .BadValue { msg: "unsupported --weight-stream ${mn_debug_str(t.clone())} (expected sync or async)" }
+}
+
+// parse_weight_stream_arg (the clap value parser).
+pub fn parse_weight_stream_arg(s: str) -> str fails { CliError } {
+    sc_weight_stream_parse(s.clone())?
+}
+
+// WeightStreamConfig::validate.
+pub fn sc_config_validate(cfg: ScStreamConfig) -> () fails { CliError } {
+    if cfg.buffers != 1 && cfg.buffers != 2 {
+        fail .BadValue { msg: "invalid STRATA_WEIGHT_BUFFERS=${cfg.buffers} (expected 1 or 2)" }
+    }
+    if cfg.prefetch > 1 {
+        fail .BadValue { msg: "unsupported STRATA_WEIGHT_PREFETCH=${cfg.prefetch} (expected 0 or 1)" }
+    }
+    if cfg.mode == "sync" {
+        if cfg.buffers != 1 {
+            fail .BadValue { msg: "--weight-stream sync requires STRATA_WEIGHT_BUFFERS=1 (got ${cfg.buffers}); use --weight-stream async for double buffering" }
+        }
+        if cfg.prefetch != 0 {
+            fail .BadValue { msg: "--weight-stream sync requires STRATA_WEIGHT_PREFETCH=0 (got ${cfg.prefetch}); use --weight-stream async for lookahead" }
+        }
+    }
+    if cfg.prefetch > 0 && cfg.buffers != 2 {
+        fail .BadValue { msg: "STRATA_WEIGHT_PREFETCH=${cfg.prefetch} requires STRATA_WEIGHT_BUFFERS=2 (got ${cfg.buffers})" }
+    }
+}
+
+// WeightStreamConfig::resolve over the two env strings.
+pub fn sc_config_resolve(mode: str, buffers_env: Option<str>, prefetch_env: Option<str>) -> ScStreamConfig fails { CliError } {
+    let buffers = if buffers_env is .Some(raw) {
+        let t = srv_trim(raw.clone())
+        if mn_parse_usize(t.clone()) is .Some(n) { n } else {
+            fail .BadValue { msg: "invalid STRATA_WEIGHT_BUFFERS=${mn_debug_str(t.clone())} (expected 1 or 2)" }
+        }
+    } else if mode == "sync" { 1 } else { 2 }
+    let prefetch = if prefetch_env is .Some(raw) {
+        let t = srv_trim(raw.clone())
+        if mn_parse_usize(t.clone()) is .Some(n) { n } else {
+            fail .BadValue { msg: "invalid STRATA_WEIGHT_PREFETCH=${mn_debug_str(t.clone())} (expected 0 or 1)" }
+        }
+    } else { 0 }
+    let cfg = ScStreamConfig { mode: mode.clone(), buffers: buffers, prefetch: prefetch }
+    sc_config_validate(cfg.clone())?
+    cfg
+}
+
+// Human-readable label for a candidate.
+pub fn sc_stream_config_label(cfg: ScStreamConfig) -> str {
+    if cfg.mode == "sync" { return "sync" }
+    "async-${cfg.buffers}"
+}
+
+// calibrate::stream_config_candidates.
+pub fn sc_stream_config_candidates(mode: Option<str>, async_supported: bool, pinned_buffers: Option<u64>) -> Vec<ScStreamConfig> fails { CliError } {
+    if pinned_buffers is .Some(b) {
+        if b != 1 && b != 2 {
+            fail .BadValue { msg: "invalid STRATA_WEIGHT_BUFFERS=${b} (expected 1 or 2)" }
+        }
+    }
+    if mode is .Some("sync") {
+        if pinned_buffers is .Some(b) && b != 1 {
+            fail .BadValue { msg: "--weight-stream sync requires STRATA_WEIGHT_BUFFERS=1" }
+        }
+        return [sc_cfg_sync()]
+    }
+    if mode is .Some("async") {
+        if !async_supported {
+            fail .BadValue { msg: "--weight-stream async is not supported on this backend/device" }
+        }
+        if pinned_buffers is .Some(b) && b == 1 { return [sc_cfg_async_single()] }
+        if pinned_buffers is .Some(b) && b == 2 { return [sc_cfg_async_double()] }
+        return [sc_cfg_async_single(), sc_cfg_async_double()]
+    }
+    let v: Vec<ScStreamConfig> = Vec.new()
+    if pinned_buffers is .None || pinned_buffers == .Some(1) { v.push(sc_cfg_sync()) }
+    if async_supported {
+        if pinned_buffers is .None || pinned_buffers == .Some(1) { v.push(sc_cfg_async_single()) }
+        if pinned_buffers is .None || pinned_buffers == .Some(2) { v.push(sc_cfg_async_double()) }
+    }
+    if v.is_empty() {
+        fail .BadValue { msg: "STRATA_WEIGHT_BUFFERS=2 requires an async-capable backend" }
+    }
+    v
+}
+
+// calibrate::resident_layer_grid.
+pub fn sc_resident_layer_grid(n_layer: u64, max_sync_fit: u64, max_async2_fit: Option<u64>) -> Vec<u64> {
+    let hi = if max_sync_fit < n_layer { max_sync_fit } else { n_layer }
+    let v: Vec<u64> = Vec.new()
+    v.push(0)
+    v.push(hi)
+    if max_async2_fit is .Some(a) { v.push(if a < hi { a } else { hi }) }
+    if hi >= 4 {
+        v.push(hi / 4)
+        v.push(hi / 2)
+        v.push((hi * 3) / 4)
+    } else if hi >= 2 {
+        v.push(hi / 2)
+    }
+    let sorted = sc_sort_u64(v.clone())
+    let out: Vec<u64> = Vec.new()
+    for x in sorted {
+        let has = false
+        for y in out { if y == x { has = true } }
+        if !has { out.push(x) }
+    }
+    out
+}
+
+// calibrate::stream_baseline_knobs.
+pub fn sc_stream_baseline_knobs(space: Vec<MnKnobSpec>, configs: Vec<ScStreamConfig>) -> Vec<(str, f64)> {
+    let sync_idx: f64 = 0.0
+    let found = false
+    let ci: u64 = 0
+    while ci < configs.len() {
+        if configs[ci].mode == "sync" { sync_idx = ci.to_f64(); found = true; break }
+        ci = ci + 1
+    }
+    if !found { sync_idx = 0.0 }
+    let k: Vec<(str, f64)> = Vec.new()
+    for s in space {
+        let v = if s.name == "chunk" {
+            if s.values.is_empty() { 32.0 } else { s.values[0] }
+        } else if s.name == "resident_layers" {
+            if s.values.is_empty() { 0.0 } else { s.values[s.values.len() - 1] }
+        } else if s.name == "stream_cfg" {
+            sync_idx
+        } else {
+            if s.values.is_empty() { 0.0 } else { s.values[0] }
+        }
+        let has = false
+        for x in s.values { if x == v { has = true } }
+        mn_knobs_set(mut k, s.name.clone(), if has { v } else if s.values.is_empty() { v } else { s.values[0] })
+    }
+    k
+}
+
+// Resolve a WeightStreamConfig for `--resident-layers`, honoring
+// explicit CLI/env overrides first and falling back to calibrated
+// `dense_stream` values when compatible with the active mode.
+pub fn sc_calibrated_dense_stream_config(cal: SrvJson, mode_flag: Option<str>, capability: str, buffers_env: Option<str>, prefetch_env: Option<str>) -> ScStreamConfig fails { CliError } {
+    let ds = srv_json_get(cal.clone(), "dense_stream")
+    let requested: Option<str> = if mode_flag is .Some(m) {
+        .Some(m.clone())
+    } else if srv_json_as_str(srv_json_get(ds.clone(), "weight_stream")) is .Some(ws) {
+        let parsed = try { sc_weight_stream_parse(ws.clone())? } catch { CliError.BadValue { .. } => "", CliError.NotPorted { .. } => "" }
+        if parsed.is_empty() { .None } else { .Some(parsed.clone()) }
+    } else { .None }
+    let mode = if requested is .Some(m) { m.clone() } else if sc_cap_supported(capability.clone()) { "async" } else { "sync" }
+    let default_buffers: Option<str> = if requested is .None && mode == "async" { .Some("1") } else { .None }
+    let cal_buf: Option<str> = .None
+    if srv_json_as_u64(srv_json_get(ds.clone(), "buffers")) is .Some(b) {
+        let ok = if mode == "sync" { b == 1 } else { b == 1 || b == 2 }
+        if ok { cal_buf = .Some("${b}") }
+    }
+    let bufs: Option<str> = if buffers_env is .Some(x) { .Some(x.clone()) } else if cal_buf is .Some(y) { .Some(y.clone()) } else { default_buffers.clone() }
+    sc_config_resolve(mode.clone(), bufs, prefetch_env.clone())?
+}
+
+// Whole MiB of optional cache that fit after the model and streaming
+// host reserve.
+pub fn sc_stream_cache_ram_with_cap(requested_mib: u64, cap: u64, minimum_owned: u64) -> u64 fails { CliError } {
+    if minimum_owned > cap {
+        fail .BadValue { msg: "dense streaming needs at least ${minimum_owned} B of owned host RAM (model and streaming reserve), over the ${cap} B RAM cap" }
+    }
+    let available = (cap - minimum_owned) >> 20
+    if requested_mib < available { requested_mib } else { available }
+}
+
+// The value following `flag` in CalibSettings::extra, if present.
+pub fn sc_extra_flag(extra: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < extra.len() {
+        if extra[i] == flag { return .Some(extra[i + 1].clone()) }
+        i = i + 1
+    }
+    .None
+}
+
+// Pure merge used by dense streaming calibration: writes `dense_stream`
+// without overwriting non-streaming top-level knobs or `spec`.
+pub fn sc_merge_dense_stream_calibration(old: SrvJson, dense_stream: SrvJson, search: SrvJson, workloads: SrvJson, arch: str, gpu: str, bytes: u64) -> SrvJson {
+    let v: SrvJson = if old is .Null { .Obj([]) } else { old.clone() }
+    mn_json_set(mut v, "schema", srv_json_num_u64(2))
+    mn_json_set(mut v, "arch", .Str(arch.clone()))
+    mn_json_set(mut v, "gpu", .Str(gpu.clone()))
+    mn_json_set(mut v, "bytes", srv_json_num_u64(bytes))
+    mn_json_set(mut v, "dense_stream", dense_stream.clone())
+    mn_json_set(mut v, "dense_stream_search", search.clone())
+    if srv_json_get(v.clone(), "workloads") is .Null {
+        mn_json_set(mut v, "workloads", workloads.clone())
+    }
+    v.clone()
+}
+
+// gpu_model::DenseStreamStats, supplied. The two fixed arrays arrive as
+// two-element Vecs.
+pub struct ScDenseStats {
+    pub resident_layers: u64,
+    pub total_layers: u64,
+    pub mode: str,
+    pub buffers: u64,
+    pub prefetch: u64,
+    pub capability: str,
+    pub copy_queue_overlap: bool,
+    pub staging_slot_bytes: u64,
+    pub staging_total_bytes: u64,
+    pub staging_slot_capacities: Vec<u64>,
+    pub packed_host_bytes: u64,
+    pub host_slab_bytes: u64,
+    pub host_pinned: bool,
+    pub pinned_host_bytes: u64,
+    pub htod_bytes: u64,
+    pub htod_transfers: u64,
+    pub per_layer_host_syncs: u64,
+    pub consumed_waits: u64,
+    pub ready_waits: u64,
+    pub slot_transfers: Vec<u64>,
+    pub overlap_opportunities: u64,
+    pub ping_pong_switches: u64,
+    pub transfer_submit_ns: u64,
+    pub sync_wait_ns: u64,
+    pub layer_compute_dispatch_ns: u64,
+    pub op_wall_ns: u64,
+    pub device_op_ns: u64,
+    pub device_op_samples: u64,
+    pub measured_rss_bytes: Option<u64>,
+    pub measured_hwm_bytes: Option<u64>,
+}
+
+// The default stats dense_stream_bench_json synthesises when no live
+// stats exist.
+pub fn sc_dense_stats_default(resident_layers: u64, total_layers: u64, cfg: ScStreamConfig, capability: str) -> ScDenseStats {
+    ScDenseStats {
+        resident_layers: resident_layers, total_layers: total_layers, mode: cfg.mode.clone(),
+        buffers: cfg.buffers, prefetch: cfg.prefetch, capability: capability.clone(),
+        copy_queue_overlap: cfg.mode == "async" && sc_cap_overlap(capability.clone()),
+        staging_slot_bytes: 0, staging_total_bytes: 0, staging_slot_capacities: [0, 0],
+        packed_host_bytes: 0, host_slab_bytes: 0, host_pinned: false, pinned_host_bytes: 0,
+        htod_bytes: 0, htod_transfers: 0, per_layer_host_syncs: 0, consumed_waits: 0,
+        ready_waits: 0, slot_transfers: [0, 0], overlap_opportunities: 0, ping_pong_switches: 0,
+        transfer_submit_ns: 0, sync_wait_ns: 0, layer_compute_dispatch_ns: 0, op_wall_ns: 0,
+        device_op_ns: 0, device_op_samples: 0, measured_rss_bytes: .None, measured_hwm_bytes: .None,
+    }
+}
+
+pub fn dense_stream_bench_json(stats: Option<ScDenseStats>, resident_layers: u64, total_layers: u64, cfg: ScStreamConfig, capability: str) -> SrvJson {
+    let active = stats is .Some(_)
+    let st = if stats is .Some(x) { x.clone() } else { sc_dense_stats_default(resident_layers, total_layers, cfg.clone(), capability.clone()) }
+    let v: SrvJson = .Obj([])
+    mn_json_set(mut v, "active", .Bool(active))
+    mn_json_set(mut v, "resident_layers", srv_json_num_u64(st.resident_layers))
+    mn_json_set(mut v, "total_layers", srv_json_num_u64(st.total_layers))
+    mn_json_set(mut v, "mode", .Str(st.mode.clone()))
+    mn_json_set(mut v, "buffers", srv_json_num_u64(st.buffers))
+    mn_json_set(mut v, "prefetch", srv_json_num_u64(st.prefetch))
+    mn_json_set(mut v, "async_capability", .Str(st.capability.clone()))
+    mn_json_set(mut v, "copy_queue_overlap", .Bool(st.copy_queue_overlap))
+    mn_json_set(mut v, "staging_slot_bytes", srv_json_num_u64(st.staging_slot_bytes))
+    let caps: Vec<SrvJson> = Vec.new()
+    let ncap = if st.buffers < st.staging_slot_capacities.len() { st.buffers } else { st.staging_slot_capacities.len() }
+    let ci: u64 = 0
+    while ci < ncap { caps.push(srv_json_num_u64(st.staging_slot_capacities[ci])); ci = ci + 1 }
+    mn_json_set(mut v, "staging_slot_capacities", .Arr(caps.clone()))
+    mn_json_set(mut v, "staging_bytes", srv_json_num_u64(st.staging_total_bytes))
+    mn_json_set(mut v, "packed_host_bytes", srv_json_num_u64(st.packed_host_bytes))
+    mn_json_set(mut v, "host_slab_bytes", srv_json_num_u64(st.host_slab_bytes))
+    mn_json_set(mut v, "host_pinned", .Bool(st.host_pinned))
+    mn_json_set(mut v, "pinned_host_bytes", srv_json_num_u64(st.pinned_host_bytes))
+    mn_json_set(mut v, "htod_bytes", srv_json_num_u64(st.htod_bytes))
+    mn_json_set(mut v, "htod_transfers", srv_json_num_u64(st.htod_transfers))
+    mn_json_set(mut v, "per_layer_host_syncs", srv_json_num_u64(st.per_layer_host_syncs))
+    mn_json_set(mut v, "consumed_waits", srv_json_num_u64(st.consumed_waits))
+    mn_json_set(mut v, "ready_waits", srv_json_num_u64(st.ready_waits))
+    let slots: Vec<SrvJson> = Vec.new()
+    for x in st.slot_transfers { slots.push(srv_json_num_u64(x)) }
+    mn_json_set(mut v, "slot_transfers", .Arr(slots.clone()))
+    mn_json_set(mut v, "overlap_opportunities", srv_json_num_u64(st.overlap_opportunities))
+    mn_json_set(mut v, "ping_pong_switches", srv_json_num_u64(st.ping_pong_switches))
+    mn_json_set(mut v, "transfer_submit_ms", srv_json_num_f64(st.transfer_submit_ns.to_f64() / 1000000.0))
+    mn_json_set(mut v, "sync_wait_ms", srv_json_num_f64(st.sync_wait_ns.to_f64() / 1000000.0))
+    mn_json_set(mut v, "layer_compute_dispatch_ms", srv_json_num_f64(st.layer_compute_dispatch_ns.to_f64() / 1000000.0))
+    mn_json_set(mut v, "op_wall_ms", srv_json_num_f64(st.op_wall_ns.to_f64() / 1000000.0))
+    if st.device_op_samples > 0 {
+        mn_json_set(mut v, "device_op_ms", srv_json_num_f64(st.device_op_ns.to_f64() / 1000000.0))
+    } else {
+        mn_json_set(mut v, "device_op_ms", .Null)
+    }
+    if active {
+        if st.measured_rss_bytes is .Some(n) { mn_json_set(mut v, "measured_rss_bytes", srv_json_num_u64(n)) } else { mn_json_set(mut v, "measured_rss_bytes", .Null) }
+        if st.measured_hwm_bytes is .Some(n) { mn_json_set(mut v, "measured_hwm_bytes", srv_json_num_u64(n)) } else { mn_json_set(mut v, "measured_hwm_bytes", .Null) }
+    }
+    v.clone()
+}
+
+priv fn sc_sort_u64(v: Vec<u64>) -> Vec<u64> {
+    let out = v.clone()
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = 0
+        while j + 1 < n - i {
+            if out[j] > out[j + 1] {
+                let t = out[j]
+                out[j] = out[j + 1]
+                out[j + 1] = t
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// --- Engine-side streaming decisions (src/stream_cli.rs's Engine impl).
+
+// Engine::stream_config_with over the engine's two streaming fields.
+pub fn sc_stream_config_with(resident_layers: Option<u64>, weight_stream: Option<str>, cal: SrvJson, capability: str, buffers_env: Option<str>, prefetch_env: Option<str>) -> Option<ScStreamConfig> fails { CliError } {
+    if resident_layers is .None {
+        if weight_stream is .Some(_) {
+            fail .BadValue { msg: "--weight-stream requires --resident-layers N" }
+        }
+        return .None
+    }
+    .Some(sc_calibrated_dense_stream_config(cal.clone(), weight_stream.clone(), capability.clone(), buffers_env.clone(), prefetch_env.clone())?)
+}
+
+// The Engine fields validate_streaming_cli reads.
+pub struct ScEngineStreamView {
+    pub weight_stream: Option<str>,
+    pub resident_layers: Option<u64>,
+    pub gpu: bool,
+    pub rpc: Vec<str>,
+    pub split: Option<str>,
+    pub device: Vec<u64>,
+    pub parallel: u64,
+    pub arena: bool,
+    pub chunk: Option<ChunkArg>,
+    pub lora: Vec<str>,
+    pub draft_model: Option<str>,
+    pub mtp_model: Option<str>,
+    pub mtp: Option<u64>,
+    pub spec_type: str,
+    pub prompt_cache: Option<str>,
+    pub kv: str,
+    pub k: Option<str>,
+    pub v: Option<str>,
+}
+
+// Engine::validate_streaming_cli (the env values arrive supplied).
+pub fn sc_validate_streaming_cli(e: ScEngineStreamView, buffers_env: Option<str>, prefetch_env: Option<str>) -> () fails { CliError } {
+    if e.weight_stream is .Some(_) {
+        let null_cal: SrvJson = .Null
+        sc_stream_config_with(e.resident_layers, e.weight_stream.clone(), null_cal, "unsupported", buffers_env.clone(), prefetch_env.clone())?
+    }
+    let res = if e.resident_layers is .Some(r) { r } else { return () }
+    if !e.gpu {
+        fail .BadValue { msg: "--resident-layers ${res} requires --gpu (no CPU execution of streamed dense layers)" }
+    }
+    if !e.rpc.is_empty() {
+        fail .BadValue { msg: "--resident-layers does not support --rpc" }
+    }
+    if e.split is .Some(_) {
+        fail .BadValue { msg: "--resident-layers does not support --split" }
+    }
+    if e.device.len() != 1 {
+        fail .BadValue { msg: "--resident-layers requires a single GPU (--device)" }
+    }
+    if e.parallel > 1 {
+        fail .BadValue { msg: "--resident-layers does not support --parallel > 1" }
+    }
+    if e.arena {
+        fail .BadValue { msg: "--resident-layers does not support --arena" }
+    }
+    if e.chunk is .Some(.Dynamic) {
+        fail .BadValue { msg: "--resident-layers requires a fixed --chunk, not dynamic" }
+    }
+    if !e.lora.is_empty() {
+        fail .BadValue { msg: "--resident-layers does not support --lora" }
+    }
+    if e.draft_model is .Some(_) {
+        fail .BadValue { msg: "--resident-layers does not support --draft-model" }
+    }
+    if e.mtp_model is .Some(_) {
+        fail .BadValue { msg: "--resident-layers does not support --mtp-model" }
+    }
+    if e.mtp is .Some(n) && n != 0 {
+        fail .BadValue { msg: "--resident-layers requires --mtp 0 (speculative drafting is unsupported)" }
+    }
+    if !str_eq_ignore_case(e.spec_type.clone(), "none") {
+        fail .BadValue { msg: "--resident-layers requires --spec-type none" }
+    }
+    if e.prompt_cache is .Some(_) {
+        fail .BadValue { msg: "--resident-layers does not support --prompt-cache" }
+    }
+    let (kk, vv) = effective_kv(e.kv.clone(), e.k.clone(), e.v.clone())?
+    if !(kk == vv && (kk == "f16" || kk == "q8" || kk == "q4" || kk == "q2")) {
+        fail .BadValue { msg: "--resident-layers requires matching f16 K and V caches, or matching q8, q4, or q2 K and V for MoE (got K=${kk}, V=${vv})" }
+    }
+}
+
+// Engine::validate_streaming_model over the supplied model facts
+// (`is_moe` from the model config, `arch` the GGUF arch when present).
+pub fn sc_validate_streaming_model(resident_layers: Option<u64>, kv: str, k: Option<str>, v: Option<str>, is_moe: bool, arch: Option<str>) -> () fails { CliError } {
+    if resident_layers is .Some(res) {
+        let (kk, _) = effective_kv(kv.clone(), k.clone(), v.clone())?
+        if (kk == "q8" || kk == "q4" || kk == "q2") && !is_moe {
+            fail .BadValue { msg: "--resident-layers with --kv ${kk} currently supports MoE models in the main engine only" }
+        }
+        if arch is .Some(a) && mn_own_arch(a.clone()) {
+            fail .BadValue { msg: "--resident-layers ${res} is not supported for '${a}' models" }
+        }
+    }
+}
+
+// Engine::apply_stream_calibration's result: the chunk afterwards,
+// whether the file named a chunk, whether it named a short, and the
+// short in effect.
+pub struct ScStreamCal {
+    pub chunk: ChunkArg,
+    pub chunk_given: bool,
+    pub short_given: bool,
+    pub short_val: u64,
+}
+
+pub fn sc_apply_stream_calibration(chunk: Option<ChunkArg>, short: Option<u64>, resident_layers: Option<u64>, cal: SrvJson, n_layer: u64) -> Option<ScStreamCal> {
+    let resident = if resident_layers is .Some(r) { r } else { return .None }
+    let ds = srv_json_get(cal.clone(), "dense_stream")
+    let ds_chunk = srv_json_as_u64(srv_json_get(ds.clone(), "chunk"))
+    let ds_short = srv_json_as_u64(srv_json_get(ds.clone(), "short"))
+    let fallback_chunk: ChunkArg = .Fixed(if ds_chunk is .Some(n) { n } else { 4096 })
+    let new_chunk = if chunk is .Some(c) { c.clone() } else { fallback_chunk.clone() }
+    let short_val = if short is .Some(x) { x } else if ds_short is .Some(x) { x } else if resident < n_layer { 2 } else { 32 }
+    .Some(ScStreamCal { chunk: new_chunk.clone(), chunk_given: ds_chunk is .Some(_), short_given: ds_short is .Some(_), short_val: short_val })
+}
+
+// --- The CalibSettings streaming methods, over the main port's
+// MnCalibSettings (which carries this module's stream_configs).
+
+pub fn sc_dense_stream_active(s: MnCalibSettings) -> bool {
+    s.dense_stream
+        || s.resident_layers is .Some(_)
+        || !s.resident_layers_values.is_empty()
+        || s.weight_stream is .Some(_)
+        || !s.stream_configs.is_empty()
+}
+
+// stream_margin_mb: Engine::margin_spec's rule without turning an
+// omitted margin into an explicit allocation floor.
+pub fn sc_stream_margin_mb(s: MnCalibSettings) -> u64 fails { CliError } {
+    if s.vram_margin.is_empty() { return 512 }
+    let all = vram_margins(s.vram_margin.clone(), s.device.clone())?
+    all[0]
+}
+
+pub fn sc_resolve_resident_layers(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> Option<u64> {
+    if !sc_dense_stream_active(s.clone()) { return .None }
+    if mn_knobs_i(knobs.clone(), "resident_layers") is .Some(n) { return .Some(n) }
+    if s.resident_layers is .Some(r) { return .Some(r) }
+    if !s.resident_layers_values.is_empty() { return .Some(s.resident_layers_values[0]) }
+    .None
+}
+
+pub fn sc_resolve_stream_config(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> Option<ScStreamConfig> {
+    if !sc_dense_stream_active(s.clone()) { return .None }
+    if !s.stream_configs.is_empty() {
+        let i0 = if mn_knobs_i(knobs.clone(), "stream_cfg") is .Some(n) { n } else { 0 }
+        let i = if i0 < s.stream_configs.len() { i0 } else { s.stream_configs.len() - 1 }
+        return .Some(s.stream_configs[i].clone())
+    }
+    if s.weight_stream is .Some(w) && w == "async" { return .Some(sc_cfg_async_double()) }
+    .Some(sc_cfg_sync())
+}
+
+pub fn sc_add_search_knobs(s: MnCalibSettings) -> Vec<MnKnobSpec> {
+    let out: Vec<MnKnobSpec> = Vec.new()
+    if s.resident_layers_values.len() > 1 {
+        let vals: Vec<f64> = Vec.new()
+        for r in s.resident_layers_values { vals.push(r.to_f64()) }
+        out.push(MnKnobSpec { name: "resident_layers", values: vals.clone(), reload: true })
+    }
+    if s.stream_configs.len() > 1 {
+        let vals: Vec<f64> = Vec.new()
+        let i: u64 = 0
+        while i < s.stream_configs.len() {
+            vals.push(i.to_f64())
+            i = i + 1
+        }
+        out.push(MnKnobSpec { name: "stream_cfg", values: vals.clone(), reload: true })
+    }
+    out
+}
+
+pub fn sc_pick_baseline_knobs(price: Vec<MnKnobSpec>, arch_name: str, st: MnCalibSettings) -> Vec<(str, f64)> {
+    let space = price
+    if sc_dense_stream_active(st.clone()) {
+        return sc_stream_baseline_knobs(space, st.stream_configs.clone())
+    }
+    baseline_knobs(space, arch_name.clone())
+}
+
+// apply_cli_search_options. The setup's threads and the machine's core
+// count arrive supplied.
+pub fn sc_apply_cli_search_options(mut s: MnCalibSettings, setup_resident: Option<u64>, setup_weight_stream: Option<str>, dense_flag: bool, resident_values: Option<Vec<u64>>, chunk_values: Option<Vec<u64>>, setup_threads: Option<u64>, cores: Option<u64>) -> () fails { CliError } {
+    if setup_resident is .Some(_) && resident_values is .Some(_) {
+        fail .BadValue { msg: "use either --resident-layers N or --resident-layers-values A,B,C, not both" }
+    }
+    s.dense_stream = dense_flag || setup_resident is .Some(_) || resident_values is .Some(_) || setup_weight_stream is .Some(_)
+    s.resident_layers = setup_resident
+    s.resident_layers_values = if resident_values is .Some(v) { v.clone() } else { Vec.new() }
+    s.weight_stream = setup_weight_stream.clone()
+    if chunk_values is .Some(v) {
+        s.chunk_values = v.clone()
+    } else if s.dense_stream {
+        s.chunk_values = [32, 64, 128, 256, 512]
+    }
+    s.threads_values = if s.dense_stream { Vec.new() } else { threads_to_search(setup_threads, cores) }
+}
+
+pub fn sc_apply_serve_stream_options(mut s: MnCalibSettings, resident_layers: Option<u64>, weight_stream: Option<str>, engine_ctx: u64) -> () {
+    if resident_layers is .Some(res) {
+        s.dense_stream = true
+        s.resident_layers = .Some(res)
+        s.weight_stream = weight_stream.clone()
+        s.chunk_values = [32, 64, 128, 256, 512]
+        let room = if engine_ctx > s.tg { engine_ctx - s.tg } else { 0 }
+        let pp = if room < 512 { room } else { 512 }
+        s.pp = [if pp > 1 { pp } else { 1 }]
+    }
+}
+
+pub fn sc_knob_values_label(s: MnCalibSettings, spec: MnKnobSpec) -> str {
+    let parts: Vec<str> = Vec.new()
+    if spec.name == "stream_cfg" {
+        for v in spec.values {
+            let idx = if v >= 0.0 { v.to_u64() } else { 0 }
+            if idx < s.stream_configs.len() { parts.push(sc_stream_config_label(s.stream_configs[idx].clone())) }
+        }
+    } else {
+        for v in spec.values { parts.push(mn_fmt_dec(v, 0)) }
+    }
+    mn_join(parts.clone(), ",")
+}
+
+pub fn sc_log_fixed_stream_settings(s: MnCalibSettings) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if sc_dense_stream_active(s.clone()) {
+        if s.resident_layers is .Some(res) { out.push("  resident_layers fixed: ${res}") }
+        if s.stream_configs.len() == 1 { out.push("  stream_cfg fixed: ${sc_stream_config_label(s.stream_configs[0].clone())}") }
+    }
+    out
+}
+
+pub fn sc_stream_preset_keys(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> Vec<(str, str)> {
+    let res = if sc_resolve_resident_layers(s.clone(), knobs.clone()) is .Some(n) { n } else { 0 }
+    let cfg = if sc_resolve_stream_config(s.clone(), knobs.clone()) is .Some(c) { c.clone() } else { sc_cfg_sync() }
+    let chunk = if mn_knobs_i(knobs.clone(), "chunk") is .Some(n) { n } else { 32 }
+    [("resident-layers", "${res}"), ("weight-stream", cfg.mode.clone()), ("chunk", "${chunk}"), ("short", "2")]
+}
+
+pub fn sc_append_stream_bench_args(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    if sc_resolve_resident_layers(s.clone(), knobs.clone()) is .Some(res) {
+        args.push("--resident-layers")
+        args.push("${res}")
+    }
+    if sc_resolve_stream_config(s.clone(), knobs.clone()) is .Some(cfg) {
+        args.push("--weight-stream")
+        args.push(cfg.mode.clone())
+    }
+    args
+}
+
+// set_stream_bench_env as the pairs it would set on the child.
+pub fn sc_stream_bench_env(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> Vec<(str, str)> {
+    if sc_resolve_stream_config(s.clone(), knobs.clone()) is .Some(cfg) {
+        return [("STRATA_WEIGHT_BUFFERS", "${cfg.buffers}"), ("STRATA_WEIGHT_PREFETCH", "${cfg.prefetch}")]
+    }
+    Vec.new()
+}
+
+// prepare_dense_stream_settings' pure head: the validations and the
+// explicit resident-values branches. The backend's async capability
+// and the model's facts arrive supplied; the VRAM-budget derivation of
+// the remaining branch is NOT PORTED (device work) and reported by the
+// .None second element.
+pub fn sc_prepare_validate(s: MnCalibSettings, arch: str, async_supported: bool, buffers_env: Option<str>, prefetch_env: Option<str>, is_moe: bool, n_layer: u64) -> (Vec<ScStreamConfig>, Option<Vec<u64>>) fails { CliError } {
+    if mn_own_arch(arch.clone()) {
+        fail .BadValue { msg: "dense weight streaming calibration is not supported for '${arch}' models" }
+    }
+    if s.device.len() != 1 {
+        fail .BadValue { msg: "dense weight streaming calibration requires a single GPU (--device)" }
+    }
+    if s.aux is .Some(_) {
+        fail .BadValue { msg: "dense weight streaming calibration does not support --mtp-model or --draft-model" }
+    }
+    for a in s.extra { if a == "--arena" {
+        fail .BadValue { msg: "dense weight streaming calibration does not support --arena" }
+    } }
+    let (kk, vv) = effective_kv(s.kv.clone(), sc_extra_flag(s.extra.clone(), "--k"), sc_extra_flag(s.extra.clone(), "--v"))?
+    if !(kk == "f16" && vv == "f16") {
+        fail .BadValue { msg: "dense weight streaming calibration requires f16 K and V caches (--kv f16; got K=${kk}, V=${vv})" }
+    }
+    let pinned: Option<u64> = .None
+    if buffers_env is .Some(raw) {
+        let t = srv_trim(raw.clone())
+        pinned = if mn_parse_usize(t.clone()) is .Some(n) { .Some(n) } else {
+            fail .BadValue { msg: "invalid STRATA_WEIGHT_BUFFERS=${mn_debug_str(raw.clone())} (expected 1 or 2)" }
+        }
+    }
+    if prefetch_env is .Some(raw) {
+        let t = srv_trim(raw.clone())
+        let pv = if mn_parse_usize(t.clone()) is .Some(n) { n } else {
+            fail .BadValue { msg: "invalid STRATA_WEIGHT_PREFETCH=${mn_debug_str(raw.clone())} (expected 0 or 1)" }
+        }
+        if pv > 1 {
+            fail .BadValue { msg: "unsupported STRATA_WEIGHT_PREFETCH=${pv} (expected 0 or 1)" }
+        }
+    }
+    if is_moe {
+        fail .BadValue { msg: "dense weight streaming calibration applies only to dense models (got MoE model)" }
+    }
+    let configs = sc_stream_config_candidates(s.weight_stream.clone(), async_supported, pinned)?
+    if s.resident_layers is .Some(res) {
+        if res > n_layer {
+            fail .BadValue { msg: "--resident-layers ${res} exceeds model layer count ${n_layer}" }
+        }
+        return (configs.clone(), .Some([res]))
+    }
+    if !s.resident_layers_values.is_empty() {
+        for r in s.resident_layers_values {
+            if r > n_layer {
+                fail .BadValue { msg: "--resident-layers-values ${r} exceeds model layer count ${n_layer}" }
+            }
+        }
+        let sorted = sc_sort_u64(s.resident_layers_values.clone())
+        let out: Vec<u64> = Vec.new()
+        for x in sorted {
+            let has = false
+            for y in out { if y == x { has = true } }
+            if !has { out.push(x) }
+        }
+        return (configs.clone(), .Some(out.clone()))
+    }
+    (configs.clone(), .None)
+}
+
+// write_dense_stream_calibration's JSON assembly (the write itself is
+// NOT PORTED): the merged calibration value for the supplied old file.
+pub fn sc_dense_stream_calibration_json(s: MnCalibSettings, result: MnSearchResult, workloads: SrvJson, arch: str, gpu: str, bytes: u64, old: SrvJson) -> SrvJson {
+    let no_cal: SrvJson = .Null
+    let fits_old = if calibration_fits(old.clone(), gpu.clone()) { old.clone() } else { no_cal.clone() }
+    let first = if result.best.measurements.is_empty() {
+        MnMeasurement { prefill_tok_s: 0.0, decode_tok_s: 0.0, drafts_offered: 0, drafts_accepted: 0 }
+    } else { result.best.measurements[0].clone() }
+    let res = if sc_resolve_resident_layers(s.clone(), result.best.knobs.clone()) is .Some(n) { n } else { 0 }
+    let cfg = if sc_resolve_stream_config(s.clone(), result.best.knobs.clone()) is .Some(c) { c.clone() } else { sc_cfg_sync() }
+    let chunk = if mn_knobs_i(result.best.knobs.clone(), "chunk") is .Some(n) { n } else { 32 }
+    let ds: SrvJson = .Obj([])
+    mn_json_set(mut ds, "resident_layers", srv_json_num_u64(res))
+    mn_json_set(mut ds, "weight_stream", .Str(cfg.mode.clone()))
+    mn_json_set(mut ds, "buffers", srv_json_num_u64(cfg.buffers))
+    mn_json_set(mut ds, "chunk", srv_json_num_u64(chunk))
+    mn_json_set(mut ds, "short", srv_json_num_u64(2))
+    mn_json_set(mut ds, "ctx", srv_json_num_u64(s.ctx))
+    let meas: SrvJson = .Obj([])
+    mn_json_set(mut meas, "prefill_tok_s", srv_json_num_f64(round1(first.prefill_tok_s)))
+    mn_json_set(mut meas, "decode_tok_s", srv_json_num_f64(round1(first.decode_tok_s)))
+    mn_json_set(mut ds, "measured", meas.clone())
+    let search: SrvJson = .Obj([])
+    mn_json_set(mut search, "samples_used", srv_json_num_u64(result.samples_used))
+    mn_json_set(mut search, "score", srv_json_num_f64(round1(result.best.score * 1000.0) / 1000.0))
+    mn_json_set(mut search, "stop_reason", .Str(result.stop_reason.clone()))
+    mn_json_set(mut search, "elapsed_ms", srv_json_num_u64(result.elapsed_ms))
+    mn_json_set(mut search, "seed", srv_json_num_u64(result.seed))
+    sc_merge_dense_stream_calibration(fits_old, ds.clone(), search.clone(), workloads.clone(), arch.clone(), gpu.clone(), bytes)
+}
+
+// save_calibration's summary line.
+pub fn sc_save_calibration_line(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> str {
+    let res = if sc_resolve_resident_layers(s.clone(), knobs.clone()) is .Some(n) { n } else { 0 }
+    let cfg = if sc_resolve_stream_config(s.clone(), knobs.clone()) is .Some(c) { c.clone() } else { sc_cfg_sync() }
+    let chunk = if mn_knobs_i(knobs.clone(), "chunk") is .Some(n) { n } else { 32 }
+    "dense stream best: --resident-layers ${res} --weight-stream ${cfg.mode} --chunk ${chunk} --short 2 (buffers=${cfg.buffers})"
+}
+
+priv fn sc_debug_u64s(v: Vec<u64>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for x in v { parts.push("${x}") }
+    "[${mn_join(parts.clone(), ", ")}]"
+}
+
+// log_transfer_stats' line, over supplied stats.
+pub fn sc_log_transfer_stats(st: ScDenseStats) -> str {
+    let caps_kib: Vec<u64> = Vec.new()
+    let ncap = if st.buffers < st.staging_slot_capacities.len() { st.buffers } else { st.staging_slot_capacities.len() }
+    let ci: u64 = 0
+    while ci < ncap { caps_kib.push(st.staging_slot_capacities[ci] >> 10); ci = ci + 1 }
+    let dev = if st.device_op_samples > 0 { ", device_op=${mn_fmt_dec(st.device_op_ns.to_f64() / 1000000.0, 2)} ms" } else { "" }
+    "dense layer H2D (${st.mode}, buffers=${st.buffers}, prefetch=${st.prefetch}): ${st.htod_bytes} B (${mn_fmt_dec(st.htod_bytes.to_f64() / 1048576.0, 2)} MiB) in ${st.htod_transfers} transfers (${st.resident_layers}/${st.total_layers} resident, ${st.staging_total_bytes >> 10} KiB total staging [slots ${sc_debug_u64s(caps_kib.clone())} KiB, max ${st.staging_slot_bytes >> 10} KiB], slots=${sc_debug_u64s(st.slot_transfers.clone())}, host_syncs=${st.per_layer_host_syncs}, gpu_waits=ready:${st.ready_waits}/consumed:${st.consumed_waits}, overlap_opportunities=${st.overlap_opportunities}, ping_pong=${st.ping_pong_switches}, submit=${mn_fmt_dec(st.transfer_submit_ns.to_f64() / 1000000.0, 2)} ms, sync_wait=${mn_fmt_dec(st.sync_wait_ns.to_f64() / 1000000.0, 2)} ms, compute_dispatch=${mn_fmt_dec(st.layer_compute_dispatch_ns.to_f64() / 1000000.0, 2)} ms, op_wall=${mn_fmt_dec(st.op_wall_ns.to_f64() / 1000000.0, 2)} ms${dev})"
+}
+
+// log_streaming_model's line, over supplied stats (or the fallback form
+// when the model reports none).
+pub fn sc_log_streaming_model(stats: Option<ScDenseStats>, resident_layers: Option<u64>, n_layer: u64, cfg: Option<ScStreamConfig>, capability: str) -> Option<str> {
+    if stats is .Some(st) {
+        let mibs: Vec<str> = Vec.new()
+        let ncap = if st.buffers < st.staging_slot_capacities.len() { st.buffers } else { st.staging_slot_capacities.len() }
+        let ci: u64 = 0
+        while ci < ncap { mibs.push(mn_fmt_dec(st.staging_slot_capacities[ci].to_f64() / 1048576.0, 2)); ci = ci + 1 }
+        return .Some("dense streaming: ${st.resident_layers}/${st.total_layers} layers resident (--resident-layers ${st.resident_layers}, --weight-stream ${st.mode}, buffers=${st.buffers}, prefetch=${st.prefetch}, capability=${st.capability}, copy_queue_overlap=${st.copy_queue_overlap}, staging=${mn_fmt_dec(st.staging_total_bytes.to_f64() / 1048576.0, 2)} MiB [slots ${mn_join(mibs.clone(), " + ")} MiB, max ${mn_fmt_dec(st.staging_slot_bytes.to_f64() / 1048576.0, 2)} MiB], host_slab=${mn_fmt_dec(st.host_slab_bytes.to_f64() / 1048576.0, 2)} MiB, host_pinned=${st.host_pinned} [${mn_fmt_dec(st.pinned_host_bytes.to_f64() / 1048576.0, 2)} MiB])")
+    }
+    if resident_layers is .Some(res) {
+        let c = if cfg is .Some(x) { x.clone() } else { sc_cfg_sync() }
+        return .Some("dense streaming: ${res}/${n_layer} layers resident (--resident-layers ${res}, --weight-stream ${c.mode}, buffers=${c.buffers}, prefetch=${c.prefetch}, capability=${capability}, 0 streamed layers)")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the portable assertions of src/stream_cli.rs's tests, verbatim
+// in substance. The clap-entry tests (runner backend selection, resident
+// flag parsing, calibrate flag parsing) and the device-opening parts of
+// weight_stream_flag_env_and_bench_json stay Rust-side.
+
+priv fn sc_json(text: str) -> SrvJson {
+    if srv_json_try_parse(text.clone()) is .Some(v) { return v.clone() }
+    .Null
+}
+
+priv fn sc_digest(c: Option<ScStreamConfig>) -> str {
+    if c is .Some(x) { "${x.mode}/${x.buffers}/${x.prefetch}" } else { "none" }
+}
+
+test "stream config with matrix" {
+    let null_cal: SrvJson = .Null
+    // --weight-stream without --resident-layers is an error.
+    let e0 = try {
+        sc_stream_config_with(.None, .Some("async"), null_cal.clone(), "dedicated_copy_queue", .None, .None)?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e0 == "--weight-stream requires --resident-layers N"
+    // No resident layers: no config, even with an invalid env.
+    assert sc_digest(sc_stream_config_with(.None, .None, null_cal.clone(), "dedicated_copy_queue", .Some("9"), .Some("9"))?) == "none"
+    // Omitted mode: the capability decides.
+    assert sc_digest(sc_stream_config_with(.Some(4), .None, null_cal.clone(), "dedicated_copy_queue", .None, .None)?) == "async/1/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .None, null_cal.clone(), "single_queue_gpu_async", .None, .None)?) == "async/1/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .None, null_cal.clone(), "unsupported", .None, .None)?) == "sync/1/0"
+    // The buffers env promotes the default async config.
+    assert sc_digest(sc_stream_config_with(.Some(4), .None, null_cal.clone(), "dedicated_copy_queue", .Some("2"), .None)?) == "async/2/0"
+    // A sync engine honours (1, 0) and rejects the async-only pairs.
+    assert sc_digest(sc_stream_config_with(.Some(4), .Some("sync"), null_cal.clone(), "dedicated_copy_queue", .Some("1"), .Some("0"))?) == "sync/1/0"
+    let e1 = try {
+        sc_stream_config_with(.Some(4), .Some("sync"), null_cal.clone(), "dedicated_copy_queue", .Some("2"), .Some("0"))?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert mn_contains(e1.clone(), "STRATA_WEIGHT_BUFFERS=1")
+    let e2 = try {
+        sc_stream_config_with(.Some(4), .Some("sync"), null_cal.clone(), "dedicated_copy_queue", .Some("1"), .Some("1"))?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert mn_contains(e2.clone(), "requires STRATA_WEIGHT_PREFETCH=0")
+    // An async engine: defaults and the env matrix.
+    assert sc_digest(sc_stream_config_with(.Some(4), .Some("async"), null_cal.clone(), "unsupported", .None, .None)?) == "async/2/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .Some("async"), null_cal.clone(), "unsupported", .Some("1"), .Some("0"))?) == "async/1/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .Some("async"), null_cal.clone(), "unsupported", .Some("2"), .Some("0"))?) == "async/2/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .Some("async"), null_cal.clone(), "unsupported", .Some("2"), .Some("1"))?) == "async/2/1"
+    let e3 = try {
+        sc_stream_config_with(.Some(4), .Some("async"), null_cal.clone(), "unsupported", .Some("0"), .Some("0"))?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert mn_contains(e3.clone(), "STRATA_WEIGHT_BUFFERS=0")
+    let e4 = try {
+        sc_stream_config_with(.Some(4), .Some("async"), null_cal.clone(), "unsupported", .Some("1"), .Some("1"))?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert mn_contains(e4.clone(), "requires STRATA_WEIGHT_BUFFERS=2")
+    // The flag parser trims and lowercases; junk names the value.
+    assert parse_weight_stream_arg(" ASYNC ")? == "async"
+    let e5 = try {
+        parse_weight_stream_arg("fast")?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e5 == "unsupported --weight-stream \"fast\" (expected sync or async)"
+    // Candidates and the resident grid.
+    let c1 = sc_stream_config_candidates(.None, false, .None)?
+    assert c1.len() == 1 && sc_cfg_eq(c1[0].clone(), sc_cfg_sync())
+    let e6 = try {
+        sc_stream_config_candidates(.Some("async"), false, .None)?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e6 == "--weight-stream async is not supported on this backend/device"
+    let c2 = sc_stream_config_candidates(.None, true, .Some(2))?
+    assert c2.len() == 1 && sc_cfg_eq(c2[0].clone(), sc_cfg_async_double())
+    let g = sc_resident_layer_grid(12, 12, .Some(6))
+    assert g == [0, 3, 6, 9, 12]
+    let g2 = sc_resident_layer_grid(2, 2, .None)
+    assert g2 == [0, 1, 2]
+}
+
+test "stream cache ram cap and margins" {
+    let mib = 1048576
+    assert sc_stream_cache_ram_with_cap(512, 900 * mib, 700 * mib)? == 200
+    assert sc_stream_cache_ram_with_cap(128, 900 * mib, 700 * mib)? == 128
+    assert sc_stream_cache_ram_with_cap(512, 700 * mib, 700 * mib)? == 0
+    let e0 = try {
+        sc_stream_cache_ram_with_cap(0, 700 * mib - 1, 700 * mib)?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert mn_contains(e0.clone(), "RAM cap")
+    // dense_stream_margin_defaults_only_when_omitted.
+    let s0 = mn_calib_settings_new("m.gguf")
+    assert sc_stream_margin_mb(s0.clone())? == 512
+    let s1 = mn_calib_settings_new("m.gguf")
+    s1.vram_margin = ["0"]
+    assert sc_stream_margin_mb(s1.clone())? == 0
+    let s2 = mn_calib_settings_new("m.gguf")
+    s2.vram_margin = ["0:400"]
+    s2.device = [0]
+    assert sc_stream_margin_mb(s2.clone())? == 400
+    let s3 = mn_calib_settings_new("m.gguf")
+    s3.vram_margin = ["1:400"]
+    s3.device = [0]
+    let e1 = try {
+        sc_stream_margin_mb(s3.clone())?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert mn_contains(e1.clone(), "GPU 1 is not in --device")
+}
+
+test "stream dense space baseline and bench args" {
+    let s = mn_calib_settings_new("m.gguf")
+    s.dense_stream = true
+    s.ctx = 256
+    s.pp = [128]
+    s.tg = 64
+    s.extra = ["--ple-rows", "disk"]
+    s.chunk_values = [32, 64, 128, 256, 512]
+    s.resident_layers_values = [0, 6, 12]
+    s.stream_configs = [sc_cfg_sync(), sc_cfg_async_single(), sc_cfg_async_double()]
+    let space = build_space("llama", s.clone(), false)
+    assert space.len() == 3
+    assert space[0].name == "chunk" && space[1].name == "resident_layers" && space[2].name == "stream_cfg"
+    assert space[0].values == [32.0, 64.0, 128.0]
+    assert space[0].reload == false && space[1].reload == true && space[2].reload == true
+    let base = sc_pick_baseline_knobs(space.clone(), "llama", s.clone())
+    assert mn_knobs_i(base.clone(), "chunk") == .Some(32)
+    assert mn_knobs_i(base.clone(), "resident_layers") == .Some(12)
+    assert mn_knobs_i(base.clone(), "stream_cfg") == .Some(0)
+    let cand: Vec<(str, f64)> = [("chunk", 64.0), ("resident_layers", 6.0), ("stream_cfg", 2.0)]
+    let args = sc_append_stream_bench_args(s.clone(), cand.clone())
+    assert args == ["--resident-layers", "6", "--weight-stream", "async"]
+    let cfg = sc_resolve_stream_config(s.clone(), cand.clone())
+    assert cfg is .Some(c) && sc_cfg_eq(c.clone(), sc_cfg_async_double())
+    let env = sc_stream_bench_env(s.clone(), cand.clone())
+    assert env == [("STRATA_WEIGHT_BUFFERS", "2"), ("STRATA_WEIGHT_PREFETCH", "0")]
+    let keys = sc_stream_preset_keys(s.clone(), cand.clone())
+    assert keys == [("resident-layers", "6"), ("weight-stream", "async"), ("chunk", "64"), ("short", "2")]
+}
+
+test "stream calibration merge and serve forwarding" {
+    let old = sc_json("{\"model\":\"m.gguf\",\"arch\":\"llama\",\"gpu\":\"g\",\"bytes\":1,\"knobs\":{\"chunk\":4096,\"mtp\":2},\"spec\":{\"a\":1}}")
+    let ds: SrvJson = .Obj([])
+    mn_json_set(mut ds, "resident_layers", srv_json_num_u64(6))
+    let search: SrvJson = .Obj([])
+    let merged = sc_merge_dense_stream_calibration(old.clone(), ds.clone(), search.clone(), .Obj([]), "llama", "g", 1)
+    assert srv_json_as_u64(srv_json_get(srv_json_get(merged.clone(), "knobs"), "chunk")) == .Some(4096)
+    assert srv_json_as_u64(srv_json_get(srv_json_get(merged.clone(), "knobs"), "mtp")) == .Some(2)
+    assert mn_contains(srv_json_dump(merged.clone()), "\"spec\"")
+    assert srv_json_as_u64(srv_json_get(srv_json_get(merged.clone(), "dense_stream"), "resident_layers")) == .Some(6)
+    // The merged calibration drives the resolved config.
+    let cal2 = sc_json("{\"dense_stream\":{\"weight_stream\":\"async\",\"buffers\":2}}")
+    assert sc_digest(sc_stream_config_with(.Some(4), .None, cal2.clone(), "unsupported", .None, .None)?) == "async/2/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .None, cal2.clone(), "unsupported", .Some("1"), .None)?) == "async/1/0"
+    assert sc_digest(sc_stream_config_with(.Some(4), .Some("sync"), cal2.clone(), "unsupported", .None, .None)?) == "sync/1/0"
+    // serve_calib_settings_forwards_dense_stream_options.
+    let sv = serve_calib_settings("m.gguf", .None, 256, "f16", Vec.new(), .None, [0], Vec.new(), .Some(12), .Some("async"))
+    assert sc_dense_stream_active(sv.clone()) == true
+    assert sv.resident_layers == .Some(12)
+    assert sv.weight_stream == .Some("async")
+    assert sv.chunk_values == [32, 64, 128, 256, 512]
+    assert sv.pp == [192]
+}
+
+test "stream validate cli and model" {
+    let base = ScEngineStreamView {
+        weight_stream: .None, resident_layers: .Some(4), gpu: true,
+        rpc: Vec.new(), split: .None, device: [0], parallel: 1, arena: false,
+        chunk: .Some(.Fixed(512)), lora: Vec.new(), draft_model: .None,
+        mtp_model: .None, mtp: .Some(0), spec_type: "none",
+        prompt_cache: .None, kv: "f16", k: .None, v: .None,
+    }
+    sc_validate_streaming_cli(base.clone(), .None, .None)?
+    let no_gpu = base.clone()
+    no_gpu.gpu = false
+    let e0 = try {
+        sc_validate_streaming_cli(no_gpu.clone(), .None, .None)?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e0 == "--resident-layers 4 requires --gpu (no CPU execution of streamed dense layers)"
+    let dync = base.clone()
+    dync.chunk = .Some(.Dynamic)
+    let e1 = try {
+        sc_validate_streaming_cli(dync.clone(), .None, .None)?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e1 == "--resident-layers requires a fixed --chunk, not dynamic"
+    let bad_kv = base.clone()
+    bad_kv.k = .Some("f16")
+    bad_kv.v = .Some("q8")
+    let e2 = try {
+        sc_validate_streaming_cli(bad_kv.clone(), .None, .None)?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e2 == "--resident-layers requires matching f16 K and V caches, or matching q8, q4, or q2 K and V for MoE (got K=f16, V=q8)"
+    // Model-side: quantized KV on a dense model, and an own arch.
+    let e3 = try {
+        sc_validate_streaming_model(.Some(4), "q8", .None, .None, false, .Some("llama"))?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e3 == "--resident-layers with --kv q8 currently supports MoE models in the main engine only"
+    let e4 = try {
+        sc_validate_streaming_model(.Some(4), "f16", .None, .None, false, .Some("gemma4"))?
+        "ok"
+    } catch {
+        CliError.BadValue { msg } => msg,
+        CliError.NotPorted { what } => what,
+    }
+    assert e4 == "--resident-layers 4 is not supported for 'gemma4' models"
+    // apply_stream_calibration: file values, then the short default rule.
+    let cal = sc_json("{\"dense_stream\":{\"chunk\":2048,\"short\":4}}")
+    let a1 = sc_apply_stream_calibration(.None, .None, .Some(4), cal.clone(), 12)
+    let a1v = if a1 is .Some(x) { x.clone() } else { ScStreamCal { chunk: .Fixed(0), chunk_given: false, short_given: false, short_val: 0 } }
+    assert a1v.chunk == .Fixed(2048) && a1v.chunk_given && a1v.short_given && a1v.short_val == 4
+    let null_cal: SrvJson = .Null
+    let a2 = sc_apply_stream_calibration(.None, .None, .Some(4), null_cal.clone(), 12)
+    let a2v = if a2 is .Some(x) { x.clone() } else { ScStreamCal { chunk: .Fixed(0), chunk_given: false, short_given: false, short_val: 0 } }
+    assert a2v.chunk == .Fixed(4096) && !a2v.chunk_given && a2v.short_val == 2
+    let a3 = sc_apply_stream_calibration(.None, .None, .Some(12), null_cal.clone(), 12)
+    let a3v = if a3 is .Some(x) { x.clone() } else { ScStreamCal { chunk: .Fixed(0), chunk_given: false, short_given: false, short_val: 0 } }
+    assert a3v.short_val == 32
+    assert sc_apply_stream_calibration(.None, .None, .None, null_cal.clone(), 12) is .None
+}
+
+test "stream bench json fields" {
+    let st = sc_dense_stats_default(4, 12, sc_cfg_async_double_prefetch(), "dedicated_copy_queue")
+    st.copy_queue_overlap = true
+    st.staging_slot_capacities = [62555136, 41943040]
+    st.slot_transfers = [20, 20]
+    let j = dense_stream_bench_json(.Some(st.clone()), 4, 12, sc_cfg_async_double_prefetch(), "dedicated_copy_queue")
+    let txt = srv_json_dump(j.clone())
+    assert mn_contains(txt.clone(), "\"async_capability\": \"dedicated_copy_queue\"")
+    assert mn_contains(txt.clone(), "\"staging_slot_capacities\": [62555136, 41943040]")
+    assert mn_contains(txt.clone(), "\"slot_transfers\": [20, 20]")
+    assert mn_contains(txt.clone(), "\"device_op_ms\": null")
+    assert mn_contains(txt.clone(), "\"copy_queue_overlap\": true")
+    let j2 = dense_stream_bench_json(.None, 4, 12, sc_cfg_async_double_prefetch(), "dedicated_copy_queue")
+    assert srv_json_get(j2.clone(), "measured_rss_bytes") is .Null
+}

@@ -1160,7 +1160,7 @@ pub fn vram_short(err_text: str) -> bool {
     false
 }
 
-priv fn mn_contains(s: str, pat: str) -> bool {
+pub fn mn_contains(s: str, pat: str) -> bool {
     let sb = std.bytes.of_str(s.clone())
     let pb = std.bytes.of_str(pat.clone())
     if pb.len() == 0 { return true }
@@ -2712,6 +2712,7 @@ pub struct MnCalibSettings {
     pub resident_layers: Option<u64>,
     pub resident_layers_values: Vec<u64>,
     pub weight_stream: Option<str>,
+    pub stream_configs: Vec<ScStreamConfig>,
 }
 
 pub fn mn_calib_settings_new(model: str) -> MnCalibSettings {
@@ -2723,11 +2724,12 @@ pub fn mn_calib_settings_new(model: str) -> MnCalibSettings {
         out: .None, spec_types: Vec.new(), draft_max: Vec.new(), ngram_n: Vec.new(),
         mtp_values: Vec.new(), threads_values: Vec.new(), dense_stream: false,
         resident_layers: .None, resident_layers_values: Vec.new(), weight_stream: .None,
+        stream_configs: Vec.new(),
     }
 }
 
 pub fn mn_dense_stream_active(s: MnCalibSettings) -> bool {
-    s.dense_stream
+    sc_dense_stream_active(s.clone())
 }
 
 // --- The calibration search helpers (src/main.rs, with calibrate.rs's
@@ -3033,7 +3035,10 @@ pub fn build_space(arch: str, s: MnCalibSettings, has_mtp: bool) -> Vec<MnKnobSp
     if chunk_candidates(arch.clone(), s.clone()) is .Some((chunks, _notes)) {
         space.push(MnKnobSpec { name: "chunk", values: chunks.clone(), reload: false })
     }
-    if mn_dense_stream_active(s.clone()) { return space }
+    if mn_dense_stream_active(s.clone()) {
+        for spec in sc_add_search_knobs(s.clone()) { space.push(spec.clone()) }
+        return space
+    }
     if !own {
         let mtp: Vec<f64> = if has_mtp { [0.0, 1.0, 2.0, 4.0] } else { [0.0] }
         let short: Vec<f64> = Vec.new()
@@ -3184,7 +3189,7 @@ pub fn calib_backend_name(s: MnCalibSettings, measured: str) -> str {
 // The stream_cli-owned append_stream_bench_args contributes nothing
 // here; the stream_cli pass owns it (dense-stream bench arguments).
 pub fn mn_append_stream_bench_args(s: MnCalibSettings, knobs: Vec<(str, f64)>) -> Vec<str> {
-    []
+    sc_append_stream_bench_args(s.clone(), knobs.clone())
 }
 
 // Build the `bench` child-process argument vector for one calibration
@@ -3536,7 +3541,7 @@ pub fn mn_engine_calib_setup(k: Option<str>, v: Option<str>, kv_host: Option<str
 // serve_calib_settings over the engine's resolved values (extra is
 // calib_setup().args(); apply_serve_stream_options is stream_cli's and
 // is applied in that pass).
-pub fn serve_calib_settings(model: str, aux: Option<(str, str)>, ctx: u64, kv: str, extra: Vec<str>, backend: Option<str>, device: Vec<u64>, margins_mb: Vec<u64>) -> MnCalibSettings {
+pub fn serve_calib_settings(model: str, aux: Option<(str, str)>, ctx: u64, kv: str, extra: Vec<str>, backend: Option<str>, device: Vec<u64>, margins_mb: Vec<u64>, resident_layers: Option<u64>, weight_stream: Option<str>) -> MnCalibSettings {
     let s = mn_calib_settings_new(model.clone())
     s.aux = aux.clone()
     s.ctx = ctx
@@ -3549,6 +3554,7 @@ pub fn serve_calib_settings(model: str, aux: Option<(str, str)>, ctx: u64, kv: s
     s.vram_margin = vm.clone()
     s.samples = 12
     s.pp = [512]
+    sc_apply_serve_stream_options(mut s, resident_layers, weight_stream.clone(), ctx)
     s
 }
 
@@ -4233,9 +4239,7 @@ pub fn engine_with(mut e: MnEngineView, v: SrvJson) -> () fails { CliError } {
         let s = if srv_json_as_str(srv_json_get(v.clone(), "weight_stream")) is .Some(x) { x.clone() } else {
             fail .BadValue { msg: "weight_stream must be \"sync\" or \"async\"" }
         }
-        let mode = if mn_weight_stream_parse(s.clone()) is .Some(m) { m.clone() } else {
-            fail .BadValue { msg: "weight_stream must be \"sync\" or \"async\"" }
-        }
+        let mode = sc_weight_stream_parse(s.clone())?
         e.weight_stream = .Some(mode.clone())
     }
     let device_given = !mn_json_is_null(srv_json_get(v.clone(), "device"))
