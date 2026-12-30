@@ -1,0 +1,887 @@
+// EmeraldStrata — emerald/src/hip_caps.emerald
+//
+// Emerald (Blood-syntax) port of the PURE capability/feature
+// surface of upstream RustingStrata src/hip/mod.rs (3,947
+// lines) and src/hip/ffi.rs (563 lines), v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0.
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 10): from the HIP entry module and its
+// FFI module, ONLY the pure capability/feature surface is
+// ported — predicates over supplied device properties, the
+// gfx-target parsing/comparison rules, the version/constant
+// tables as data, and the pure launch-geometry arithmetic,
+// following the cuda_caps / vulkan_caps pattern:
+//   - Launch geometry (mod.rs): hip_cfg / HipLaunchConfig
+//     (188-207), hip_grid (1017), hip_gemv_cols +
+//     hip_gemv_cols_error (780-787; the name from cu_kname),
+//     hip_rpw_dense (789-794), hip_rpw_on + hip_rpw_from +
+//     hip_gemv_block + hip_gemv_block_from (804-816, with
+//     cuda's rpw_from/gemv_block_from at src/cuda/mod.rs
+//     419-433; the STRATA_RPW* / STRATA_GEMV_BLOCK* env values
+//     arrive as parameters), hip_xq_smem (818-820),
+//     hip_gemv_cfg (822-831), hip_copy_queue_enabled (26-28,
+//     oracle test ported), hip_turbo (264-266),
+//     hip_check_floor_checked (273-281: the gate half; the
+//     margin half is backend.emerald's check_margin).
+//   - MoE grouped-GEMM sizing (mod.rs 358-385): the two
+//     moe_sizes tables verbatim and the moe_plan cost DP
+//     (seeded plan [0] / cost [0.0], MOE_ITEM_US 10.0).
+//     moe_idx's slot geometry is data (339-357).
+//   - Device-derivation predicates of Gpu::new (mod.rs
+//     521-640), over supplied attribute/env values: the wave32
+//     rule (542), the RDNA per-MP factor and CU count with its
+//     64 fallback (545-553), the shared-memory opt-in fallback
+//     (562-568), hip_wmma (578 / 834-836), the combined KV
+//     mode (the Gpu literal: k when k == v, else 10),
+//     mla/idx/gather WMMA gates (624-625), the dp4a gate
+//     (626-627), the hipBLAS default (632-634), and the Q6_K
+//     repack geometry (644-658, device launch declared).
+//   - Arch predicates (mod.rs): hip_dp4a_arch (1291-1294),
+//     hip_wmma_arch (1297-1300, the 9-arch table),
+//     hip_wmma_on (1066-1070), hip_mmq_on (838-840, with the
+//     CUDA mmq result supplied), hip_int8_gemm (Backend impl
+//     1723), hip_attn_prefill_smem (1209-1217, over
+//     cu_attn_prefill_smem_bk), hip_cache_is_elf (1219-1233,
+//     the cache-file ELF check), RecentFrees' window rule
+//     (1174-1190, times supplied in milliseconds).
+//   - Attention kernel picks (mod.rs 1023-1040):
+//     hip_ink_attn_pick (cuda's ink_attn_pick, src/cuda/mod.rs
+//     1558-1565), hip_ink_attn_kernel with the g3 override,
+//     hip_ink_attn_merge_kernel, and hip_ink_flags_from
+//     (1043-1053 over cuda's InkFlags::from_parts,
+//     src/cuda/mod.rs 66-80; the STRATA_DS_ATTN_TC env value
+//     from_parts reads itself arrives as a parameter).
+//   - The kernel-name table (mod.rs 1281-1289):
+//     hip_kernel_names builds on cu_kernel_names_with
+//     (false, true, true) — the oracle's kernel_names_with
+//     (false, true) under the crate's default cvec feature —
+//     plus the 2 HIP-only names, the 3 WMMA repack names and
+//     the 24-name HIP extension list, verbatim.
+//   - ffi.rs as data: the HIP/HIPRTC/BLAS constant tables
+//     (19-52, 120-128), PROP_BUF (44), CODEGEN_OPTS (52),
+//     the per-OS library name lists (114-118), and
+//     hip_find_gfx (56-67, oracle test ported; the oracle's
+//     from_utf8(...).ok() is std.text.from_utf8_lossy here —
+//     identical on the ASCII-alphanumeric runs find_gfx
+//     accepts, the only strings it can return).
+//   - Module constants (mod.rs 30, 1137-1167) as data.
+//
+// NOT PORTED (declared, never faked): all HIP driver FFI —
+// the ffi.rs Hip/Rtc/Blas loaders and every function-pointer
+// call (hipInit, device/attribute queries, stream/event/
+// module management, memcpy, launches, graphs, hipBLAS),
+// hiprtc kernel compilation and the kernels.cu source
+// assembly (mod.rs 209-255), compile_cached's file IO (its
+// ELF predicate is ported), drm_free's sysfs walk (1250-1279),
+// cache_key (257-262: std DefaultHasher/SipHash has no Blood
+// equivalent), the Gpu struct and its whole Backend
+// implementation (device operations), PinnedHost/Staging/
+// Event RAII, and every env-var read itself (values arrive
+// as parameters). No GPU exists on the build host; no device
+// execution is claimed. The oracle's device-bound hip tests
+// (add_kernel_round_trips and the rest of the Gpu::new tests)
+// stay unported with that half; the host-runnable pure tests
+// (copy_queue_enabled, rpw_dense/rpw_on, find_gfx) are
+// ported below.
+
+namespace emeraldstrata
+
+// ---- Module constants (mod.rs 30, 1137-1167; ffi.rs 44).
+
+pub const HIP_COPY_MARKS: u64 = 64
+pub const HIP_MARKS: u64 = 64
+pub const HIP_GRAPHS_MAX: u64 = 32
+pub const HIP_RING: u64 = 67108864
+pub const HIP_RING_MIN: u64 = 262144
+pub const HIP_ATT_QB: u64 = 1024
+pub const HIP_ATT_S_BYTES: u64 = 805306368
+pub const HIP_ATT_DENSE_MAX: u64 = 1099511627776
+pub const HIP_BLAS_W_BYTES: u64 = 402653184
+pub const HIP_MOE_BATCH: u64 = 32
+pub const HIP_MOE_C_BYTES: u64 = 67108864
+pub const HIP_MOE_ITEMS_MAX: u64 = 2048
+pub const HIP_MOE_ITEM_US: f32 = 10.0
+pub const HIP_DENSE_MIN: u64 = 512
+pub const HIP_QSEL_G: u64 = 256
+pub const HIP_QSEL_ROW: u64 = 6656
+pub const HIP_QSEL_ROWS: u64 = 8
+pub const HIP_QSA_PAR_DEFAULT: u64 = 1
+pub const HIP_RECENT_FREES_MIN: u64 = 1048576
+pub const HIP_RECENT_FREES_WINDOW_MS: u64 = 1000
+pub const HIP_PROP_BUF: u64 = 16384
+pub const HIP_MOE_IDX_WORDS: u64 = 6144
+pub const HIP_MOE_IDX_SLOTS: u64 = 128
+
+// ---- ffi.rs constant tables (19-52, 120-128).
+
+pub const HIP_SUCCESS: i32 = 0
+pub const HIP_MEMCPY_H2D: i32 = 1
+pub const HIP_MEMCPY_D2H: i32 = 2
+pub const HIP_MEMCPY_D2D: i32 = 3
+pub const HIP_HOST_MALLOC_PORTABLE: u32 = 1
+pub const HIP_HOST_MALLOC_MAPPED: u32 = 2
+pub const HIP_HOST_MALLOC_NONCOHERENT: u32 = 2147483648
+pub const HIP_HOST_REGISTER_PORTABLE: u32 = 1
+pub const HIP_HOST_REGISTER_READ_ONLY: u32 = 8
+pub const HIP_EVENT_DISABLE_TIMING: u32 = 2
+pub const HIP_STREAM_NON_BLOCKING: u32 = 1
+pub const HIP_CAPTURE_MODE_THREAD_LOCAL: i32 = 1
+pub const HIP_ATTR_MAX_DYNAMIC_SHARED: i32 = 8
+pub const HIP_ATTR_SHARED_PER_BLOCK_OPTIN: i32 = 75
+pub const HIP_ATTR_SHARED_PER_BLOCK: i32 = 74
+pub const HIP_ATTR_WARP_SIZE: i32 = 87
+pub const HIP_ATTR_MULTIPROCESSOR_COUNT: i32 = 63
+pub const HIP_BLAS_OP_N: i32 = 111
+pub const HIP_BLAS_OP_T: i32 = 112
+pub const HIP_BLAS_R_16F: i32 = 150
+pub const HIP_BLAS_R_32F: i32 = 151
+pub const HIP_BLAS_COMPUTE_32F: i32 = 151
+pub const HIP_BLAS_GEMM_DEFAULT: i32 = 160
+pub const HIP_BLAS_V2_R_16F: i32 = 2
+pub const HIP_BLAS_V2_R_32F: i32 = 0
+pub const HIP_BLAS_V2_COMPUTE_32F: i32 = 2
+
+/// The hiprtc code-generation options (ffi.rs CODEGEN_OPTS).
+pub fn hip_codegen_opts() -> Vec<str> { ["-O3", "--std=c++17", "-ffp-contract=on"] }
+
+/// The HIP runtime library names per OS (ffi.rs HIP_NAMES).
+pub fn hip_lib_names(windows: bool) -> Vec<str> {
+    if windows { return ["amdhip64_7.dll", "amdhip64_6.dll"] }
+    ["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"]
+}
+
+/// The hiprtc library names per OS (ffi.rs HIPRTC_NAMES).
+pub fn hip_hiprtc_names(windows: bool) -> Vec<str> {
+    if windows {
+        return ["hiprtc0702.dll", "hiprtc0701.dll", "hiprtc0700.dll", "hiprtc0605.dll", "hiprtc0604.dll", "hiprtc0603.dll", "hiprtc0602.dll", "hiprtc0601.dll"]
+    }
+    ["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"]
+}
+
+// ---- Launch geometry (mod.rs 188-207, 780-831, 1017).
+
+/// One launch: grid and block dimensions and the dynamic
+/// shared memory the kernel asks for (the oracle's
+/// LaunchConfig, fields flattened from its tuples).
+pub struct HipLaunchConfig {
+    pub grid_x: u32,
+    pub grid_y: u32,
+    pub grid_z: u32,
+    pub block_x: u32,
+    pub block_y: u32,
+    pub block_z: u32,
+    pub smem: u32,
+}
+
+/// The oracle's cfg(): a 2-D grid and a 1-D block.
+pub fn hip_cfg(gx: u32, gy: u32, block: u32, smem: u32) -> HipLaunchConfig {
+    HipLaunchConfig { grid_x: gx, grid_y: gy, grid_z: 1, block_x: block, block_y: 1, block_z: 1, smem: smem }
+}
+
+/// The simple 1-D grid over n items (mod.rs 1017).
+pub fn hip_grid(n: u64) -> HipLaunchConfig {
+    hip_cfg(((n + 255) / 256).to_u32(), 1, 256, 0)
+}
+
+priv fn hip_trim(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n {
+        let c = s[a..a + 1]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" { a = a + 1 } else { break }
+    }
+    let b = n
+    while b > a {
+        let c = s[b - 1..b]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" { b = b - 1 } else { break }
+    }
+    s[a..b]
+}
+
+/// cuda's rpw_from (src/cuda/mod.rs 419-425): the family
+/// override first, then the global value, then the default;
+/// only 1..=64 is accepted.
+pub fn hip_rpw_from(global: Option<str>, family: Option<str>, default: u64) -> u64 {
+    match family {
+        .Some(s) => {
+            match cu_parse_usize(hip_trim(s)) {
+                .Some(v) => if v >= 1 && v <= 64 { return v },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match global {
+        .Some(s) => {
+            match cu_parse_usize(hip_trim(s)) {
+                .Some(v) => if v >= 1 && v <= 64 { return v },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    default
+}
+
+/// cuda's gemv_block_from (src/cuda/mod.rs 428-433): only
+/// 128 / 256 / 512 are accepted, 256 the default.
+pub fn hip_gemv_block_from(global: Option<str>, family: Option<str>) -> u32 {
+    match family {
+        .Some(s) => {
+            match cu_parse_usize(hip_trim(s)) {
+                .Some(v) => if v == 128 || v == 256 || v == 512 { return v.to_u32() },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match global {
+        .Some(s) => {
+            match cu_parse_usize(hip_trim(s)) {
+                .Some(v) => if v == 128 || v == 256 || v == 512 { return v.to_u32() },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    256
+}
+
+/// Rows per warp for a dense launch: about 2 blocks per CU
+/// (mod.rs 789-794).
+pub fn hip_rpw_dense(rows: u64, warps_per_block: u64, n_cu: u64) -> u64 {
+    let cu = if n_cu > 1 { n_cu } else { 1 }
+    let per_block = warps_per_block * 2 * cu
+    let pb = if per_block > 1 { per_block } else { 1 }
+    let q = rows / pb
+    if q == 0 { return 1 }
+    let p: u64 = 1
+    while p * 2 <= q && p < 16 { p = p * 2 }
+    p
+}
+
+/// Threads per block of the integer GEMV (mod.rs 812-816);
+/// the family variable is STRATA_GEMV_BLOCK_MOE for k > 1
+/// and STRATA_GEMV_BLOCK_DENSE otherwise (supplied).
+pub fn hip_gemv_block(k: u64, global: Option<str>, family: Option<str>) -> u32 {
+    hip_gemv_block_from(global, family)
+}
+
+/// rpw for a card of n_cu CUs (mod.rs 804-810); the family
+/// variable is STRATA_RPW_MOE for k > 1, STRATA_RPW_DENSE
+/// otherwise (supplied), STRATA_RPW the global one.
+pub fn hip_rpw_on(rows: u64, cols: u64, k: u64, n_cu: u64, global: Option<str>, family: Option<str>, block_global: Option<str>, block_family: Option<str>) -> u64 {
+    let wpb = (hip_gemv_block(k, block_global, block_family) / 32).to_u64()
+    let d = if k > 1 && cols <= 512 { 2 } else { hip_rpw_dense(rows * k, wpb, n_cu) }
+    hip_rpw_from(global, family, d)
+}
+
+/// The GEMV column count and kernel name (mod.rs 780-787):
+/// None where the oracle errors (see hip_gemv_cols_error).
+pub fn hip_gemv_cols(prefix: str, ty: GgmlType, cols: u64) -> Option<(i32, str)> {
+    let b = ggml_block_elems(ty)
+    let bb = if b > 32 { b } else { 32 }
+    if cols % bb != 0 { return .None }
+    let suffix = if cols % 256 != 0 { "_p" } else { "" }
+    let name = cu_kname(prefix, ty)
+    name.push(suffix)
+    .Some((cols.to_i32(), name))
+}
+
+/// The oracle's gemv_cols error message for the failing case.
+pub fn hip_gemv_cols_error(prefix: str, ty: GgmlType, cols: u64) -> str {
+    let b = ggml_block_elems(ty)
+    let bb = if b > 32 { b } else { 32 }
+    "${ggml_name(ty)} tensor with ${std.text.show(cols)} columns: GEMV needs a multiple of ${std.text.show(bb)}"
+}
+
+/// The quantized-input shared memory of a GEMV (mod.rs
+/// 818-820): none for float types.
+pub fn hip_xq_smem(is_float: bool, cols: u64) -> u32 {
+    if is_float { return 0 }
+    (cols + cols / 8).to_u32()
+}
+
+/// The GEMV launch configuration (mod.rs 822-831).
+pub fn hip_gemv_cfg(is_float: bool, ty: GgmlType, rows: u64, cols: u64, k: u64, n_cu: u64, rpw_global: Option<str>, rpw_family: Option<str>, block_global: Option<str>, block_family: Option<str>) -> (HipLaunchConfig, i32) {
+    if is_float {
+        let wpb: u64 = if rows >= 4096 { 8 } else { 1 }
+        return (hip_cfg((rows / wpb + if rows % wpb != 0 { 1 } else { 0 }).to_u32(), k.to_u32(), (32 * wpb).to_u32(), 0), 1)
+    }
+    let rpw = hip_rpw_on(rows, cols, k, n_cu, rpw_global, rpw_family, block_global, block_family)
+    let wpb = (hip_gemv_block(k, block_global, block_family) / 32).to_u64()
+    (hip_cfg((rows / (wpb * rpw) + if rows % (wpb * rpw) != 0 { 1 } else { 0 }).to_u32(), k.to_u32(), (32 * wpb).to_u32(), hip_xq_smem(false, cols)), rpw.to_i32())
+}
+
+/// Whether the copy queue runs: early staging asked for it,
+/// or the streaming copy path is on (mod.rs 26-28).
+pub fn hip_copy_queue_enabled(stage_early: bool, stream_copy: bool) -> bool {
+    stage_early || stream_copy
+}
+
+/// TurboQuant cache modes are 4, 5 and 6 (mod.rs 264-266).
+pub fn hip_turbo(mode: u32) -> bool { mode >= 4 && mode < 7 }
+
+/// Whether check_floor consults the margin at all (mod.rs
+/// 273-281): a margin set and an allocation of 1 MiB or
+/// more. The margin comparison itself is backend.emerald's
+/// check_margin over the supplied free figure.
+pub fn hip_check_floor_checked(margin: u64, bytes: u64) -> bool {
+    margin > 0 && bytes >= 1048576
+}
+
+// ---- MoE grouped-GEMM sizing (mod.rs 358-385, 339-357).
+
+/// The measured per-batch costs, rows < cols (mod.rs 358-364).
+pub fn hip_moe_sizes(rows: u64, cols: u64) -> Vec<(u64, f32)> {
+    if rows < cols {
+        return [(16, 9.8), (32, 15.9), (48, 27.1), (64, 29.1), (96, 40.6), (384, 47.7), (448, 48.0), (512, 47.0), (768, 70.2), (1536, 123.4)]
+    }
+    [(16, 14.3), (32, 16.1), (48, 18.8), (64, 21.8), (192, 20.5), (256, 22.1), (384, 31.5), (640, 47.4), (1024, 71.4)]
+}
+
+/// The moe_plan DP (mod.rs 366-385): the cheapest batch-size
+/// choice for every count up to cnt, computed fresh from the
+/// oracle's seed (plan [0], cost [0.0]); the oracle caches
+/// the same table per (rows, cols), which changes nothing
+/// it returns. plan[c] may exceed c (the caller clamps).
+pub fn hip_moe_plan(rows: u64, cols: u64, cnt: u64) -> Vec<u32> {
+    let sizes = hip_moe_sizes(rows, cols)
+    let plan: Vec<u32> = Vec.new()
+    plan.push(0)
+    let cost: Vec<f32> = Vec.new()
+    cost.push(0.0)
+    let c: u64 = 1
+    while c <= cnt {
+        let first = sizes[0]
+        let best: f32 = first.1 + HIP_MOE_ITEM_US + if first.0 < c { cost[c - first.0] } else { 0.0 }
+        let take: u32 = first.0.to_u32()
+        for s in sizes {
+            let total = s.1 + HIP_MOE_ITEM_US + if s.0 < c { cost[c - s.0] } else { 0.0 }
+            if total < best { best = total; take = s.0.to_u32() }
+        }
+        cost.push(best)
+        plan.push(take)
+        c = c + 1
+    }
+    plan
+}
+
+/// The byte offset of moe_idx slot `slot` in its mailbox
+/// (mod.rs 339-357: WORDS = 3 * MOE_ITEMS_MAX u64s a slot).
+pub fn hip_moe_idx_offset(slot: u64) -> u64 { slot * HIP_MOE_IDX_WORDS * 8 }
+
+// ---- gfx-target rules (mod.rs 1066-1070, 1291-1300;
+// ffi.rs 56-67).
+
+/// The arch before any ':' suffix (the oracle's
+/// split(':').next()).
+pub fn hip_arch_base(arch: str) -> str {
+    let i: u64 = 0
+    for ch in arch.chars() {
+        if ch == 58 { return arch[0..i].clone() }
+        i = i + 1
+    }
+    arch.clone()
+}
+
+/// The native dp4a targets (mod.rs 1291-1294).
+pub fn hip_dp4a_arch(arch: str) -> bool {
+    let a = hip_arch_base(arch)
+    a == "gfx1030" || a == "gfx1031" || a == "gfx1032"
+}
+
+/// The 9 WMMA targets of compat.h (mod.rs 1297-1300).
+pub fn hip_wmma_arch(arch: str) -> bool {
+    let a = hip_arch_base(arch)
+    a == "gfx1100" || a == "gfx1101" || a == "gfx1102" || a == "gfx1103" || a == "gfx1150" || a == "gfx1151" || a == "gfx1152" || a == "gfx1200" || a == "gfx1201"
+}
+
+/// Whether the compiled source has the WMMA path (mod.rs
+/// 1066-1070): gfx11/gfx12 by prefix, off with
+/// STRATA_HIP_WMMA=0 (the value supplied).
+pub fn hip_wmma_on(arch: str, wmma_env: Option<str>) -> bool {
+    let p = arch.starts_with("gfx11") || arch.starts_with("gfx12")
+    let e = match wmma_env { .Some(v) => v != "0", .None => true }
+    p && e
+}
+
+/// wmma_gemm (mod.rs 834-836): the exact arch table and the
+/// same env rule.
+pub fn hip_wmma_gemm(arch: str, wmma_env: Option<str>) -> bool {
+    let e = match wmma_env { .Some(v) => v != "0", .None => true }
+    hip_wmma_arch(arch) && e
+}
+
+/// mmq_on (mod.rs 838-840): CUDA's mmq (supplied), or the
+/// dp4a IQ2_XS/IQ2_S extension while STRATA_MMQ is unset.
+pub fn hip_mmq_on(cuda_mmq: bool, dp4a: bool, ty: GgmlType, mmq_env_set: bool) -> bool {
+    cuda_mmq || (dp4a && (ty == .IQ2XS || ty == .IQ2S) && !mmq_env_set)
+}
+
+/// The Backend int8_gemm decision (mod.rs 1723).
+pub fn hip_int8_gemm(wmma_gemm: bool, dp4a: bool, mmq_on: bool) -> bool {
+    (wmma_gemm || dp4a) && mmq_on
+}
+
+/// The first gfxNNNN-looking string at a 4-byte offset in
+/// `bytes` (at least 6 characters, at most 16), read only
+/// within `bytes` (ffi.rs 56-67).
+pub fn hip_find_gfx(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let wlen = if n - i < 16 { n - i } else { 16 }
+        if wlen >= 3 && bytes[i] == 103 && bytes[i + 1] == 102 && bytes[i + 2] == 120 {
+            let end: u64 = 0
+            while end < wlen {
+                let b = bytes[i + end]
+                let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                if b == 0 || !alnum { break }
+                end = end + 1
+            }
+            if end >= 6 {
+                let out: Vec<u8> = Vec.new()
+                let j: u64 = 0
+                while j < end { out.push(bytes[i + j]); j = j + 1 }
+                return .Some(std.text.from_utf8_lossy(out))
+            }
+        }
+        i = i + 4
+    }
+    .None
+}
+
+// ---- Gpu::new derivations (mod.rs 521-640).
+
+/// The wave size (mod.rs 542): a non-32 warp on gfx10 is
+/// read as 32.
+pub fn hip_wave_size(warp: u64, arch: str) -> u64 {
+    if warp != 32 && arch.starts_with("gfx10") { return 32 }
+    warp
+}
+
+/// The oracle's wave32 refusal message.
+pub fn hip_wave_error(arch: str, warp: u64) -> str {
+    "H100 HIP backend needs wave32; ${arch} reports warp size ${std.text.show(warp)}"
+}
+
+/// CUs per multiprocessor (mod.rs 545-546): RDNA reports
+/// WGPs, two CUs each.
+pub fn hip_cu_per_mp(arch: str) -> u64 {
+    if arch.starts_with("gfx10") || arch.starts_with("gfx11") || arch.starts_with("gfx12") { return 2 }
+    1
+}
+
+/// The CU count (mod.rs 546-553): the attribute times the
+/// per-MP factor, 64 when unreadable or zero.
+pub fn hip_n_cu(attr: Option<u64>, arch: str) -> u64 {
+    match attr {
+        .Some(n) => if n > 0 { return hip_cu_per_mp(arch) * n },
+        .None => {}
+    }
+    64
+}
+
+/// The shared-memory ceiling (mod.rs 562-568): the opt-in
+/// attribute, falling back to the plain per-block attribute
+/// (itself defaulting to 16 KiB) when under 16 KiB.
+pub fn hip_max_smem(optin: Option<u64>, plain: Option<u64>) -> u64 {
+    let m = optin ?? 0
+    if m >= 16384 { return m }
+    plain ?? 16384
+}
+
+/// The combined KV mode of a Gpu (the Gpu literal in
+/// Gpu::new): the shared mode, 10 for a mixed layout.
+pub fn hip_kv_mode(k: u32, v: u32) -> u32 {
+    if k == v { k } else { 10 }
+}
+
+/// The MLA WMMA gate (mod.rs 624): WMMA on and
+/// STRATA_MLA_SIMT unset.
+pub fn hip_mla_wmma(wm: bool, simt_env_set: bool) -> bool { wm && !simt_env_set }
+
+/// The indexer WMMA gate (mod.rs 624): STRATA_IDX_WMMA=1.
+pub fn hip_idx_wmma(wm: bool, env: Option<str>) -> bool {
+    wm && match env { .Some(v) => v == "1", .None => false }
+}
+
+/// The QSA gather WMMA gate (mod.rs 625): gfx12 only,
+/// STRATA_QSA_GATHER_WMMA=1.
+pub fn hip_gather_wmma(wm: bool, arch: str, env: Option<str>) -> bool {
+    wm && arch.starts_with("gfx12") && match env { .Some(v) => v == "1", .None => false }
+}
+
+/// The dp4a enable (mod.rs 626-627): a dp4a arch,
+/// STRATA_HIP_RDNA2=1, and STRATA_NO_DP4A unset.
+pub fn hip_dp4a_enabled(arch: str, rdna2_env: Option<str>, no_dp4a_set: bool) -> bool {
+    hip_dp4a_arch(arch) && match rdna2_env { .Some(v) => v == "1", .None => false } && !no_dp4a_set
+}
+
+/// Whether hipBLAS is on by default (mod.rs 631-634):
+/// gfx103 (RDNA2) cards, or STRATA_HIPBLAS set to anything
+/// but "0" when the variable is supplied.
+pub fn hip_blas_default(arch: str) -> bool { arch.starts_with("gfx103") }
+
+pub fn hip_hipblas_enabled(env: Option<str>, arch: str) -> bool {
+    match env { .Some(v) => v != "0", .None => hip_blas_default(arch) }
+}
+
+/// The Q6_K repack row stride (mod.rs 644-658).
+pub fn hip_q6k_repack_stride(cols: u64) -> u64 {
+    let s = cols + cols / 16 + cols / 128
+    (s + 15) / 16 * 16
+}
+
+/// The repack's byte need (mod.rs 644-658): 0 when the
+/// matrix does not fit 34 MiB, the columns are not a
+/// multiple of 128, or WMMA is off.
+pub fn hip_q6k_repack_need(rows: u64, cols: u64, wmma_gemm: bool) -> u64 {
+    if cols % 128 != 0 || !wmma_gemm { return 0 }
+    let stride = hip_q6k_repack_stride(cols)
+    if stride == 0 || rows > 35651584 / stride { return 0 }
+    rows * stride
+}
+
+// ---- Attention picks and flags (mod.rs 1023-1070).
+
+/// cuda's ink_attn_pick (src/cuda/mod.rs 1558-1565).
+pub fn hip_ink_attn_pick(kv_mode: u32, tile: bool, hd: u64, nr: u64) -> (str, u64) {
+    if kv_mode == 0 && tile && hd == 128 && nr <= 32 { return ("ink_attn_128", 128) }
+    if kv_mode == 2 && tile && hd == 128 && nr <= 32 { return ("ink_attn_128_q4", 128) }
+    if kv_mode == 7 && tile && hd == 128 && nr <= 32 { return ("ink_attn_128_q5", 128) }
+    ("ink_attn", 64)
+}
+
+/// The decode attention kernel and its key positions per
+/// block (mod.rs 1023-1033), with the g3 override.
+pub fn hip_ink_attn_kernel(kv_mode: u32, kv_k_mode: u32, kv_v_mode: u32, fast: bool, attn_old: bool, attn_g3: bool, hd: u64, nr: u64, nh: u64, nkv: u64) -> (str, u64) {
+    let pick = hip_ink_attn_pick(kv_mode, fast && !attn_old, hd, nr)
+    if pick.0 == "ink_attn" && kv_mode != 0 && kv_k_mode <= 1 && kv_v_mode <= 1
+        && fast && !attn_old && attn_g3 && hd == 128 && nr <= 32 && nh == 3 * nkv {
+        return ("ink_attn_128_g3", 128)
+    }
+    pick
+}
+
+/// The merge kernel for the chunk partials (mod.rs
+/// 1035-1040).
+pub fn hip_ink_attn_merge_kernel(fast: bool, attn_old: bool, attn_g3: bool) -> str {
+    if fast && !attn_old && attn_g3 { return "ink_attn_merge_ws" }
+    "ink_attn_merge"
+}
+
+/// A HIP Gpu's InkFlags (cuda's InkFlags, src/cuda/mod.rs
+/// 38-64).
+pub struct HipInkFlags {
+    pub fast: bool,
+    pub ctrl_tile: bool,
+    pub attn_old: bool,
+    pub attn_kp4: bool,
+    pub attn_tc: bool,
+    pub attn_q8_shared: bool,
+    pub attn_q8_hd128: bool,
+    pub attn_g3: bool,
+    pub attn_wm: bool,
+}
+
+priv fn hip_flag_on(v: Option<str>, default: bool) -> bool {
+    match v { .Some(s) => s != "0", .None => default }
+}
+
+/// ink_flags_from (mod.rs 1043-1053) over InkFlags::
+/// from_parts: unset or "auto" fast follows !fixed, "0" is
+/// off, anything else is on; the tiled pair follows fast
+/// when STRATA_CTRL_TILE is unset. attn_tc is the
+/// STRATA_DS_ATTN_TC value from_parts reads itself,
+/// supplied here; the Q8 fields are from_parts' false.
+pub fn hip_ink_flags_from(fast: Option<str>, fixed: bool, ctrl: Option<str>, attn_old: Option<str>, attn_kp4: Option<str>, attn_g3: Option<str>, attn_wm: Option<str>, attn_tc: Option<str>) -> HipInkFlags {
+    let default = !fixed
+    let f = match fast {
+        .None => default,
+        .Some(s) => { if s == "auto" { default } else if s == "0" { false } else { true } }
+    }
+    HipInkFlags {
+        fast: f,
+        ctrl_tile: hip_flag_on(ctrl, f),
+        attn_old: hip_flag_on(attn_old, false),
+        attn_kp4: hip_flag_on(attn_kp4, false),
+        attn_tc: hip_flag_on(attn_tc, false),
+        attn_q8_shared: false,
+        attn_q8_hd128: false,
+        attn_g3: hip_flag_on(attn_g3, false),
+        attn_wm: hip_flag_on(attn_wm, false),
+    }
+}
+
+// ---- Shared-memory and cache helpers (mod.rs 1209-1233,
+// 1174-1190).
+
+/// The dynamic shared memory an attn_prefill_{hd} launch
+/// requests on HIP (mod.rs 1209-1217).
+pub fn hip_attn_prefill_smem(hd: u64) -> u64 {
+    let bk: u64 = if hd == 256 { 16 } else { CU_FA_BK }
+    cu_attn_prefill_smem_bk(hd, bk) + 4 * CU_FA_BQ * (bk + 8)
+}
+
+/// Whether a cached kernel object starts with the ELF magic
+/// (mod.rs 1219-1233, the read half of compile_cached).
+pub fn hip_cache_is_elf(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == 127 && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+}
+
+/// RecentFrees::note's size gate (mod.rs 1174-1190).
+pub fn hip_recent_frees_note_ok(bytes: u64) -> bool { bytes >= HIP_RECENT_FREES_MIN }
+
+/// RecentFrees::sum_at over supplied entries (instants in
+/// milliseconds): entries older than the 1 s window are
+/// dropped from the front; the kept entries and the sum
+/// come back.
+pub fn hip_recent_frees_sum_at(entries: Vec<(u64, u64)>, now_ms: u64) -> (u64, Vec<(u64, u64)>) {
+    let kept: Vec<(u64, u64)> = Vec.new()
+    let sum: u64 = 0
+    let dropping = true
+    for e in entries {
+        let age = if now_ms > e.0 { now_ms - e.0 } else { 0 }
+        if dropping && age > HIP_RECENT_FREES_WINDOW_MS { continue }
+        dropping = false
+        kept.push(e)
+        sum = sum + e.1
+    }
+    (sum, kept)
+}
+
+// ---- The kernel-name table (mod.rs 1281-1289).
+
+/// The kernel names to load (mod.rs 1281-1289): the CUDA
+/// dp4a set, the two HIP names, the WMMA repack trio when
+/// `wmma`, and the HIP extension list.
+pub fn hip_kernel_names(wmma: bool) -> Vec<str> {
+    let v = cu_kernel_names_with(false, true, true)
+    v.push("rms_norm_rope_pairs")
+    v.push("minicpm5_sigmoid_mul")
+    if wmma {
+        v.push("repack_q6k")
+        v.push("gemmi_q6_k_r")
+        v.push("gemmis_q6_k_r")
+    }
+    v.push("mla_attn_wmma")
+    v.push("idx_score_wmma")
+    v.push("attn_prefill_gather_wmma")
+    v.push("attn_prefill_gather_w32")
+    v.push("mla_qpack")
+    v.push("swiglu_q2")
+    v.push("hc_up_mix_q8_0")
+    v.push("qsa_sel_hist")
+    v.push("qsa_sel_count")
+    v.push("qsa_sel_write")
+    v.push("rms_norm_streams_q8")
+    v.push("dense_prefetch")
+    v.push("idx_select")
+    v.push("attn_sel_hip")
+    v.push("relu_sqr")
+    v.push("nemo_read")
+    v.push("nemo_write")
+    v.push("nemo_kv")
+    v.push("nemo_attn")
+    v.push("nemo_attn_chunk")
+    v.push("nemo_gdp")
+    v.push("nemo_conv_chunk")
+    v.push("nemo_gdp_scan")
+    v.push("nemo_gdp_norm")
+    v
+}
+
+// ---- Tests: the oracle's host-runnable pure tests
+// (copy_queue_enabled, rpw_dense / rpw_on, find_gfx) plus
+// value checks of every table and predicate above.
+
+test "hip copy queue enabled" {
+    // The oracle's copy_queue_enabled_for_early_staging_or_streaming.
+    assert hip_copy_queue_enabled(false, false) == false
+    assert hip_copy_queue_enabled(true, false) == true
+    assert hip_copy_queue_enabled(false, true) == true
+    assert hip_copy_queue_enabled(true, true) == true
+}
+
+test "hip rpw dense targets two blocks per cu" {
+    // The oracle's rpw_dense_targets_two_blocks_per_cu
+    // (env overrides unset).
+    assert hip_rpw_dense(8192, 8, 64) == 8
+    assert hip_rpw_dense(12288, 8, 64) == 8
+    assert hip_rpw_dense(2048, 8, 64) == 2
+    assert hip_rpw_dense(512, 8, 64) == 1
+    assert hip_rpw_dense(260, 8, 64) == 1
+    assert hip_rpw_dense(248320, 8, 64) == 16
+    assert hip_rpw_dense(1048576, 8, 256) == 16
+    assert hip_rpw_dense(0, 8, 64) == 1
+    assert hip_rpw_on(512, 2048, 8, 64, .None, .None, .None, .None) == 4
+    assert hip_rpw_on(2048, 512, 8, 64, .None, .None, .None, .None) == 2
+    // The env rules: family beats global, both range-checked.
+    assert hip_rpw_from(.Some("8"), .Some("2"), 4) == 2
+    assert hip_rpw_from(.Some("8"), .Some("128"), 4) == 8
+    assert hip_rpw_from(.Some("x"), .None, 4) == 4
+    assert hip_gemv_block_from(.Some("128"), .None) == 128
+    assert hip_gemv_block_from(.Some("128"), .Some("512")) == 512
+    assert hip_gemv_block_from(.Some("64"), .None) == 256
+}
+
+test "hip find gfx reads only inside the buffer" {
+    // The oracle's find_gfx_reads_only_inside_the_buffer.
+    let b: Vec<u8> = Vec.new()
+    for i in 0..64 { b.push(0) }
+    b[8] = 103; b[9] = 102; b[10] = 120
+    let tail = "gfx1201"
+    let j: u64 = 0
+    for ch in tail.chars() { b[56 + j] = ch.to_u8(); j = j + 1 }
+    assert hip_find_gfx(b) == .Some("gfx1201")
+    let head: Vec<u8> = Vec.new()
+    for i in 0..60 { head.push(b[i]) }
+    assert hip_find_gfx(head) == .None
+    let t2: Vec<u8> = Vec.new()
+    for i in 0..61 { t2.push(0) }
+    let tail2 = "gfx1100ab"
+    let k: u64 = 0
+    for ch in tail2.chars() { t2[52 + k] = ch.to_u8(); k = k + 1 }
+    assert hip_find_gfx(t2) == .Some("gfx1100ab")
+    let z: Vec<u8> = Vec.new()
+    for i in 0..32 { z.push(0) }
+    assert hip_find_gfx(z) == .None
+}
+
+test "hip arch predicates" {
+    assert hip_arch_base("gfx1100:xnack-") == "gfx1100"
+    assert hip_arch_base("gfx1201") == "gfx1201"
+    assert hip_dp4a_arch("gfx1030") && hip_dp4a_arch("gfx1031") && hip_dp4a_arch("gfx1032")
+    assert hip_dp4a_arch("gfx1030:xnack-")
+    assert !hip_dp4a_arch("gfx1035") && !hip_dp4a_arch("gfx1100")
+    assert hip_wmma_arch("gfx1100") && hip_wmma_arch("gfx1151") && hip_wmma_arch("gfx1201")
+    assert !hip_wmma_arch("gfx1104") && !hip_wmma_arch("gfx1030")
+    assert hip_wmma_on("gfx1100", .None) && hip_wmma_on("gfx1201", .Some("1"))
+    assert !hip_wmma_on("gfx1100", .Some("0")) && !hip_wmma_on("gfx1030", .None)
+    assert hip_wmma_gemm("gfx1150", .None) && !hip_wmma_gemm("gfx1150", .Some("0"))
+    assert hip_dp4a_enabled("gfx1031", .Some("1"), false)
+    assert !hip_dp4a_enabled("gfx1031", .None, false)
+    assert !hip_dp4a_enabled("gfx1031", .Some("1"), true)
+    assert hip_blas_default("gfx1032") && !hip_blas_default("gfx1100")
+    assert hip_hipblas_enabled(.None, "gfx1030") && !hip_hipblas_enabled(.None, "gfx1100")
+    assert hip_hipblas_enabled(.Some("1"), "gfx1100") && !hip_hipblas_enabled(.Some("0"), "gfx1030")
+}
+
+test "hip device derivations" {
+    assert hip_wave_size(64, "gfx1030") == 32
+    assert hip_wave_size(64, "gfx1100") == 64
+    assert hip_wave_size(32, "gfx1100") == 32
+    assert hip_wave_error("gfx1100", 64) == "H100 HIP backend needs wave32; gfx1100 reports warp size 64"
+    assert hip_cu_per_mp("gfx1201") == 2 && hip_cu_per_mp("gfx940") == 1
+    assert hip_n_cu(.Some(32), "gfx1201") == 64
+    assert hip_n_cu(.Some(48), "gfx940") == 48
+    assert hip_n_cu(.None, "gfx1100") == 64
+    assert hip_n_cu(.Some(0), "gfx1100") == 64
+    assert hip_max_smem(.Some(131072), .None) == 131072
+    assert hip_max_smem(.Some(32768), .Some(65536)) == 32768
+    assert hip_max_smem(.Some(8192), .Some(65536)) == 65536
+    assert hip_max_smem(.None, .None) == 16384
+    assert hip_max_smem(.Some(0), .Some(8192)) == 8192
+    assert hip_kv_mode(1, 1) == 1 && hip_kv_mode(1, 0) == 10
+    assert hip_turbo(4) && hip_turbo(6) && !hip_turbo(3) && !hip_turbo(7)
+    assert hip_mla_wmma(true, false) && !hip_mla_wmma(true, true)
+    assert hip_idx_wmma(true, .Some("1")) && !hip_idx_wmma(true, .None)
+    assert hip_gather_wmma(true, "gfx1201", .Some("1")) && !hip_gather_wmma(true, "gfx1100", .Some("1"))
+    assert hip_check_floor_checked(1, 1048576) && !hip_check_floor_checked(0, 1048576) && !hip_check_floor_checked(1, 1048575)
+}
+
+test "hip gemv geometry" {
+    let c = hip_gemv_cols("gemv", .Q8_0, 256)
+    assert c == .Some((256, "gemv_q8_0"))
+    assert hip_gemv_cols("gemv", .Q8_0, 128) == .Some((128, "gemv_q8_0_p"))
+    assert hip_gemv_cols("gemv", .Q8_0, 100) == .None
+    assert hip_gemv_cols_error("gemv", .Q8_0, 100) == "Q8_0 tensor with 100 columns: GEMV needs a multiple of 32"
+    assert hip_xq_smem(true, 256) == 0
+    assert hip_xq_smem(false, 256) == 288
+    let g = hip_grid(257)
+    assert g.grid_x == 2 && g.block_x == 256 && g.smem == 0
+    let f = hip_gemv_cfg(true, .F32, 8192, 256, 1, 64, .None, .None, .None, .None)
+    assert f.1 == 1 && f.0.grid_x == 1024 && f.0.block_x == 256
+    let q = hip_gemv_cfg(false, .Q8_0, 512, 2048, 8, 64, .None, .None, .None, .None)
+    assert q.1 == 4 && q.0.smem == 2304
+}
+
+test "hip moe sizes and plan" {
+    let a = hip_moe_sizes(512, 2048)
+    assert a.len() == 10 && a[0].0 == 16 && a[0].1 == 9.8 && a[9].0 == 1536 && a[9].1 == 123.4
+    let b = hip_moe_sizes(2048, 512)
+    assert b.len() == 9 && b[0].0 == 16 && b[0].1 == 14.3 && b[8].0 == 1024 && b[8].1 == 71.4
+    // The DP's choices (computed from the oracle's tables and
+    // rule): 16 up to 16, 32 from 17, 48 from 33; an overshoot
+    // size can win outright (512 at count 100).
+    let p = hip_moe_plan(512, 2048, 100)
+    assert p.len() == 101 && p[0] == 0
+    assert p[16] == 16 && p[17] == 32 && p[32] == 32 && p[33] == 48 && p[40] == 48
+    assert p[100] == 512
+    assert hip_moe_idx_offset(3) == 147456
+}
+
+test "hip ink picks and flags" {
+    assert hip_ink_attn_pick(0, true, 128, 32) == ("ink_attn_128", 128)
+    assert hip_ink_attn_pick(2, true, 128, 32) == ("ink_attn_128_q4", 128)
+    assert hip_ink_attn_pick(7, false, 128, 32) == ("ink_attn", 64)
+    assert hip_ink_attn_kernel(1, 1, 1, true, false, true, 128, 16, 6, 2) == ("ink_attn_128_g3", 128)
+    assert hip_ink_attn_kernel(0, 0, 0, true, false, true, 128, 16, 6, 2) == ("ink_attn_128", 128)
+    assert hip_ink_attn_kernel(1, 1, 1, true, false, false, 128, 16, 6, 2) == ("ink_attn", 64)
+    assert hip_ink_attn_merge_kernel(true, false, true) == "ink_attn_merge_ws"
+    assert hip_ink_attn_merge_kernel(true, false, false) == "ink_attn_merge"
+    let d = hip_ink_flags_from(.None, false, .None, .None, .None, .None, .None, .None)
+    assert d.fast && d.ctrl_tile && !d.attn_old && !d.attn_kp4 && !d.attn_tc && !d.attn_g3 && !d.attn_wm
+    assert !d.attn_q8_shared && !d.attn_q8_hd128
+    let off = hip_ink_flags_from(.Some("0"), false, .None, .None, .None, .None, .None, .None)
+    assert !off.fast && !off.ctrl_tile
+    let fx = hip_ink_flags_from(.None, true, .Some("1"), .None, .None, .Some("1"), .None, .Some("1"))
+    assert !fx.fast && fx.ctrl_tile && fx.attn_g3 && fx.attn_tc
+}
+
+test "hip smem cache and recent frees" {
+    assert hip_attn_prefill_smem(256) == 59904
+    assert hip_attn_prefill_smem(128) == 50176
+    assert hip_cache_is_elf([127, 69, 76, 70, 1])
+    assert !hip_cache_is_elf([127, 69, 76])
+    assert !hip_cache_is_elf([0, 69, 76, 70])
+    assert hip_recent_frees_note_ok(1048576) && !hip_recent_frees_note_ok(1048575)
+    let entries: Vec<(u64, u64)> = Vec.new()
+    entries.push((1000, 2097152))
+    entries.push((1500, 1048576))
+    entries.push((2500, 4194304))
+    let r = hip_recent_frees_sum_at(entries, 2000)
+    assert r.0 == 7340032 && r.1.len() == 3
+    let old: Vec<(u64, u64)> = Vec.new()
+    old.push((500, 111))
+    old.push((1500, 222))
+    let r2 = hip_recent_frees_sum_at(old, 2000)
+    assert r2.0 == 222 && r2.1.len() == 1
+}
+
+test "hip kernel names and ffi tables" {
+    let plain = hip_kernel_names(false)
+    let wm = hip_kernel_names(true)
+    assert plain.len() == 622
+    assert wm.len() == 625
+    assert plain.contains("rms_norm_rope_pairs") && plain.contains("minicpm5_sigmoid_mul")
+    assert plain.contains("nemo_gdp_scan") && plain.contains("attn_sel_hip")
+    assert !plain.contains("repack_q6k")
+    assert wm.contains("repack_q6k") && wm.contains("gemmi_q6_k_r") && wm.contains("gemmis_q6_k_r")
+    assert hip_codegen_opts() == ["-O3", "--std=c++17", "-ffp-contract=on"]
+    assert hip_lib_names(false) == ["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"]
+    assert hip_lib_names(true) == ["amdhip64_7.dll", "amdhip64_6.dll"]
+    assert hip_hiprtc_names(false).len() == 3 && hip_hiprtc_names(true).len() == 8
+    assert HIP_ATTR_WARP_SIZE == 87 && HIP_ATTR_MULTIPROCESSOR_COUNT == 63
+    assert HIP_BLAS_GEMM_DEFAULT == 160 && HIP_HOST_MALLOC_NONCOHERENT == 2147483648
+    assert hip_mmq_on(false, true, .IQ2XS, false) && !hip_mmq_on(false, true, .IQ2XS, true)
+    assert hip_mmq_on(true, false, .Q4K, true) && !hip_mmq_on(false, true, .Q4K, false)
+    assert hip_int8_gemm(true, false, true) && !hip_int8_gemm(false, false, true) && !hip_int8_gemm(true, false, false)
+    assert hip_q6k_repack_stride(2048) == 2192
+    assert hip_q6k_repack_need(100, 2048, true) == 219200
+    assert hip_q6k_repack_need(100, 2047, true) == 0
+    assert hip_q6k_repack_need(100, 2048, false) == 0
+}
