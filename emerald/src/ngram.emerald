@@ -1,0 +1,1401 @@
+namespace emeraldstrata
+
+// EmeraldStrata — emerald/src/ngram.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/ngram.rs (1,302 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0). Original author: Vasyl
+// Trefilov / RustingStudio. RustingStrata License 1.0. The oracle module
+// is itself a port of llama.cpp's n-gram speculative drafters
+// (common_ngram_simple_draft, common_ngram_map, common_ngram_mod,
+// common_ngram_cache); see NOTICE.md.
+//
+// Port status (Phase 26): the module is ported COMPLETELY at its pure
+// surface — every drafter runs over supplied token sequences:
+//   - SpecType::parse_list / as_str, NgramConfig + is_enabled.
+//   - ng_simple_draft / ng_simple_draft_eos and
+//     ng_suffix_draft_with_order (llama.cpp ngram-simple + the
+//     multi-order suffix matcher).
+//   - NgramMap (ngram-map-k / ngram-map-k4v): new / begin / draft /
+//     accept, with the LCG key hash and the value-slot statistics.
+//   - NgramMod: new / begin / draft / accept / reset_table, with the
+//     4M-entry hash table and the low-acceptance reset rule.
+//   - The lookup cache: ng_cache_update, ng_cache_draft (context /
+//     dynamic / static priority with the LAX and STRICT threshold
+//     tables), ng_cache_merge, ng_cache_filter_vocab, and the
+//     llama.cpp binary format as a pure byte builder
+//     (ng_cache_save_bytes) and parser (ng_cache_load_binary).
+//   - NgramDrafter: construction from supplied caches, begin / reset /
+//     draft / draft_with_order / accept, and the dynamic-cache flush;
+//     save_dynamic is ported as the byte builder
+//     ng_drafter_save_dynamic_bytes (the bytes the caller writes).
+//
+// Declared adaptations:
+//   - The oracle's HashMap<NgramKey, HashMap<u32, i32>> cache is an
+//     insertion-ordered Vec of parts here, each part an
+//     insertion-ordered Vec of (token, count). Rust HashMap iteration
+//     order is unspecified and the draft algorithms are
+//     order-sensitive only on exact score ties; the oracle's tests
+//     avoid ties. Part/entry lookup is a linear scan.
+//   - NgramKey's Hash impl is a representation detail of the oracle's
+//     HashMap and is not ported; key equality is field equality.
+//   - anyhow error texts keep the oracle's message; io error texts
+//     from a truncated binary cache are the port's own (the oracle's
+//     read_exact failure text is an io error string, not a message
+//     the module owns).
+//
+// NOT PORTED (declared):
+//   - ngram_cache_save's file write and ngram_cache_load's path form:
+//     the filesystem read, the UTF-8 probe and the tokenizer encode
+//     are the caller's; ng_cache_load takes the file bytes plus the
+//     pre-tokenized ids when the caller took the text path.
+//   - NgramDrafter::new's cache loading from paths (the caller loads
+//     with ng_cache_load and hands the caches to
+//     ng_drafter_from_caches) and Drop (no destructors; the caller
+//     calls ng_drafter_save_dynamic_bytes and writes the bytes).
+//   - The GpuModel wiring that owns the drafter (gpu_model, device
+//     side) — other modules, unchanged by this port.
+
+pub enum NgError {
+    Msg { msg: str },
+}
+
+pub const NG_TOKEN_NULL: i32 = -1
+pub const NG_NGRAM_MIN: u64 = 1
+pub const NG_NGRAM_MAX: u64 = 4
+pub const NG_NGRAM_STATIC: u64 = 2
+
+priv const NG_LCG_FACTOR: u64 = 2654435761
+priv const NG_MAX_VALUES: u64 = 4
+priv const NG_HASH_MAP_SIZE: u64 = 262144
+priv const NG_MAX_VALUE_COUNT: u64 = 16380
+priv const NG_MOD_MULT: u64 = 6364136223846793005
+
+// DRAFT_MIN_SAMPLE_SIZE_LAX / DRAFT_MIN_PERCENT_LAX and the STRICT pair,
+// indexed by (ngram length - 1); LLAMA_NGRAM_STATIC - 1 = 1 for the
+// static table read in ng_try_draft_static.
+priv fn ng_lax_sample(idx: u64) -> i64 {
+    if idx == 0 { 2 } else if idx == 1 { 2 } else { 1 }
+}
+priv fn ng_lax_percent(idx: u64) -> i64 {
+    if idx == 0 { 66 } else { 50 }
+}
+priv fn ng_strict_sample(idx: u64) -> i64 {
+    if idx == 0 { 4 } else if idx == 1 { 3 } else { 2 }
+}
+priv fn ng_strict_percent(idx: u64) -> i64 {
+    if idx == 0 { 75 } else { 66 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpecType {
+    None,
+    Suffix,
+    NgramSimple,
+    NgramMapK,
+    NgramMapK4v,
+    NgramMod,
+    NgramCache,
+}
+
+pub fn ng_spec_type_name(t: SpecType) -> str {
+    match t {
+        .None => "none",
+        .Suffix => "suffix",
+        .NgramSimple => "ngram-simple",
+        .NgramMapK => "ngram-map-k",
+        .NgramMapK4v => "ngram-map-k4v",
+        .NgramMod => "ngram-mod",
+        .NgramCache => "ngram-cache",
+    }
+}
+
+pub fn ng_spec_type_parse_list(s: str) -> Vec<SpecType> fails { NgError } {
+    let out: Vec<SpecType> = Vec.new()
+    let parts = ng_split_comma(s)
+    for raw in parts {
+        let part = ng_trim(raw)
+        if part.len() == 0 { continue }
+        if part == "none" { return Vec.new() }
+        let ty = if part == "suffix" { SpecType.Suffix }
+            else if part == "ngram-simple" { SpecType.NgramSimple }
+            else if part == "ngram-map-k" { SpecType.NgramMapK }
+            else if part == "ngram-map-k4v" { SpecType.NgramMapK4v }
+            else if part == "ngram-mod" { SpecType.NgramMod }
+            else if part == "ngram-cache" { SpecType.NgramCache }
+            else {
+                fail .Msg { msg: std.text.join(["unknown --spec-type \"", part, "\" (expected: none, suffix, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache)"], "") }
+            }
+        let has = false
+        for t in out { if t == ty { has = true } }
+        if !has { out.push(ty) }
+    }
+    out
+}
+
+pub struct NgramConfig {
+    pub types: Vec<SpecType>,
+    pub draft_max: u64,
+    pub size_n: u64,
+    pub size_m: u64,
+    pub min_hits: u64,
+    pub mod_n_match: u64,
+    pub mod_n_min: u64,
+    pub lookup_cache_static: Option<str>,
+    pub lookup_cache_dynamic: Option<str>,
+    pub n_vocab: u64,
+}
+
+pub fn ng_config_default() -> NgramConfig {
+    NgramConfig {
+        types: Vec.new(),
+        draft_max: 16,
+        size_n: 12,
+        size_m: 48,
+        min_hits: 1,
+        mod_n_match: 24,
+        mod_n_min: 4,
+        lookup_cache_static: .None,
+        lookup_cache_dynamic: .None,
+        n_vocab: 0,
+    }
+}
+
+pub fn ng_config_is_enabled(c: NgramConfig) -> bool {
+    !c.types.is_empty() && c.draft_max > 0
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers.
+// ---------------------------------------------------------------------------
+
+priv fn ng_sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+priv fn ng_min3(a: u64, b: u64, c: u64) -> u64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+// Copy of v[from .. from+len].
+priv fn ng_sub(v: Vec<u32>, from: u64, len: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for i in 0..len { out.push(v[from + i]) }
+    out
+}
+
+// v[a .. a+n] == w[b .. b+n].
+priv fn ng_seq_eq(v: Vec<u32>, a: u64, w: Vec<u32>, b: u64, n: u64) -> bool {
+    for i in 0..n {
+        if v[a + i] != w[b + i] { return false }
+    }
+    true
+}
+
+priv fn ng_contains(v: Vec<u32>, t: u32) -> bool {
+    for x in v { if x == t { return true } }
+    false
+}
+
+priv fn ng_trim(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let lo: u64 = 0
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn ng_split_comma(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b = std.bytes.of_str(s)
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 44 {
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1
+        }
+    }
+    out.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. N-gram Simple (common_ngram_simple_draft in llama.cpp)
+// ---------------------------------------------------------------------------
+
+pub fn ng_simple_draft(tokens: Vec<u32>, sampled: u32, size_n: u64, size_m: u64, draft_max: u64) -> Vec<u32> {
+    ng_simple_draft_eos(tokens, sampled, size_n, size_m, draft_max, Vec.new())
+}
+
+pub fn ng_simple_draft_eos(tokens: Vec<u32>, sampled: u32, size_n: u64, size_m: u64, draft_max: u64, eos: Vec<u32>) -> Vec<u32> {
+    let cur_len = tokens.len()
+    let n = if size_n > 1 { size_n } else { 1 }
+    let m = if size_m > 1 { size_m } else { 1 }
+    if cur_len <= n + 1 || draft_max == 0 { return Vec.new() }
+    // pat_prefix = tokens[cur_len + 1 - n .. cur_len] (n - 1 tokens).
+    let pat_from = cur_len + 1 - n
+    let first_tok = if n == 1 { sampled } else { tokens[pat_from] }
+    let start_j = cur_len - n - 1
+    let match_pos: u64 = 0
+    let fallback_pos: u64 = 0
+    let j = start_j
+    while j >= 1 {
+        if tokens[j + n - 1] == sampled && tokens[j] == first_tok
+            && ng_seq_eq(tokens, j, tokens, pat_from, n - 1) {
+            let avail = ng_sat_sub(cur_len, j + n)
+            let take = ng_min3(m, avail, draft_max)
+            let crosses = false
+            if !eos.is_empty() {
+                for k in 0..take {
+                    if ng_contains(eos, tokens[j + n + k]) { crosses = true }
+                }
+            }
+            if crosses {
+                if fallback_pos == 0 { fallback_pos = j }
+            } else {
+                match_pos = j
+                break
+            }
+        }
+        j = j - 1
+    }
+    let mp = if match_pos != 0 { match_pos } else { fallback_pos }
+    if mp == 0 { return Vec.new() }
+    let avail = ng_sat_sub(cur_len, mp + n)
+    let copy_max = if m < avail { m } else { avail }
+    let need = if n < draft_max { n } else { draft_max }
+    if copy_max < need { return Vec.new() }
+    let take = if copy_max < draft_max { copy_max } else { draft_max }
+    ng_sub(tokens, mp + n, take)
+}
+
+// Multi-order rolling suffix matcher (n = 16 -> 4, plus unanimous-repeat
+// n = 3) returning (draft, matched_n).
+pub fn ng_suffix_draft_with_order(tokens: Vec<u32>, sampled: u32, max_draft: u64, eos: Vec<u32>) -> (Vec<u32>, u64) {
+    let cur_len = tokens.len()
+    if max_draft == 0 || cur_len < 6 { return (Vec.new(), 0) }
+    for n in [16u64, 12, 8, 6, 4] {
+        if cur_len <= n + 1 { continue }
+        let d = ng_simple_draft_eos(tokens, sampled, n, 48, max_draft, eos)
+        let need = if n < 4 { n } else { 4 }
+        let need2 = if need < max_draft { need } else { max_draft }
+        if d.len() >= need2 { return (d, n) }
+    }
+    if cur_len > 10 && max_draft >= 4 {
+        let p0 = tokens[cur_len - 2]
+        let p1 = tokens[cur_len - 1]
+        let hits: Vec<u64> = Vec.filled(2, 0)
+        let nh: u64 = 0
+        let j = cur_len - 7
+        while j >= 1 {
+            if tokens[j] == p0 && tokens[j + 1] == p1 && tokens[j + 2] == sampled {
+                hits[nh] = j + 3
+                nh = nh + 1
+                if nh == 2 { break }
+            }
+            j = j - 1
+        }
+        if nh == 2 && hits[0] + 4 <= cur_len && hits[1] + 4 <= cur_len {
+            let a0 = cur_len - hits[0]
+            let a1 = cur_len - hits[1]
+            let avail = ng_min3(a0, a1, max_draft)
+            let same: u64 = 0
+            while same < avail && tokens[hits[0] + same] == tokens[hits[1] + same] { same = same + 1 }
+            if same >= 4 { return (ng_sub(tokens, hits[0], same), 3) }
+        }
+    }
+    (Vec.new(), 0)
+}
+
+// ---------------------------------------------------------------------------
+// 2. N-gram Map (common_ngram_map in llama.cpp: ngram-map-k & ngram-map-k4v)
+// ---------------------------------------------------------------------------
+
+pub struct NgMapValue {
+    pub value_idx: u64,
+    pub value_num: u64,
+    pub n_accepted: i64,
+}
+
+pub struct NgMapKey {
+    pub key_idx: u64,
+    pub stat_idx: u64,
+    pub key_num: u64,
+    pub values: Vec<NgMapValue>,
+}
+
+pub struct NgramMap {
+    pub size_key: u64,
+    pub size_value: u64,
+    pub key_only: bool,
+    pub min_hits: u64,
+    pub keys: Vec<NgMapKey>,
+    pub size_last_begin: u64,
+    pub last_draft_created: bool,
+    pub last_draft_key_idx: u64,
+    pub last_draft_value_idx: u64,
+    pub idx_last_check: u64,
+    pub key_map: Vec<u32>,
+    pub key_map_last_idx: u64,
+}
+
+priv fn ng_map_value_new(n_accepted: i64) -> NgMapValue {
+    NgMapValue { value_idx: 0, value_num: 0, n_accepted: n_accepted }
+}
+
+priv fn ng_map_hash(tokens: Vec<u32>, from: u64, len: u64) -> u64 {
+    let h: u64 = 0
+    for i in 0..len {
+        h = (h * NG_LCG_FACTOR + tokens[from + i].to_u64()) % 4294967296
+    }
+    h
+}
+
+pub fn ng_map_new(size_key: u64, size_value: u64, key_only: bool, min_hits: u64) -> NgramMap {
+    NgramMap {
+        size_key: if size_key > 1 { size_key } else { 1 },
+        size_value: if size_value > 1 { size_value } else { 1 },
+        key_only: key_only,
+        min_hits: if min_hits > 1 { min_hits } else { 1 },
+        keys: Vec.new(),
+        size_last_begin: 0,
+        last_draft_created: false,
+        last_draft_key_idx: 0,
+        last_draft_value_idx: 0,
+        idx_last_check: 0,
+        key_map: Vec.filled(NG_HASH_MAP_SIZE, 0),
+        key_map_last_idx: 0,
+    }
+}
+
+pub fn ng_map_begin(move m: NgramMap, tokens: Vec<u32>) -> NgramMap {
+    let size_begin = tokens.len()
+    let idx_begin_cleanup = m.size_last_begin
+    if idx_begin_cleanup > size_begin {
+        idx_begin_cleanup = ng_sat_sub(size_begin, m.size_key + m.size_value)
+    }
+    if !m.key_map.is_empty() && size_begin < m.idx_last_check {
+        for i in 0..m.key_map.len() {
+            if m.key_map[i] != 0 && m.key_map[i].to_u64() >= idx_begin_cleanup {
+                m.key_map[i] = 0
+            }
+        }
+        m.key_map_last_idx = ng_sat_sub(idx_begin_cleanup, 1)
+    }
+    if size_begin < m.idx_last_check && !m.keys.is_empty() {
+        let kept: Vec<NgMapKey> = Vec.new()
+        for key in m.keys {
+            if key.key_idx >= idx_begin_cleanup { continue }
+            if m.key_only { kept.push(key.clone()); continue }
+            let vals = key.values.clone()
+            for j in 0..NG_MAX_VALUES {
+                let jj = NG_MAX_VALUES - 1 - j
+                if vals[jj].value_idx != 0 && vals[jj].value_idx >= idx_begin_cleanup {
+                    for k in jj..NG_MAX_VALUES - 1 {
+                        vals[k] = vals[k + 1]
+                    }
+                    vals[NG_MAX_VALUES - 1] = ng_map_value_new(0)
+                }
+            }
+            if vals[0].value_idx != 0 {
+                kept.push(NgMapKey { key_idx: key.key_idx, stat_idx: key.stat_idx, key_num: key.key_num, values: vals })
+            }
+        }
+        m.keys = kept
+    }
+    m.idx_last_check = size_begin
+    m.size_last_begin = size_begin
+    m
+}
+
+pub fn ng_map_draft(move m: NgramMap, inp: Vec<u32>, sampled: u32, draft_max: u64) -> (NgramMap, Vec<u32>) {
+    m.last_draft_created = false
+    m.last_draft_key_idx = 0
+    m.last_draft_value_idx = 0
+    let cur_len = inp.len()
+    let n = m.size_key
+    let mv = m.size_value
+    if cur_len < 2 * n + mv || draft_max == 0 { return (m, Vec.new()) }
+    if m.idx_last_check > cur_len || m.size_last_begin > cur_len {
+        m = ng_map_begin(m, inp)
+    }
+    m.idx_last_check = cur_len
+
+    let key_from = cur_len + 1 - n
+    let match_pos: u64 = 0
+    if !m.key_map.is_empty() {
+        let idx_hash = (ng_map_hash(inp, key_from, n - 1) * NG_LCG_FACTOR + sampled.to_u64()) % 4294967296 % m.key_map.len()
+        let idx_key = m.key_map[idx_hash].to_u64()
+        if idx_key != 0 && idx_key + n + mv + 1 < cur_len
+            && ng_seq_eq(inp, idx_key, inp, key_from, n - 1) && inp[idx_key + n - 1] == sampled {
+            match_pos = idx_key
+        }
+    }
+    if match_pos == 0 && m.size_last_begin > n + mv + 1 {
+        let hi = m.size_last_begin - n - mv - 1
+        let j = hi
+        while j >= m.key_map_last_idx + 1 {
+            if ng_seq_eq(inp, j, inp, key_from, n - 1) && inp[j + n - 1] == sampled { match_pos = j; break }
+            j = j - 1
+        }
+    }
+    if match_pos == 0 && cur_len > n + mv + 1 {
+        let hi = cur_len - n - mv - 1
+        let lo = if m.size_last_begin > m.key_map_last_idx { m.size_last_begin } else { m.key_map_last_idx }
+        if hi > lo {
+            let j = hi
+            while j >= lo + 1 {
+                if ng_seq_eq(inp, j, inp, key_from, n - 1) && inp[j + n - 1] == sampled { match_pos = j; break }
+                j = j - 1
+            }
+        }
+    }
+
+    if !m.key_map.is_empty() {
+        if m.size_last_begin > n + mv + 1 {
+            let hi = m.size_last_begin - n - mv - 1
+            for j in (m.key_map_last_idx + 1)..(hi + 1) {
+                let idx_hash = ng_map_hash(inp, j, n) % m.key_map.len()
+                if m.key_map[idx_hash] == 0 { m.key_map[idx_hash] = j.to_u32() }
+            }
+        }
+        if cur_len > n + mv + 1 {
+            let hi = cur_len - n - mv - 1
+            let lo = if m.size_last_begin > m.key_map_last_idx { m.size_last_begin } else { m.key_map_last_idx }
+            if hi > lo {
+                for j in (lo + 1)..(hi + 1) {
+                    let idx_hash = ng_map_hash(inp, j, n) % m.key_map.len()
+                    if m.key_map[idx_hash] == 0 { m.key_map[idx_hash] = j.to_u32() }
+                }
+                if hi > m.key_map_last_idx { m.key_map_last_idx = hi }
+            }
+        }
+    }
+
+    if match_pos == 0 { return (m, Vec.new()) }
+
+    let key_offset = m.keys.len()
+    for i in 0..m.keys.len() {
+        let ki = m.keys[i].key_idx
+        if ki + n <= inp.len() && ng_seq_eq(inp, ki, inp, key_from, n - 1) && inp[ki + n - 1] == sampled {
+            key_offset = i
+            break
+        }
+    }
+    if key_offset == m.keys.len() {
+        let vals: Vec<NgMapValue> = Vec.new()
+        for _ in 0..NG_MAX_VALUES { vals.push(ng_map_value_new(mv.to_i64())) }
+        m.keys.push(NgMapKey { key_idx: match_pos, stat_idx: 0, key_num: 0, values: vals })
+    }
+
+    let curr = m.keys[key_offset].clone()
+    curr.key_num = if curr.key_num + 1 < NG_MAX_VALUE_COUNT { curr.key_num + 1 } else { NG_MAX_VALUE_COUNT }
+
+    if m.key_only {
+        let na = if curr.values[0].n_accepted > 0 { curr.values[0].n_accepted.to_u64() } else { 0 }
+        let nd = ng_min3(mv, na, draft_max)
+        let room = ng_sat_sub(cur_len, match_pos + n)
+        let n_draft = if nd < room { nd } else { room }
+        m.last_draft_created = n_draft > 0
+        m.last_draft_key_idx = key_offset
+        m.last_draft_value_idx = 0
+        m.keys[key_offset] = curr
+        return (m, ng_sub(inp, match_pos + n, n_draft))
+    }
+
+    if curr.key_num < m.min_hits {
+        m.keys[key_offset] = curr
+        return (m, Vec.new())
+    }
+
+    let i = curr.stat_idx
+    while i <= match_pos {
+        if i + n + mv <= cur_len && ng_seq_eq(inp, i, inp, key_from, n - 1) && inp[i + n - 1] == sampled {
+            let idx_begin_value_key = i + n
+            let idx_value: u64 = 0
+            let found = false
+            for v in 0..NG_MAX_VALUES {
+                let idx_v = curr.values[v].value_idx
+                if idx_v == 0 {
+                    curr.values[v] = NgMapValue { value_idx: idx_begin_value_key, value_num: 0, n_accepted: mv.to_i64() }
+                    idx_value = v
+                    found = true
+                    break
+                }
+                if idx_v + mv <= cur_len && ng_seq_eq(inp, idx_begin_value_key, inp, idx_v, mv) {
+                    idx_value = v
+                    found = true
+                    break
+                }
+            }
+            if found {
+                let vn = curr.values[idx_value].value_num + 1
+                curr.values[idx_value].value_num = if vn < NG_MAX_VALUE_COUNT { vn } else { NG_MAX_VALUE_COUNT }
+            }
+        }
+        i = i + 1
+    }
+    curr.stat_idx = match_pos
+
+    let max_occur: u64 = 0
+    let slot_max: u64 = 0
+    for v in 0..NG_MAX_VALUES {
+        if curr.values[v].value_num > max_occur {
+            max_occur = curr.values[v].value_num
+            slot_max = v
+        }
+    }
+    let sum_occur: u64 = 0
+    for v in 0..NG_MAX_VALUES {
+        if v != slot_max { sum_occur = sum_occur + curr.values[v].value_num }
+    }
+    if sum_occur > 0 && max_occur < 2 * sum_occur {
+        m.keys[key_offset] = curr
+        return (m, Vec.new())
+    }
+
+    let na = if curr.values[slot_max].n_accepted > 0 { curr.values[slot_max].n_accepted.to_u64() } else { 0 }
+    let nd = ng_min3(mv, na, draft_max)
+    let room = ng_sat_sub(cur_len, match_pos + n)
+    let n_draft = if nd < room { nd } else { room }
+    m.last_draft_created = n_draft > 0
+    m.last_draft_key_idx = key_offset
+    m.last_draft_value_idx = slot_max
+    m.keys[key_offset] = curr
+    (m, ng_sub(inp, match_pos + n, n_draft))
+}
+
+pub fn ng_map_accept(move m: NgramMap, n_accepted: u64) -> NgramMap {
+    if !m.last_draft_created { return m }
+    if m.last_draft_key_idx < m.keys.len() && m.last_draft_value_idx < NG_MAX_VALUES {
+        let key = m.keys[m.last_draft_key_idx].clone()
+        key.values[m.last_draft_value_idx].n_accepted = n_accepted.to_i64()
+        m.keys[m.last_draft_key_idx] = key
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// 3. N-gram Mod (common_ngram_mod in llama.cpp)
+// ---------------------------------------------------------------------------
+
+pub struct NgramMod {
+    pub n: u64,
+    pub n_min: u64,
+    pub n_max: u64,
+    pub entries: Vec<i32>,
+    pub used: u64,
+    pub i_last: u64,
+    pub n_draft_last: u64,
+    pub n_low: u64,
+}
+
+pub const NG_MOD_DEFAULT_SIZE: u64 = 4194304
+
+pub fn ng_mod_new(n: u64, n_min: u64, n_max: u64) -> NgramMod {
+    NgramMod {
+        n: if n > 1 { n } else { 1 },
+        n_min: n_min,
+        n_max: n_max,
+        entries: Vec.filled(NG_MOD_DEFAULT_SIZE, -1),
+        used: 0,
+        i_last: 0,
+        n_draft_last: 0,
+        n_low: 0,
+    }
+}
+
+priv fn ng_mod_idx(m: NgramMod, tokens: Vec<u32>, from: u64) -> u64 {
+    let res: u64 = 0
+    for i in 0..m.n {
+        res = std.u64.wrapping_add(std.u64.wrapping_mul(res, NG_MOD_MULT), tokens[from + i].to_u64())
+    }
+    res % m.entries.len()
+}
+
+priv fn ng_mod_add(move m: NgramMod, tokens: Vec<u32>, from: u64) -> NgramMod {
+    let i = ng_mod_idx(m, tokens, from)
+    if m.entries[i] == NG_TOKEN_NULL { m.used = m.used + 1 }
+    m.entries[i] = tokens[from + m.n].to_i32()
+    m
+}
+
+pub fn ng_mod_reset_table(move m: NgramMod) -> NgramMod {
+    m.entries = Vec.filled(NG_MOD_DEFAULT_SIZE, -1)
+    m.used = 0
+    m
+}
+
+pub fn ng_mod_begin(move m: NgramMod, prompt: Vec<u32>) -> NgramMod {
+    m.i_last = 0
+    m.n_draft_last = 0
+    if prompt.len() <= m.n { return m }
+    for i in 0..(prompt.len() - m.n) {
+        m = ng_mod_add(m, prompt, i)
+    }
+    m.i_last = prompt.len() - m.n
+    if m.used.to_f64() / m.entries.len().to_f64() > 0.25 {
+        m = ng_mod_reset_table(m)
+    }
+    m
+}
+
+pub fn ng_mod_draft(move m: NgramMod, prompt: Vec<u32>, sampled: u32, draft_max: u64) -> (NgramMod, Vec<u32>) {
+    m.n_draft_last = 0
+    let cur_len = prompt.len()
+    let n = m.n
+    let max_len = if m.n_max < draft_max { m.n_max } else { draft_max }
+    if cur_len < n || max_len == 0 { return (m, Vec.new()) }
+    if m.i_last + 32 < cur_len && cur_len > n {
+        for i in m.i_last..(cur_len - n) {
+            m = ng_mod_add(m, prompt, i)
+        }
+        m.i_last = cur_len - n
+    }
+    let buf: Vec<u32> = Vec.new()
+    for k in 0..(n - 1) { buf.push(prompt[cur_len + 1 - n + k]) }
+    buf.push(sampled)
+    for i in 0..max_len {
+        let tok = m.entries[ng_mod_idx(m, buf, i)]
+        if tok == NG_TOKEN_NULL {
+            let need = if m.n_min < max_len { m.n_min } else { max_len }
+            if i < need { return (m, Vec.new()) }
+            break
+        }
+        buf.push(tok.to_u32())
+    }
+    let out = ng_sub(buf, n, buf.len() - n)
+    m.n_draft_last = out.len()
+    (m, out)
+}
+
+pub fn ng_mod_accept(move m: NgramMod, n_accepted: u64) -> NgramMod {
+    if m.n_draft_last > 0 {
+        let f_acc = n_accepted.to_f64() / m.n_draft_last.to_f64()
+        if f_acc < 0.25 {
+            m.n_low = m.n_low + 1
+            if m.n_low >= 5 {
+                m = ng_mod_reset_table(m)
+                m.n_low = 0
+                m.i_last = 0
+            }
+        } else {
+            m.n_low = 0
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// 4. N-gram Cache (common_ngram_cache in llama.cpp)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct NgramKey {
+    pub t0: i32,
+    pub t1: i32,
+    pub t2: i32,
+    pub t3: i32,
+}
+
+pub fn ng_key_null() -> NgramKey {
+    NgramKey { t0: NG_TOKEN_NULL, t1: NG_TOKEN_NULL, t2: NG_TOKEN_NULL, t3: NG_TOKEN_NULL }
+}
+
+pub fn ng_key_at(k: NgramKey, i: u64) -> i32 {
+    if i == 0 { k.t0 } else if i == 1 { k.t1 } else if i == 2 { k.t2 } else { k.t3 }
+}
+
+pub fn ng_key_from(tokens: Vec<u32>, from: u64, len: u64) -> NgramKey {
+    let k = ng_key_null()
+    let take = if len < NG_NGRAM_MAX { len } else { NG_NGRAM_MAX }
+    for i in 0..take {
+        let v = tokens[from + i].to_i32()
+        if i == 0 { k.t0 = v } else if i == 1 { k.t1 = v } else if i == 2 { k.t2 = v } else { k.t3 = v }
+    }
+    k
+}
+
+// One (token, count) candidate of a cache part, insertion-ordered.
+pub struct NgCount {
+    pub tok: u32,
+    pub cnt: i32,
+}
+
+// One cache part: an n-gram key and its candidate counts,
+// insertion-ordered. The cache is a Vec of parts (see the header's
+// adaptation note).
+pub struct NgCachePart {
+    pub key: NgramKey,
+    pub entries: Vec<NgCount>,
+}
+
+priv fn ng_cache_find(cache: Vec<NgCachePart>, key: NgramKey) -> u64 {
+    for i in 0..cache.len() {
+        if cache[i].key == key { return i }
+    }
+    cache.len()
+}
+
+priv fn ng_part_find(part: NgCachePart, tok: u32) -> u64 {
+    for i in 0..part.entries.len() {
+        if part.entries[i].tok == tok { return i }
+    }
+    part.entries.len()
+}
+
+priv fn ng_part_count(part: NgCachePart, tok: u32) -> Option<i32> {
+    let i = ng_part_find(part, tok)
+    if i < part.entries.len() { .Some(part.entries[i].cnt) } else { .None }
+}
+
+pub fn ng_cache_update(move cache: Vec<NgCachePart>, ngram_min: u64, ngram_max: u64, inp: Vec<u32>, nnew: u64) -> Vec<NgCachePart> {
+    let inp_size = inp.len()
+    if inp_size < 2 || nnew == 0 { return cache }
+    let nmin = if ngram_min < 1 { 1 } else if ngram_min > NG_NGRAM_MAX { NG_NGRAM_MAX } else { ngram_min }
+    let nmax = if ngram_max < nmin { nmin } else if ngram_max > NG_NGRAM_MAX { NG_NGRAM_MAX } else { ngram_max }
+    for ngram_size in nmin..(nmax + 1) {
+        let start0 = ng_sat_sub(inp_size, nnew)
+        let i_start = if start0 > ngram_size { start0 } else { ngram_size }
+        for i in i_start..inp_size {
+            let key = ng_key_from(inp, i - ngram_size, ngram_size)
+            let token = inp[i]
+            let pi = ng_cache_find(cache, key)
+            if pi == cache.len() {
+                cache.push(NgCachePart { key: key, entries: Vec.new() })
+            }
+            let part = cache[pi].clone()
+            let ei = ng_part_find(part, token)
+            if ei == part.entries.len() {
+                part.entries.push(NgCount { tok: token, cnt: 1 })
+            } else {
+                part.entries[ei].cnt = part.entries[ei].cnt + 1
+            }
+            cache[pi] = part
+        }
+    }
+    cache
+}
+
+priv fn ng_get_seq_token(inp: Vec<u32>, draft: Vec<u32>, i: u64) -> u32 {
+    if i < inp.len() { inp[i] } else { draft[1 + i - inp.len()] }
+}
+
+priv fn ng_try_draft_static(cache: Vec<NgCachePart>, key: NgramKey) -> Option<u32> {
+    let pi = ng_cache_find(cache, key)
+    if pi == cache.len() { return .None }
+    let part = cache[pi]
+    let max_count: i64 = 0
+    let sum_count: i64 = 0
+    let max_token: u64 = 0
+    let has: bool = false
+    for e in part.entries {
+        if e.cnt.to_i64() > max_count {
+            max_count = e.cnt.to_i64()
+            max_token = e.tok.to_u64()
+            has = true
+        }
+        sum_count = sum_count + e.cnt.to_i64()
+    }
+    if sum_count < ng_lax_sample(NG_NGRAM_STATIC - 1) { return .None }
+    if 100 * max_count < ng_lax_percent(NG_NGRAM_STATIC - 1) * sum_count { return .None }
+    if has { .Some(max_token.to_u32()) } else { .None }
+}
+
+// min_sample / min_percent select the threshold table: lax = true for
+// the context cache, false for the STRICT dynamic table.
+priv fn ng_try_draft_primary(cache: Vec<NgCachePart>, keys: Vec<NgramKey>, part_static: Option<NgCachePart>, lax: bool) -> Option<u32> {
+    let r = keys.len()
+    while r > 0 {
+        r = r - 1
+        let ngram = keys[r]
+        let pi = ng_cache_find(cache, ngram)
+        if pi == cache.len() { continue }
+        let part = cache[pi]
+        let nonnull: u64 = 0
+        for j in 0..NG_NGRAM_MAX {
+            if ng_key_at(ngram, j) != NG_TOKEN_NULL { nonnull = nonnull + 1 } else { break }
+        }
+        let idx0 = ng_sat_sub(nonnull, 1)
+        let idx = if idx0 < NG_NGRAM_MAX - 1 { idx0 } else { NG_NGRAM_MAX - 1 }
+        let max_count_primary: i64 = 0
+        let max_count_static: i64 = 0
+        let sum_count_primary: i64 = 0
+        let max_token: u64 = 0
+        let has: bool = false
+        for e in part.entries {
+            let count_static = if part_static is .Some(ps) {
+                let c = ng_part_count(ps, e.tok)
+                if c is .Some(cv) { 100 * cv.to_i64() } else { 1 }
+            } else { 1 }
+            let cp = e.cnt.to_i64()
+            if cp * count_static > max_count_primary * max_count_static {
+                max_token = e.tok.to_u64()
+                max_count_primary = cp
+                max_count_static = count_static
+                has = true
+            }
+            sum_count_primary = sum_count_primary + e.cnt.to_i64()
+        }
+        let min_sample = if lax { ng_lax_sample(idx) } else { ng_strict_sample(idx) }
+        let min_percent = if lax { ng_lax_percent(idx) } else { ng_strict_percent(idx) }
+        if sum_count_primary < min_sample { continue }
+        if 100 * max_count_primary < min_percent * sum_count_primary { continue }
+        if has { return .Some(max_token.to_u32()) }
+    }
+    .None
+}
+
+pub fn ng_cache_draft(inp: Vec<u32>, sampled: u32, n_draft: u64, ngram_min: u64, ngram_max: u64, nc_context: Vec<NgCachePart>, nc_dynamic: Vec<NgCachePart>, nc_static: Vec<NgCachePart>) -> Vec<u32> {
+    if inp.len() + 1 < NG_NGRAM_STATIC || n_draft == 0 { return Vec.new() }
+    let full_inp: Vec<u32> = Vec.new()
+    for t in inp { full_inp.push(t) }
+    full_inp.push(sampled)
+    let inp_size = full_inp.len()
+    let draft: Vec<u32> = Vec.new()
+    draft.push(sampled)
+    let nmin = if ngram_min < 1 { 1 } else if ngram_min > NG_NGRAM_MAX { NG_NGRAM_MAX } else { ngram_min }
+    let nmax = if ngram_max < nmin { nmin } else if ngram_max > NG_NGRAM_MAX { NG_NGRAM_MAX } else { ngram_max }
+    while draft.len() - 1 < n_draft {
+        let total_len = inp_size + draft.len() - 1
+        let have_static = total_len >= NG_NGRAM_STATIC
+        let static_key = ng_key_null()
+        if have_static {
+            let start_s = total_len - NG_NGRAM_STATIC
+            for j in 0..NG_NGRAM_STATIC {
+                let v = ng_get_seq_token(full_inp, draft, start_s + j).to_i32()
+                if j == 0 { static_key.t0 = v } else if j == 1 { static_key.t1 = v } else if j == 2 { static_key.t2 = v } else { static_key.t3 = v }
+            }
+        }
+        let part_static: Option<NgCachePart> = if have_static {
+            let pi = ng_cache_find(nc_static, static_key)
+            if pi < nc_static.len() { .Some(nc_static[pi].clone()) } else { .None }
+        } else { .None }
+        let keys: Vec<NgramKey> = Vec.new()
+        for size_cd in nmin..(nmax + 1) {
+            if total_len < size_cd { break }
+            let start_cd = total_len - size_cd
+            let key = ng_key_null()
+            for j in 0..size_cd {
+                let v = ng_get_seq_token(full_inp, draft, start_cd + j).to_i32()
+                if j == 0 { key.t0 = v } else if j == 1 { key.t1 = v } else if j == 2 { key.t2 = v } else { key.t3 = v }
+            }
+            keys.push(key)
+        }
+        let drafted = ng_try_draft_primary(nc_context, keys, part_static, true)
+        let drafted2 = if drafted is .Some(_) { drafted } else { ng_try_draft_primary(nc_dynamic, keys, part_static, false) }
+        let drafted3: Option<u32> = if drafted2 is .Some(_) { drafted2 } else if have_static { ng_try_draft_static(nc_static, static_key) } else { .None }
+        if drafted3 is .Some(t) {
+            draft.push(t)
+        } else {
+            break
+        }
+    }
+    ng_sub(draft, 1, draft.len() - 1)
+}
+
+pub fn ng_cache_merge(move target: Vec<NgCachePart>, add: Vec<NgCachePart>) -> Vec<NgCachePart> {
+    for part in add {
+        let pi = ng_cache_find(target, part.key)
+        if pi == target.len() {
+            target.push(NgCachePart { key: part.key, entries: Vec.new() })
+        }
+        let dst = target[pi].clone()
+        for e in part.entries {
+            let ei = ng_part_find(dst, e.tok)
+            if ei == dst.entries.len() {
+                dst.entries.push(NgCount { tok: e.tok, cnt: e.cnt })
+            } else {
+                dst.entries[ei].cnt = dst.entries[ei].cnt + e.cnt
+            }
+        }
+        target[pi] = dst
+    }
+    target
+}
+
+// The llama.cpp binary cache format as bytes (the oracle's
+// ngram_cache_save writes these to a file; the write is the caller's).
+pub fn ng_cache_save_bytes(cache: Vec<NgCachePart>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for part in cache {
+        if part.entries.is_empty() { continue }
+        for j in 0..NG_NGRAM_MAX {
+            out = ng_push_le_i32(out, ng_key_at(part.key, j))
+        }
+        out = ng_push_le_i32(out, part.entries.len().to_i32())
+        for e in part.entries {
+            out = ng_push_le_i32(out, e.tok.to_i32())
+            out = ng_push_le_i32(out, e.cnt)
+        }
+    }
+    out
+}
+
+// Appends v as 4 little-endian bytes to the caller's buffer (the
+// buffer is threaded through the return, Blood value style).
+priv fn ng_push_le_i32(move out: Vec<u8>, v: i32) -> Vec<u8> {
+    let u = v.to_i64()
+    let bits: u64 = if u < 0 { (u + 4294967296).to_u64() } else { u.to_u64() }
+    for s in [0u64, 8, 16, 24] {
+        out.push(((bits >> s) & 255).to_u8())
+    }
+    out
+}
+
+priv fn ng_read_le_i32(bytes: Vec<u8>, pos: u64) -> i32 fails { NgError } {
+    if pos + 4 > bytes.len() {
+        fail .Msg { msg: "unexpected end of binary ngram cache" }
+    }
+    let u = bytes[pos].to_i64() + (bytes[pos + 1].to_i64() << 8) + (bytes[pos + 2].to_i64() << 16) + (bytes[pos + 3].to_i64() << 24)
+    if u >= 2147483648 { (u - 4294967296).to_i32() } else { u.to_i32() }
+}
+
+pub fn ng_cache_load_binary(bytes: Vec<u8>) -> Vec<NgCachePart> fails { NgError } {
+    let cache: Vec<NgCachePart> = Vec.new()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let key = ng_key_null()
+        for j in 0..NG_NGRAM_MAX {
+            let v = ng_read_le_i32(bytes, pos)?
+            pos = pos + 4
+            if j == 0 { key.t0 = v } else if j == 1 { key.t1 = v } else if j == 2 { key.t2 = v } else { key.t3 = v }
+        }
+        let ntokens = ng_read_le_i32(bytes, pos)?
+        pos = pos + 4
+        if ntokens <= 0 || ntokens > 1000000 {
+            fail .Msg { msg: std.text.join(["invalid ntokens ", std.text.show(ntokens), " in binary ngram cache"], "") }
+        }
+        let entries: Vec<NgCount> = Vec.new()
+        for _ in 0..ntokens.to_u64() {
+            let tok = ng_read_le_i32(bytes, pos)?
+            pos = pos + 4
+            let cnt = ng_read_le_i32(bytes, pos)?
+            pos = pos + 4
+            if tok < 0 || cnt <= 0 {
+                fail .Msg { msg: std.text.join(["invalid token/count (", std.text.show(tok), ", ", std.text.show(cnt), ") in binary ngram cache"], "") }
+            }
+            let t = tok.to_u32()
+            let ei = entries.len()
+            for i2 in 0..entries.len() {
+                if entries[i2].tok == t { ei = i2; break }
+            }
+            if ei == entries.len() {
+                entries.push(NgCount { tok: t, cnt: cnt })
+            } else {
+                entries[ei].cnt = cnt
+            }
+        }
+        let pi = ng_cache_find(cache, key)
+        if pi == cache.len() {
+            cache.push(NgCachePart { key: key, entries: entries })
+        } else {
+            cache[pi] = NgCachePart { key: key, entries: entries }
+        }
+    }
+    cache
+}
+
+// The oracle's ngram_cache_load over supplied data: the file bytes,
+// plus the tokenized ids when the caller took the text path (the file
+// read, UTF-8 probe and tokenizer encode are the caller's).
+priv fn ng_try_load_binary(bytes: Vec<u8>) -> Option<Vec<NgCachePart>> {
+    try {
+        .Some(ng_cache_load_binary(bytes)?)
+    } catch {
+        NgError.Msg { .. } => .None,
+    }
+}
+
+pub fn ng_cache_load(bytes: Vec<u8>, text_ids: Option<Vec<u32>>) -> Vec<NgCachePart> fails { NgError } {
+    if bytes.is_empty() { return Vec.new() }
+    let bin = ng_try_load_binary(bytes)
+    if bin is .Some(c) {
+        if !c.is_empty() { return c }
+    }
+    if text_ids is .Some(ids) {
+        let cache: Vec<NgCachePart> = Vec.new()
+        return ng_cache_update(cache, NG_NGRAM_MIN, NG_NGRAM_MAX, ids, ids.len())
+    }
+    ng_cache_load_binary(bytes)?
+}
+
+pub fn ng_cache_filter_vocab(move cache: Vec<NgCachePart>, n_vocab: u64) -> (Vec<NgCachePart>, u64) {
+    if n_vocab == 0 { return (cache, 0) }
+    let pruned: u64 = 0
+    let kept: Vec<NgCachePart> = Vec.new()
+    for part in cache {
+        let key_ok = true
+        for j in 0..NG_NGRAM_MAX {
+            let t = ng_key_at(part.key, j)
+            if !(t == NG_TOKEN_NULL || (t >= 0 && t.to_u64() < n_vocab)) { key_ok = false }
+        }
+        if !key_ok {
+            pruned = pruned + if part.entries.len() > 1 { part.entries.len() } else { 1 }
+            continue
+        }
+        let before = part.entries.len()
+        let entries: Vec<NgCount> = Vec.new()
+        for e in part.entries {
+            if e.tok.to_u64() < n_vocab { entries.push(e.clone()) }
+        }
+        pruned = pruned + (before - entries.len())
+        if !entries.is_empty() {
+            kept.push(NgCachePart { key: part.key, entries: entries })
+        }
+    }
+    (kept, pruned)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unified drafter (NgramDrafter)
+// ---------------------------------------------------------------------------
+
+pub struct NgramDrafter {
+    pub cfg: NgramConfig,
+    pub history: Vec<u32>,
+    pub eos: Vec<u32>,
+    pub map_k: Option<NgramMap>,
+    pub map_k4v: Option<NgramMap>,
+    pub mod_state: Option<NgramMod>,
+    pub cache_size: u64,
+    pub nc_context: Vec<NgCachePart>,
+    pub nc_dynamic: Vec<NgCachePart>,
+    pub nc_static: Vec<NgCachePart>,
+    pub last_used: Option<SpecType>,
+    pub last_draft_len: u64,
+    pub last_matched_n: u64,
+    pub short_cooldown: u64,
+}
+
+// Construction from supplied caches (the oracle's NgramDrafter::new
+// loads them from the configured paths; the loads are the caller's —
+// see ng_cache_load). Applies the vocab filter to both caches and
+// returns the drafter plus the pruned-entry count the oracle reports.
+pub fn ng_drafter_from_caches(move cfg: NgramConfig, move eos: Vec<u32>, nc_static_in: Vec<NgCachePart>, nc_dynamic_in: Vec<NgCachePart>) -> (NgramDrafter, u64) {
+    let (st, p1) = ng_cache_filter_vocab(nc_static_in.clone(), cfg.n_vocab)
+    let (dy, p2) = ng_cache_filter_vocab(nc_dynamic_in.clone(), cfg.n_vocab)
+    let has_k = false
+    let has_k4v = false
+    let has_mod = false
+    for t in cfg.types {
+        if t == SpecType.NgramMapK { has_k = true }
+        if t == SpecType.NgramMapK4v { has_k4v = true }
+        if t == SpecType.NgramMod { has_mod = true }
+    }
+    let d = NgramDrafter {
+        cfg: cfg,
+        history: Vec.new(),
+        eos: eos,
+        map_k: if has_k { .Some(ng_map_new(cfg.size_n, cfg.size_m, true, cfg.min_hits)) } else { .None },
+        map_k4v: if has_k4v { .Some(ng_map_new(cfg.size_n, cfg.size_m, false, cfg.min_hits)) } else { .None },
+        mod_state: if has_mod { .Some(ng_mod_new(cfg.mod_n_match, cfg.mod_n_min, cfg.draft_max)) } else { .None },
+        cache_size: 0,
+        nc_context: Vec.new(),
+        nc_dynamic: dy,
+        nc_static: st,
+        last_used: .None,
+        last_draft_len: 0,
+        last_matched_n: 0,
+        short_cooldown: 0,
+    }
+    (d, p1 + p2)
+}
+
+priv fn ng_drafter_flush(move d: NgramDrafter) -> NgramDrafter {
+    if d.cfg.lookup_cache_dynamic is .Some(_) {
+        if d.cache_size < d.history.len() {
+            let nnew = d.history.len() - d.cache_size
+            d.nc_context = ng_cache_update(d.nc_context, NG_NGRAM_MIN, NG_NGRAM_MAX, d.history, nnew)
+            d.cache_size = d.history.len()
+        }
+        if !d.nc_context.is_empty() {
+            d.nc_dynamic = ng_cache_merge(d.nc_dynamic, d.nc_context)
+        }
+    }
+    d
+}
+
+pub fn ng_drafter_reset(move d: NgramDrafter) -> NgramDrafter {
+    d = ng_drafter_flush(d)
+    d.history = Vec.new()
+    d.nc_context = Vec.new()
+    d.cache_size = 0
+    d.last_used = .None
+    d.last_draft_len = 0
+    d.last_matched_n = 0
+    d.short_cooldown = 0
+    let mk = d.map_k
+    d.map_k = .None
+    if mk is .Some(m) { d.map_k = .Some(ng_map_begin(m, Vec.new())) }
+    let mk4 = d.map_k4v
+    d.map_k4v = .None
+    if mk4 is .Some(m) { d.map_k4v = .Some(ng_map_begin(m, Vec.new())) }
+    d
+}
+
+pub fn ng_drafter_begin(move d: NgramDrafter, move prompt: Vec<u32>) -> NgramDrafter {
+    let extends = prompt.len() >= d.history.len() && ng_seq_eq(prompt, 0, d.history, 0, d.history.len())
+    if !extends {
+        d = ng_drafter_flush(d)
+        d.nc_context = Vec.new()
+        d.cache_size = 0
+    }
+    d.history = prompt
+    d.last_used = .None
+    d.last_draft_len = 0
+    d.last_matched_n = 0
+    d.short_cooldown = 0
+    let mk = d.map_k
+    d.map_k = .None
+    if mk is .Some(m) { d.map_k = .Some(ng_map_begin(m, d.history)) }
+    let mk4 = d.map_k4v
+    d.map_k4v = .None
+    if mk4 is .Some(m) { d.map_k4v = .Some(ng_map_begin(m, d.history)) }
+    let mm = d.mod_state
+    d.mod_state = .None
+    if mm is .Some(m) { d.mod_state = .Some(ng_mod_begin(m, d.history)) }
+    d
+}
+
+pub fn ng_drafter_draft(move d: NgramDrafter, sampled: u32, max_draft: u64) -> (NgramDrafter, Vec<u32>) {
+    let cap = if max_draft < d.cfg.draft_max { max_draft } else { d.cfg.draft_max }
+    d.last_used = .None
+    d.last_draft_len = 0
+    d.last_matched_n = 0
+    if cap == 0 { return (d, Vec.new()) }
+    let out: Vec<u32> = Vec.new()
+    for ty in d.cfg.types {
+        let res: Vec<u32> = Vec.new()
+        let mn: u64 = 0
+        if ty == SpecType.Suffix {
+            if d.short_cooldown == 0 {
+                let (r, n2) = ng_suffix_draft_with_order(d.history, sampled, cap, d.eos)
+                res = r.clone()
+                mn = n2
+            }
+        } else if ty == SpecType.NgramSimple {
+            let r0 = ng_simple_draft_eos(d.history, sampled, d.cfg.size_n, d.cfg.size_m, cap, d.eos)
+            res = r0.clone()
+            mn = if r0.is_empty() { 0 } else { d.cfg.size_n }
+            if res.is_empty() && d.short_cooldown == 0 {
+                if d.cfg.size_n > 6 {
+                    let r1 = ng_simple_draft_eos(d.history, sampled, 6, d.cfg.size_m, cap, d.eos)
+                    if !r1.is_empty() { res = r1.clone(); mn = 6 }
+                }
+                if res.is_empty() && d.cfg.size_n > 4 {
+                    let cap8 = if cap < 8 { cap } else { 8 }
+                    let r2 = ng_simple_draft_eos(d.history, sampled, 4, d.cfg.size_m, cap8, d.eos)
+                    if !r2.is_empty() { res = r2.clone(); mn = 4 }
+                }
+            }
+        } else if ty == SpecType.NgramMapK {
+            let mk = d.map_k
+            d.map_k = .None
+            if mk is .Some(m) {
+                let (m2, r) = ng_map_draft(m, d.history, sampled, cap)
+                d.map_k = .Some(m2)
+                res = r.clone()
+            }
+        } else if ty == SpecType.NgramMapK4v {
+            let mk4 = d.map_k4v
+            d.map_k4v = .None
+            if mk4 is .Some(m) {
+                let (m2, r) = ng_map_draft(m, d.history, sampled, cap)
+                d.map_k4v = .Some(m2)
+                res = r.clone()
+            }
+        } else if ty == SpecType.NgramMod {
+            let mm = d.mod_state
+            d.mod_state = .None
+            if mm is .Some(m) {
+                let (m2, r) = ng_mod_draft(m, d.history, sampled, cap)
+                d.mod_state = .Some(m2)
+                res = r.clone()
+            }
+        } else if ty == SpecType.NgramCache {
+            let inp: Vec<u32> = Vec.new()
+            for t in d.history { inp.push(t) }
+            inp.push(sampled)
+            if d.cache_size < inp.len() {
+                let nnew = inp.len() - d.cache_size
+                d.nc_context = ng_cache_update(d.nc_context, NG_NGRAM_MIN, NG_NGRAM_MAX, inp, nnew)
+                d.cache_size = inp.len()
+            }
+            let exact = if d.short_cooldown == 0 {
+                ng_simple_draft_eos(d.history, sampled, 6, d.cfg.size_m, cap, d.eos)
+            } else { Vec.new() }
+            if !exact.is_empty() {
+                res = exact.clone()
+                mn = 6
+            } else if d.short_cooldown == 0 || !d.nc_static.is_empty() || !d.nc_dynamic.is_empty() {
+                let cache_cap = if d.nc_static.is_empty() && d.nc_dynamic.is_empty() {
+                    if cap < 6 { cap } else { 6 }
+                } else { cap }
+                res = ng_cache_draft(d.history, sampled, cache_cap, 2, NG_NGRAM_MAX, d.nc_context, d.nc_dynamic, d.nc_static)
+            }
+        }
+        if !res.is_empty() {
+            d.last_used = .Some(ty)
+            d.last_matched_n = mn
+            out = res.clone()
+            break
+        }
+    }
+    if out.is_empty() {
+        let has_cache_type = false
+        for t in d.cfg.types { if t == SpecType.NgramCache { has_cache_type = true } }
+        if !has_cache_type && (!d.nc_static.is_empty() || !d.nc_dynamic.is_empty()) {
+            let res = ng_cache_draft(d.history, sampled, cap, 3, NG_NGRAM_MAX, Vec.new(), d.nc_dynamic, d.nc_static)
+            if !res.is_empty() {
+                d.last_used = .Some(SpecType.NgramCache)
+                out = res
+            }
+        }
+    }
+    let pos = out.len()
+    for i in 0..out.len() {
+        if ng_contains(d.eos, out[i]) { pos = i + 1; break }
+    }
+    if pos < out.len() { out = ng_sub(out, 0, pos) }
+    if d.cfg.n_vocab > 0 {
+        let cut = out.len()
+        for i in 0..out.len() {
+            if out[i].to_u64() >= d.cfg.n_vocab { cut = i; break }
+        }
+        if cut < out.len() { out = ng_sub(out, 0, cut) }
+    }
+    d.last_draft_len = out.len()
+    (d, out)
+}
+
+// draft_with_order: the matched prefix order (0 for non-suffix drafters).
+pub fn ng_drafter_draft_with_order(move d: NgramDrafter, sampled: u32, max_draft: u64) -> (NgramDrafter, Vec<u32>, u64) {
+    let (d2, out) = ng_drafter_draft(d, sampled, max_draft)
+    let n = if out.is_empty() { 0 } else { d2.last_matched_n }
+    (d2, out, n)
+}
+
+pub fn ng_drafter_accept(move d: NgramDrafter, accepted_tokens: Vec<u32>) -> NgramDrafter {
+    let n_accepted_drafts = ng_sat_sub(accepted_tokens.len(), 1)
+    if d.short_cooldown > 0 { d.short_cooldown = d.short_cooldown - 1 }
+    if d.last_draft_len > 0 && n_accepted_drafts == 0 {
+        d.short_cooldown = 8
+    }
+    if d.last_used is .Some(u) {
+        if u == SpecType.NgramMapK {
+            let mk = d.map_k
+            d.map_k = .None
+            if mk is .Some(m) { d.map_k = .Some(ng_map_accept(m, n_accepted_drafts)) }
+        } else if u == SpecType.NgramMapK4v {
+            let mk4 = d.map_k4v
+            d.map_k4v = .None
+            if mk4 is .Some(m) { d.map_k4v = .Some(ng_map_accept(m, n_accepted_drafts)) }
+        } else if u == SpecType.NgramMod {
+            let mm = d.mod_state
+            d.mod_state = .None
+            if mm is .Some(m) { d.mod_state = .Some(ng_mod_accept(m, n_accepted_drafts)) }
+        }
+    }
+    for t in accepted_tokens { d.history.push(t) }
+    d
+}
+
+// The bytes save_dynamic would write for the dynamic cache (the
+// oracle writes them to cfg.lookup_cache_dynamic; the write is the
+// caller's). None when no dynamic cache is configured or it is empty.
+pub fn ng_drafter_save_dynamic_bytes(move d: NgramDrafter) -> (NgramDrafter, Option<Vec<u8>>) {
+    d = ng_drafter_flush(d)
+    if d.cfg.lookup_cache_dynamic is .None { return (d, .None) }
+    if d.nc_dynamic.is_empty() { return (d, .None) }
+    (d, .Some(ng_cache_save_bytes(d.nc_dynamic)))
+}
+
+// ---------------------------------------------------------------------------
+// Tests (the oracle's seven, verbatim in expectation; the fs roundtrip
+// runs over the ported byte builder + parser, per the header).
+// ---------------------------------------------------------------------------
+
+priv fn ng_range(lo: u32, hi: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let v = lo
+    while v <= hi { out.push(v); v = v + 1 }
+    out
+}
+
+test "ngram simple finds exact match and respects draft max" {
+    let tokens = ng_range(1, 80)
+    for t in ng_range(20, 30) { tokens.push(t) }
+    let draft = ng_simple_draft(tokens, 31, 12, 48, 16)
+    assert draft == ng_range(32, 47)
+}
+
+test "ngram map k and k4v draft and adapt acceptance" {
+    let tokens = ng_range(1, 100)
+    for t in ng_range(10, 20) { tokens.push(t) }
+    let map = ng_map_new(12, 16, true, 1)
+    map = ng_map_begin(map, tokens)
+    let (map2, d1) = ng_map_draft(map, tokens, 21, 16)
+    assert d1 == ng_range(22, 37)
+    let map3 = ng_map_accept(map2, 5)
+    let (_, d2) = ng_map_draft(map3, tokens, 21, 16)
+    assert d2.len() == 5
+}
+
+test "ngram mod hashes and drafts long sequences" {
+    let prompt = ng_range(100, 199)
+    let md = ng_mod_new(8, 2, 16)
+    md = ng_mod_begin(md, prompt)
+    let ctx = prompt.clone()
+    for i in 10..17 { ctx.push(prompt[i]) }
+    let (_, draft) = ng_mod_draft(md, ctx, prompt[17], 12)
+    assert draft == ng_sub(prompt, 18, 12)
+}
+
+test "ngram cache roundtrip and draft" {
+    let seq: Vec<u32> = [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 10, 20, 30, 40, 50]
+    let cache: Vec<NgCachePart> = Vec.new()
+    cache = ng_cache_update(cache, 1, 4, seq, seq.len())
+    let bytes = ng_cache_save_bytes(cache)
+    let loaded = ng_cache_load_binary(bytes)?
+    assert cache.len() == loaded.len()
+    let draft = ng_cache_draft([10, 20], 30, 4, 1, 4, loaded, Vec.new(), Vec.new())
+    assert draft == [40, 50, 10, 20]
+}
+
+test "ngram cache draft short history" {
+    let empty: Vec<NgCachePart> = Vec.new()
+    let draft = ng_cache_draft(Vec.new(), 42, 4, 1, 4, empty, empty, empty)
+    assert draft.is_empty()
+    let c: Vec<NgCachePart> = Vec.new()
+    c = ng_cache_update(c, 1, 4, Vec.new(), 1)
+    c = ng_cache_update(c, 1, 4, [42], 1)
+    assert c.is_empty()
+}
+
+test "ngram cache vocab filter" {
+    let cross: Vec<u32> = [10, 20, 231622, 10, 20, 231622, 10, 20, 231622]
+    let valid: Vec<u32> = [10, 20, 30, 10, 20, 30, 10, 20, 30]
+    let cache: Vec<NgCachePart> = Vec.new()
+    cache = ng_cache_update(cache, 1, 4, cross, cross.len())
+    cache = ng_cache_update(cache, 1, 4, valid, valid.len())
+    let cfg = ng_config_default()
+    cfg.types = [SpecType.NgramCache]
+    cfg.n_vocab = 151936
+    cfg.lookup_cache_static = .Some("supplied")
+    let (drafter, _) = ng_drafter_from_caches(cfg, Vec.new(), cache, Vec.new())
+    let drafter2 = ng_drafter_begin(drafter, [10])
+    let (_, drafted) = ng_drafter_draft(drafter2, 20, 8)
+    for t in drafted { assert t.to_u64() < 151936 }
+    assert drafted.len() > 0 && drafted[0] == 30
+}
+
+test "ngram cache try draft primary indexes by ngram len" {
+    let seq: Vec<u32> = [10, 20, 30, 40]
+    let cache: Vec<NgCachePart> = Vec.new()
+    cache = ng_cache_update(cache, 2, 4, seq, seq.len())
+    let draft = ng_cache_draft([10, 20], 30, 2, 2, 4, cache, Vec.new(), Vec.new())
+    assert draft == [40]
+}
