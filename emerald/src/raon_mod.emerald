@@ -1,0 +1,437 @@
+// EmeraldStrata — emerald/src/raon_mod.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/raon/mod.rs (188 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 15): the family's CONFIG surface is
+// ported completely — ARCH ("raon1", read from the oracle
+// source), RaonConfig and raon_config_from_gguf in full
+// (the head_count_kv / is_rda derivation with both
+// validations, the conv_kernel == 4 and kda.head_dim gates,
+// gate_lower_bound's finite filter, the MLA key/rope gate,
+// hyper_connection range, leading_dense bound, exp_norm's
+// Bool-or-integer read, n_ff_exp's array-first read, the
+// reasoning_effort block — alpha/names/default/layers with
+// the default names [low, medium, high] and the MoE-range
+// layer gate — and both closing validations, all with the
+// oracle's error strings), the context_length default
+// 32768 under crate::ctx_limit, and effort_alpha_for.
+// The oracle file has no Rust tests; the tests below are
+// the port's own, over in-memory fixtures carrying the
+// metadata the derivation reads.
+//
+// Declared differences (honest, not silent):
+//   - anyhow::Result becomes `fails { RaonError }` with the
+//     oracle's message text carried in Msg (the config
+//     ports' convention); a missing or mistyped key fails
+//     with the key name, as the oracle's with_context does.
+//   - raon_config_from_gguf takes the --ctx global as a
+//     parameter (crate::ctx_limit reads a process global
+//     the CLI sets).
+//   - The submodule declarations (chat, dflash, forward)
+//     are family wiring, not values: the ported family
+//     modules live flat in emerald/src when their phases
+//     land.
+
+namespace emeraldstrata
+
+pub enum RaonError {
+    Msg { msg: str },
+}
+
+// GGUF architecture of KRAFTON Raon-1 mini.
+pub const RAON_ARCH: str = "raon1"
+
+@derive(Show)
+pub struct RaonConfig {
+    pub n_layer: u64,
+    pub n_ctx: u64,
+    pub n_embd: u64,
+    pub n_vocab: u64,
+    pub n_head: u64,
+    // `true` for RDA (linear delta attention) layers
+    // (head_count_kv == 0), `false` for MLA layers
+    // (head_count_kv == 1).
+    pub is_rda: Vec<bool>,
+    pub d_conv: u64,
+    pub dt_rank: u64,
+    pub rda_hd: u64,
+    pub gate_lower_bound: Option<f32>,
+    pub q_lora_rank: u64,
+    pub kv_lora_rank: u64,
+    pub qk_rope_hd: u64,
+    pub mla_key_len: u64,
+    pub mla_val_len: u64,
+    pub eps: f32,
+    pub latent_eps: f32,
+    pub hc: u64,
+    pub hc_eps: f32,
+    pub hc_mag: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub n_dense: u64,
+    pub n_ff: u64,
+    pub n_ff_exp: u64,
+    pub n_expert: u64,
+    pub n_used: u64,
+    pub n_shared: u64,
+    pub exp_scale: f32,
+    pub exp_norm: bool,
+    pub effort_names: Vec<str>,
+    pub effort_alpha: Vec<f32>,
+    pub effort_default: Option<u64>,
+    pub effort_layers: Vec<bool>,
+}
+
+priv fn raon_key(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(RAON_ARCH.clone())
+    parts.push(".")
+    parts.push(s.clone())
+    std.text.join(parts, "")
+}
+
+priv fn raon_u(g: Gguf, s: str) -> u64 fails { RaonError } {
+    let key = raon_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn raon_f(g: Gguf, s: str) -> f32 fails { RaonError } {
+    let key = raon_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn raon_arr_u(g: Gguf, s: str) -> Vec<u64> fails { RaonError } {
+    let key = raon_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<u64> = Vec.new()
+            for x in a {
+                if x.as_u64() is .Some(m) { out.push(m) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn raon_suffix(a: str, x: u64, b: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a.clone())
+    parts.push(std.text.show(x))
+    parts.push(b.clone())
+    std.text.join(parts, "")
+}
+
+priv fn raon_msg1(a: str, x: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a.clone())
+    parts.push(std.text.show(x))
+    std.text.join(parts, "")
+}
+
+priv fn raon_msg3(a: str, x: u64, b: str, y: u64, c: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a.clone())
+    parts.push(std.text.show(x))
+    parts.push(b.clone())
+    parts.push(std.text.show(y))
+    parts.push(c.clone())
+    std.text.join(parts, "")
+}
+
+pub fn raon_config_from_gguf(g: Gguf, ctx_global: u64) -> RaonConfig fails { RaonError } {
+    let n_layer = raon_u(g, "block_count")?
+    let n_embd = raon_u(g, "embedding_length")?
+    let n_head = raon_u(g, "attention.head_count")?
+    let head_count_kv = raon_arr_u(g, "attention.head_count_kv")?
+    if head_count_kv.len() != n_layer {
+        fail .Msg { msg: raon_msg3("raon1.attention.head_count_kv len ", head_count_kv.len(), " != ", n_layer, "") }
+    }
+    let is_rda: Vec<bool> = Vec.new()
+    let n_rda = 0u64
+    for i in 0..head_count_kv.len() {
+        let kv = head_count_kv[i]
+        if !(kv == 0 || kv == 1) {
+            fail .Msg { msg: raon_msg3("raon1 layer ", i, " head_count_kv must be 0 (RDA) or 1 (MLA), got ", kv, "") }
+        }
+        is_rda.push(kv == 0)
+        if kv == 0 { n_rda = n_rda + 1 }
+    }
+    if !(n_rda > 0 && n_rda < n_layer) {
+        fail .Msg { msg: raon_msg3("raon1 requires both RDA and MLA layers (got ", n_rda, "/", n_layer, " RDA)") }
+    }
+    let d_conv = raon_u(g, "ssm.conv_kernel")?
+    if d_conv != 4 {
+        fail .Msg { msg: raon_msg1("raon1 ssm.conv_kernel must be 4, got ", d_conv) }
+    }
+    let dt_rank = raon_u(g, "ssm.time_step_rank")?
+    let rda_hd = raon_u(g, "kda.head_dim")?
+    if !(rda_hd == 16 || rda_hd == 32 || rda_hd == 64 || rda_hd == 128) {
+        fail .Msg { msg: raon_msg1("unsupported raon1 kda.head_dim ", rda_hd) }
+    }
+    let gate_lower_bound: Option<f32> = if g.meta.lookup(raon_key("kda.gate_lower_bound")) is .Some(v) {
+        if v.as_f32() is .Some(x) { if std.f32.is_finite(x) { .Some(x) } else { .None } } else { .None }
+    } else { .None }
+    let q_lora_rank = raon_u(g, "attention.q_lora_rank")?
+    let kv_lora_rank = raon_u(g, "attention.kv_lora_rank")?
+    let qk_rope_hd = raon_u(g, "rope.dimension_count")?
+    let mla_key_len = raon_u(g, "attention.key_length_mla")?
+    let mla_val_len = raon_u(g, "attention.value_length_mla")?
+    if !(mla_key_len > qk_rope_hd) {
+        fail .Msg { msg: raon_msg3("raon1 MLA key_len ", mla_key_len, " <= rope dim ", qk_rope_hd, "") }
+    }
+    let hc = raon_u(g, "hyper_connection.count")?
+    if !(hc >= 2 && hc <= 8) {
+        fail .Msg { msg: raon_suffix("raon1 hyper_connection.count ", hc, " not in 2..=8") }
+    }
+    let n_dense = raon_u(g, "leading_dense_block_count")?
+    if n_dense > n_layer {
+        fail .Msg { msg: raon_msg3("raon1 leading_dense_block_count ", n_dense, " > ", n_layer, "") }
+    }
+    let exp_norm = if g.meta.lookup(raon_key("expert_weights_norm")) is .Some(v) {
+        if v is .Bool(b) { b } else {
+            if v.as_u64() is .Some(n) { n != 0 } else { fail .Msg { msg: raon_key("expert_weights_norm") } }
+        }
+    } else {
+        fail .Msg { msg: raon_key("expert_weights_norm") }
+    }
+    let n_ff_exp = if g.meta.lookup(raon_key("expert_feed_forward_length")) is .Some(v) {
+        if v is .Arr(a) {
+            if a.is_empty() { fail .Msg { msg: "empty expert_feed_forward_length" } }
+            if a[0].as_u64() is .Some(n) { n } else { fail .Msg { msg: raon_key("expert_feed_forward_length") } }
+        } else {
+            if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: raon_key("expert_feed_forward_length") } }
+        }
+    } else {
+        fail .Msg { msg: raon_key("expert_feed_forward_length") }
+    }
+    let effort_names: Vec<str> = Vec.new()
+    let effort_alpha: Vec<f32> = Vec.new()
+    let effort_default: Option<u64> = .None
+    let effort_layers: Vec<bool> = Vec.new()
+    for _ in 0..n_layer { effort_layers.push(false) }
+    if g.meta.lookup(raon_key("reasoning_effort.alpha")) is .Some(av) {
+        if av.as_arr() is .Some(a) {
+            for x in a {
+                if x.as_f32() is .Some(fx) { effort_alpha.push(fx) } else { fail .Msg { msg: "reasoning_effort.alpha entry" } }
+            }
+        } else {
+            fail .Msg { msg: "reasoning_effort.alpha" }
+        }
+        if g.meta.lookup(raon_key("reasoning_effort.names")) is .Some(nv) {
+            if nv.as_arr() is .Some(a) {
+                for x in a {
+                    if x.as_str() is .Some(sn) { effort_names.push(sn) } else { fail .Msg { msg: "reasoning_effort.names entry" } }
+                }
+            } else {
+                fail .Msg { msg: "reasoning_effort.names" }
+            }
+        } else {
+            effort_names.push("low")
+            effort_names.push("medium")
+            effort_names.push("high")
+        }
+        if !(effort_names.len() == effort_alpha.len() && !effort_alpha.is_empty()) {
+            fail .Msg { msg: "raon1 reasoning_effort mismatch" }
+        }
+        if g.meta.lookup(raon_key("reasoning_effort.default")) is .Some(dv) {
+            if dv.as_str() is .Some(want) {
+                for i in 0..effort_names.len() {
+                    if effort_names[i] == want { effort_default = .Some(i) }
+                }
+            }
+        }
+        for il in raon_arr_u(g, "reasoning_effort.layers")? {
+            if !(il >= n_dense && il < n_layer) {
+                fail .Msg { msg: raon_suffix("raon1 reasoning_effort layer ", il, " out of MoE range") }
+            }
+            effort_layers[il] = true
+        }
+    }
+    let n_expert = raon_u(g, "expert_count")?
+    let n_used = raon_u(g, "expert_used_count")?
+    if !(n_embd > 0 && n_head > 0 && dt_rank > 0 && q_lora_rank > 0 && kv_lora_rank > 0) {
+        fail .Msg { msg: "raon1 has a zero dimension" }
+    }
+    if !(n_dense == n_layer || (n_used >= 1 && n_used <= n_expert)) {
+        fail .Msg { msg: raon_msg3("raon1 expert_used_count ", n_used, " not in 1..=", n_expert, "") }
+    }
+    let n_vocab = if g.tensors.lookup("token_embd.weight") is .Some(t) {
+        if t.dims.len() >= 2 { t.dims[1] } else { fail .Msg { msg: "missing token_embd.weight" } }
+    } else {
+        fail .Msg { msg: "missing token_embd.weight" }
+    }
+    let n_ctx_train = if g.meta.lookup(raon_key("context_length")) is .Some(v) {
+        if v.as_u64() is .Some(m) { m } else { 32768 }
+    } else { 32768 }
+    RaonConfig {
+        n_layer: n_layer,
+        n_ctx: muse_ctx_limit(ctx_global, n_ctx_train),
+        n_embd: n_embd,
+        n_vocab: n_vocab,
+        n_head: n_head,
+        is_rda: is_rda,
+        d_conv: d_conv,
+        dt_rank: dt_rank,
+        rda_hd: rda_hd,
+        gate_lower_bound: gate_lower_bound,
+        q_lora_rank: q_lora_rank,
+        kv_lora_rank: kv_lora_rank,
+        qk_rope_hd: qk_rope_hd,
+        mla_key_len: mla_key_len,
+        mla_val_len: mla_val_len,
+        eps: raon_f(g, "attention.layer_norm_rms_epsilon")?,
+        latent_eps: raon_f(g, "attention.latent_norm_rms_epsilon")?,
+        hc: hc,
+        hc_eps: raon_f(g, "hyper_connection.epsilon")?,
+        hc_mag: raon_f(g, "hyper_connection.magnitude")?,
+        situ_beta: raon_f(g, "activation.situ_beta")?,
+        situ_linear_beta: raon_f(g, "activation.situ_linear_beta")?,
+        n_dense: n_dense,
+        n_ff: raon_u(g, "feed_forward_length")?,
+        n_ff_exp: n_ff_exp,
+        n_expert: n_expert,
+        n_used: n_used,
+        n_shared: raon_u(g, "expert_shared_count")?,
+        exp_scale: raon_f(g, "expert_weights_scale")?,
+        exp_norm: exp_norm,
+        effort_names: effort_names,
+        effort_alpha: effort_alpha,
+        effort_default: effort_default,
+        effort_layers: effort_layers,
+    }
+}
+
+// Resolve an effort name (`none|low|medium|high|xhigh|max`)
+// to its steering alpha (0.0 when disabled).
+pub fn raon_effort_alpha_for(c: RaonConfig, effort: Option<str>, think: bool) -> f32 {
+    if c.effort_alpha.is_empty() { return 0.0 }
+    if effort is .Some(name0) {
+        let name = std.text.trim(name0)
+        if !name.is_empty() {
+            for i in 0..c.effort_names.len() {
+                if c.effort_names[i] == name { return c.effort_alpha[i] }
+            }
+        }
+    }
+    if !think {
+        for i in 0..c.effort_names.len() {
+            if c.effort_names[i] == "none" { return c.effort_alpha[i] }
+        }
+        return 0.0
+    }
+    if c.effort_default is .Some(i) { c.effort_alpha[i] } else { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the port's own (the oracle file has no Rust tests),
+// over in-memory fixtures carrying the metadata the
+// derivation reads.
+// ---------------------------------------------------------------------------
+
+priv fn raon_test_gguf(with_effort: bool) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str(RAON_ARCH))
+    meta.insert(raon_key("block_count"), .U32(4))
+    meta.insert(raon_key("embedding_length"), .U32(8))
+    meta.insert(raon_key("attention.head_count"), .U32(2))
+    let kv: Vec<Value> = Vec.new()
+    for x in [0u64, 1, 0, 1] { kv.push(.U32(x.to_u32())) }
+    meta.insert(raon_key("attention.head_count_kv"), .Arr(kv))
+    meta.insert(raon_key("ssm.conv_kernel"), .U32(4))
+    meta.insert(raon_key("ssm.time_step_rank"), .U32(2))
+    meta.insert(raon_key("kda.head_dim"), .U32(64))
+    meta.insert(raon_key("attention.q_lora_rank"), .U32(4))
+    meta.insert(raon_key("attention.kv_lora_rank"), .U32(4))
+    meta.insert(raon_key("rope.dimension_count"), .U32(16))
+    meta.insert(raon_key("attention.key_length_mla"), .U32(32))
+    meta.insert(raon_key("attention.value_length_mla"), .U32(32))
+    meta.insert(raon_key("hyper_connection.count"), .U32(4))
+    meta.insert(raon_key("leading_dense_block_count"), .U32(1))
+    meta.insert(raon_key("expert_weights_norm"), .Bool(true))
+    meta.insert(raon_key("expert_feed_forward_length"), .U32(32))
+    meta.insert(raon_key("expert_count"), .U32(8))
+    meta.insert(raon_key("expert_used_count"), .U32(2))
+    meta.insert(raon_key("expert_shared_count"), .U32(1))
+    meta.insert(raon_key("feed_forward_length"), .U32(16))
+    meta.insert(raon_key("attention.layer_norm_rms_epsilon"), .F32(0.00001))
+    meta.insert(raon_key("attention.latent_norm_rms_epsilon"), .F32(0.00001))
+    meta.insert(raon_key("hyper_connection.epsilon"), .F32(0.00001))
+    meta.insert(raon_key("hyper_connection.magnitude"), .F32(1.0))
+    meta.insert(raon_key("activation.situ_beta"), .F32(1.0))
+    meta.insert(raon_key("activation.situ_linear_beta"), .F32(1.0))
+    meta.insert(raon_key("expert_weights_scale"), .F32(1.0))
+    if with_effort {
+        let al: Vec<Value> = Vec.new()
+        for x in [0.0f32, 0.5, 1.0] { al.push(.F32(x)) }
+        meta.insert(raon_key("reasoning_effort.alpha"), .Arr(al))
+        meta.insert(raon_key("reasoning_effort.default"), .Str("medium"))
+        let ly: Vec<Value> = Vec.new()
+        ly.push(.U32(2))
+        meta.insert(raon_key("reasoning_effort.layers"), .Arr(ly))
+    }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [8, 16], ty: 0, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+test "raon config derives the hybrid layout" {
+    let c = raon_config_from_gguf(raon_test_gguf(false), 0)?
+    assert c.n_layer == 4 && c.n_vocab == 16 && c.n_ctx == 32768
+    assert c.is_rda == [true, false, true, false]
+    assert c.d_conv == 4 && c.rda_hd == 64 && c.hc == 4
+    assert c.exp_norm && c.n_ff_exp == 32 && c.n_ff == 16
+    assert c.gate_lower_bound == .None
+    assert c.effort_alpha.is_empty() && c.effort_layers == [false, false, false, false]
+    assert raon_effort_alpha_for(c, .Some("high"), true) == 0.0
+}
+
+test "raon config effort steering" {
+    let c = raon_config_from_gguf(raon_test_gguf(true), 0)?
+    // Names default to [low, medium, high]; default resolves
+    // to "medium".
+    assert c.effort_names == ["low", "medium", "high"]
+    assert c.effort_default == .Some(1)
+    assert c.effort_layers == [false, false, true, false]
+    assert raon_effort_alpha_for(c, .Some("high"), true) == 1.0
+    assert raon_effort_alpha_for(c, .Some(" low "), true) == 0.0
+    assert raon_effort_alpha_for(c, .None, true) == 0.5
+    // No "none" name in the table: think=false gives 0.0.
+    assert raon_effort_alpha_for(c, .None, false) == 0.0
+    assert raon_effort_alpha_for(c, .Some("bogus"), true) == 0.5
+}
+
+test "raon config rejects bad layouts" {
+    // All-MLA: no RDA layers.
+    let g = raon_test_gguf(false)
+    let kv: Vec<Value> = Vec.new()
+    for x in [1u64, 1, 1, 1] { kv.push(.U32(x.to_u32())) }
+    g.meta.insert(raon_key("attention.head_count_kv"), .Arr(kv))
+    let bad = try { raon_config_from_gguf(g, 0)?; false } catch { _ => true }
+    assert bad
+    // conv_kernel != 4.
+    let g2 = raon_test_gguf(false)
+    g2.meta.insert(raon_key("ssm.conv_kernel"), .U32(3))
+    let bad2 = try { raon_config_from_gguf(g2, 0)?; false } catch { _ => true }
+    assert bad2
+    // An effort layer below the dense prefix is out of the
+    // MoE range.
+    let g3 = raon_test_gguf(true)
+    let ly: Vec<Value> = Vec.new()
+    ly.push(.U32(0))
+    g3.meta.insert(raon_key("reasoning_effort.layers"), .Arr(ly))
+    let bad3 = try { raon_config_from_gguf(g3, 0)?; false } catch { _ => true }
+    assert bad3
+}
