@@ -1,0 +1,1006 @@
+// EmeraldStrata — emerald/src/term.emerald
+//
+// Port of src/term.rs (1,789 LOC): terminal styling and the live
+// status/progress display. Ported pure, over supplied data:
+//
+//   - the styling decision (term_wanted / term_progress_enabled) over
+//     supplied tty flags, env values and the Windows VT result,
+//   - paint / status_on / status (the wall clock arrives as supplied
+//     (h, m, s); the clock text is term_clock), hl and prompt,
+//   - the token counters (TermCounters: prefilled / decoded / reused /
+//     reuse base / hide-decode point) as value transitions, including
+//     decoded's hide trigger as a returned flag,
+//   - every text formatter: counts (plain, progress, compact), rates,
+//     durations, ETA, the calibration progress/result lines, the
+//     draft/expert/quality status lines, the AVG/LAST server lines and
+//     speed_line,
+//   - the paired-column layout (paired_column_width, fit_column,
+//     paired_text) and the Braille graph (graph_column_width,
+//     graph_height, braille_row_bits, braille_graph, push_graph_sample),
+//   - the prefill bar's pure core (term_prefill_bar: total/completed,
+//     bar width, ETA label and message text) and the whole draw_rows
+//     message computation (term_draw_messages over a supplied TermRun
+//     view, TermSample and terminal width, incl. set_graph_rows as
+//     term_graph_rows),
+//   - the Run field transitions that are pure arithmetic:
+//     server_sample's totals, the Live prefill goal/cached trackers,
+//     quality / server_quality replacement, and the calibration
+//     sample start/done transitions,
+//   - the indicatif style templates and tick characters as data.
+//
+// NOT PORTED, declared: err()/out() themselves (OnceLock + IsTerminal
+// + the Windows console-mode FFI; their decision is term_wanted over
+// supplied values), local_hms (libc localtime_r / GetLocalTime FFI;
+// the fallback branch's UTC arithmetic is term_clock_fallback),
+// terminal_width (console crate size probe), the ProgressBar /
+// MultiProgress handles and every set_message/set_style/tick call
+// (term_draw_messages computes the texts; applying them is the
+// caller's), status_worker (thread + Mutex/Condvar loop; its per-step
+// arithmetic is the ported sample_rate / push_graph_sample /
+// speed_line over TermCounters snapshots), the Live / CalibrationLive
+// / ServerStatus lifecycles and Drop impls (the shared Run global,
+// its Mutex and the worker wakeups), say's eprintln and MultiProgress
+// suspend, and the say!/detail! macros. Durations arrive as f64
+// seconds (Duration::as_secs_f64) plus whole seconds where the oracle
+// reads as_secs. Env values arrive as Option<str>; non-Unicode env
+// values are outside the port's domain. Float text goes through
+// serve's srv_fmt_fixed (shortest-digit basis, Phase 23 declared).
+
+namespace emeraldstrata
+
+// --- Constants (src/term.rs) ---
+
+pub fn term_max_graph_columns() -> u64 { 50 }
+pub fn term_max_graph_samples() -> u64 { 100 }
+pub fn term_max_prefill_column_width() -> u64 { 30 }
+pub fn term_graph_rows_count() -> u64 { 4 }
+
+// Braille dot tables, top row first (the oracle's
+// BRAILLE_DOTS_PER_COLUMN / BRAILLE_DOTS_PER_RIGHT_COLUMN).
+pub fn term_braille_dots_left() -> Vec<u32> { [0x40, 0x04, 0x02, 0x01] }
+pub fn term_braille_dots_right() -> Vec<u32> { [0x80, 0x20, 0x10, 0x08] }
+
+// The header spinner's tick characters (note the trailing space).
+pub fn term_spinner_tick_chars() -> str { "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ " }
+
+// The indicatif progress characters of the prefill styles.
+pub fn term_progress_chars() -> str { "─╸ " }
+
+// Style template texts (indicatif itself is NOT PORTED; the templates
+// are the data the styles are built from).
+pub fn term_plain_template() -> str { "{wide_msg:!}" }
+pub fn term_msg_template() -> str { "{msg}" }
+pub fn term_header_template(on: bool) -> str {
+    if on { "{spinner:.cyan.bold} {wide_msg:!}" } else { "{spinner} {wide_msg:!}" }
+}
+pub fn term_prefill_bar_template(on: bool) -> str {
+    if on { "{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}" } else { "{prefix} {bar:12} {wide_msg:!}" }
+}
+pub fn term_prefill_progress_template(bar_width: u64) -> str {
+    "{bar:${bar_width}.green/green} {msg}"
+}
+
+// --- Small helpers ---
+
+priv fn term_sat_sub(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0 } }
+priv fn term_sat_add(a: u64, b: u64) -> u64 {
+    let s = std.u64.wrapping_add(a, b)
+    if s < a { std.u64.MAX } else { s }
+}
+
+priv fn term_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c in s.chars() { let x: u32 = c; out.push(x) }
+    out
+}
+
+priv fn term_str_from_cps(cs: Vec<u32>) -> str {
+    let b: Vec<u8> = Vec.new()
+    for c in cs { for x in utf8_encode(c) { b.push(x) } }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn term_repeat(s: str, n: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < n { out.push(s.clone()); i = i + 1 }
+    out
+}
+
+// The text after the first `n` bytes of `s` (the caller guarantees a
+// char boundary, as the oracle's ASCII prefixes do).
+priv fn term_drop_bytes(s: str, n: u64) -> str {
+    let b = std.bytes.of_str(s.clone())
+    if n >= b.len() { return "" }
+    std.text.from_utf8_lossy(b[n..b.len()])
+}
+
+// {:02} for the clock fields (the oracle's values are 0..=59 / 0..=23;
+// Rust pads a two-digit minimum, wider values print in full).
+priv fn term_pad2(v: i64) -> str {
+    if v >= 0 && v < 10 { "0${std.text.show(v)}" } else { std.text.show(v) }
+}
+
+// Rust f64::round (half away from zero) then `as usize` (saturating),
+// the oracle's rate-to-count cast.
+priv fn term_round_to_u64(x: f64) -> u64 {
+    let r = std.f64.round(x)
+    if r <= 0.0 { 0 } else { r.to_u64() }
+}
+
+// --- The styling decision (wanted / progress_enabled / verbose) ---
+
+// wanted(tty, handle): NO_COLOR unset-or-empty, TERM unset-or-not-dumb
+// and the VT call's result (supplied) must all hold, on a terminal.
+pub fn term_wanted(tty: bool, no_color: Option<str>, term_var: Option<str>, vt_ok: bool) -> bool {
+    let nc = if no_color is .Some(v) { v.is_empty() } else { true }
+    let td = if term_var is .Some(v) { v != "dumb" } else { true }
+    tty && nc && td && vt_ok
+}
+
+// progress_enabled(): stderr is a terminal, TERM is not dumb and VT
+// holds; the colour preference does not gate it.
+pub fn term_progress_enabled(tty: bool, term_var: Option<str>, vt_ok: bool) -> bool {
+    let td = if term_var is .Some(v) { v != "dumb" } else { true }
+    tty && td && vt_ok
+}
+
+// verbose(): STRATA_VERBOSE is set (its presence arrives supplied).
+pub fn term_verbose(var_present: bool) -> bool { var_present }
+
+// --- paint / status_on / status / clock / hl / prompt ---
+
+pub fn term_paint(on: bool, code: str, s: str) -> str {
+    if on { "\x1b[${code}m${s}\x1b[0m" } else { s.clone() }
+}
+
+pub fn term_status_on(on: bool, s: str) -> str {
+    if !on { return s.clone() }
+    if s.starts_with("warning") {
+        return "\x1b[1;33mwarning\x1b[0m${term_drop_bytes(s.clone(), 7)}"
+    }
+    if s.starts_with("error") {
+        return "\x1b[1;31merror\x1b[0m${term_drop_bytes(s.clone(), 5)}"
+    }
+    let t = s.replace("expert hit rate", "\x1b[1;36mexpert hit rate\x1b[0m")
+    let t2 = t.replace("draft acceptance", "\x1b[1;33mdraft acceptance\x1b[0m")
+    "\x1b[2m${t2}\x1b[0m"
+}
+
+// The local wall-clock text, from supplied (hour, minute, second).
+pub fn term_clock(h: i64, m: i64, s: i64) -> str {
+    "[${term_pad2(h)}:${term_pad2(m)}:${term_pad2(s)}]"
+}
+
+// local_hms's no-FFI fallback branch: UTC from the epoch second.
+pub fn term_clock_fallback(t: i64) -> (i64, i64, i64) {
+    ((t / 3600) % 24, (t / 60) % 60, t % 60)
+}
+
+// status(s) with err() and the clock supplied: leading blank lines
+// stay before the time.
+pub fn term_status(on: bool, h: i64, m: i64, sec: i64, s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let lead = 0u64
+    while lead < b.len() && b[lead] == 10 { lead = lead + 1 }
+    let t = term_drop_bytes(s.clone(), lead)
+    let prefix = term_repeat("\n", lead)
+    let clock_text = term_paint(on, "2", term_clock(h, m, sec))
+    let body = term_status_on(on, t)
+    "${prefix}${clock_text} ${body}"
+}
+
+pub fn term_hl(on: bool, s: str) -> str {
+    if on { "\x1b[0;1m${s}\x1b[0;2m" } else { s.clone() }
+}
+
+pub fn term_prompt(on: bool) -> str { term_paint(on, "1;36", "> ") }
+
+// --- The token counters (the PREFILLED / DECODED / REUSED /
+// REUSED_BASE / HIDE_DECODE_AT atomics as one value) ---
+
+pub struct TermCounters {
+    pub prefilled: u64,
+    pub decoded: u64,
+    pub hide_decode_at: u64,
+    pub reused: u64,
+    pub reused_base: u64,
+}
+
+pub fn term_counters_new() -> TermCounters {
+    TermCounters { prefilled: 0, decoded: 0, hide_decode_at: std.u64.MAX, reused: std.u64.MAX, reused_base: 0 }
+}
+
+pub fn term_prefilled(mut c: TermCounters, n: u64) -> () {
+    c.prefilled = std.u64.wrapping_add(c.prefilled, n)
+}
+
+pub fn term_prefilled_count(c: TermCounters) -> u64 { c.prefilled }
+
+// decoded(n): the bool reports the hide trigger (a run that suppresses
+// decode reached its point); clearing that run's rows is the caller's.
+pub fn term_decoded(mut c: TermCounters, n: u64) -> bool {
+    let before = c.decoded
+    c.decoded = std.u64.wrapping_add(c.decoded, n)
+    let fires = n > 0 && before == c.hide_decode_at && before != std.u64.MAX
+    if fires { c.hide_decode_at = std.u64.MAX }
+    fires
+}
+
+pub fn term_reuse_reset(mut c: TermCounters) -> () { c.reused = std.u64.MAX }
+
+pub fn term_reused(mut c: TermCounters, n: u64) -> () {
+    c.reused_base = c.prefilled
+    c.reused = n
+}
+
+pub fn term_reuse_progress(c: TermCounters) -> Option<(u64, u64)> {
+    if c.reused != std.u64.MAX {
+        .Some((c.reused, term_sat_sub(c.prefilled, c.reused_base)))
+    } else { .None }
+}
+
+// --- Counts, rates, durations ---
+
+pub fn term_format_count(n: u64) -> str {
+    let s = std.text.show(n)
+    let out = ""
+    let cs = term_cps(s.clone())
+    let len = cs.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(term_str_from_cps([cs[i]]))
+    }
+    out
+}
+
+pub fn term_format_progress_count(n: u64) -> str {
+    if n >= 10000 { "${std.text.show(n / 1000)}k" } else { term_format_count(n) }
+}
+
+pub fn term_format_compact_count(n: u64) -> str {
+    if n >= 1000000 {
+        "${srv_fmt_fixed(n.to_f64() / 1000000.0, 1)}M"
+    } else if n >= 10000 {
+        "${srv_fmt_fixed(n.to_f64() / 1000.0, 1)}k"
+    } else { term_format_count(n) }
+}
+
+pub fn term_format_compact_rate(n: f64) -> str {
+    if n >= 100.0 { term_format_count(term_round_to_u64(n)) } else { srv_fmt_fixed(n, 1) }
+}
+
+// The oracle's cfg(test) format_rate (the AVG/LAST lines' rate form).
+pub fn term_format_rate(n: f64) -> str {
+    if n >= 1000000.0 {
+        "${srv_fmt_fixed(n / 1000000.0, 1)}M"
+    } else if n >= 10000.0 {
+        "${srv_fmt_fixed(n / 1000.0, 1)}k"
+    } else if n >= 100.0 {
+        term_format_count(term_round_to_u64(n))
+    } else { srv_fmt_fixed(n, 1) }
+}
+
+// format_duration over the duration's f64 seconds.
+pub fn term_format_duration(seconds: f64) -> str { "${srv_fmt_fixed(seconds, 2)}s" }
+
+pub fn term_format_eta(seconds: f64) -> str {
+    let whole = if seconds <= 0.0 { 0 } else { seconds.to_u64() }
+    if seconds >= 3600.0 {
+        "${srv_fmt_fixed(seconds / 3600.0, 0)}h"
+    } else if seconds >= 60.0 {
+        "${std.text.show(whole / 60)}m${term_pad2((whole % 60).to_i64())}s"
+    } else if seconds >= 10.0 {
+        "${srv_fmt_fixed(seconds, 0)}s"
+    } else {
+        "${srv_fmt_fixed(seconds, 1)}s"
+    }
+}
+
+// --- Rates and the AVG / LAST / result lines ---
+
+pub fn term_weighted_rate(tokens: u64, seconds: f64) -> Option<f64> {
+    if std.f64.is_finite(seconds) && seconds > 0.0 { .Some(tokens.to_f64() / seconds) } else { .None }
+}
+
+pub fn term_average_status(phase: str, tokens: u64, seconds: f64) -> str {
+    if term_weighted_rate(tokens, seconds) is .Some(rate) {
+        "AVG ${phase} · ${srv_fmt_fixed(rate, 1)} tok/s · ${term_format_count(tokens)} tokens · ${term_format_duration(seconds)} elapsed"
+    } else { "" }
+}
+
+pub fn term_server_average_status(requests: u64, phase: str, tokens: u64, seconds: f64) -> str {
+    if requests == 0 { "" } else { term_average_status(phase, tokens, seconds) }
+}
+
+pub fn term_server_last_status(phase: str, tokens: u64, seconds: f64) -> str {
+    let s = "LAST ${term_format_count(tokens)} tokens"
+    let s2 = if term_weighted_rate(tokens, seconds) is .Some(rate) {
+        "${s} · ${term_format_rate(rate)} tok/s · ${term_format_duration(seconds)}"
+    } else { s }
+    "${phase} ${s2}"
+}
+
+pub fn term_calibration_progress(completed: u64, total: u64, elapsed_s: f64) -> str {
+    let percent = if total == 0 {
+        100
+    } else {
+        term_round_to_u64(100.0 * (if completed < total { completed } else { total }).to_f64() / total.to_f64())
+    }
+    let remaining = term_sat_sub(total, completed)
+    let eta = if completed > 0 {
+        "ETA ${term_format_eta(elapsed_s * remaining.to_f64() / completed.to_f64())}"
+    } else { "ETA —" }
+    "${std.text.show(percent)}% · ${eta} · ${std.text.show(remaining)} left"
+}
+
+pub fn term_calibration_result(prefill: Option<f64>, decode: Option<f64>, drafts: Option<(u64, u64)>) -> str {
+    let parts: Vec<str> = Vec.new()
+    if prefill is .Some(rate) { parts.push("PREFILL ${srv_fmt_fixed(rate, 0)} tok/s") }
+    if decode is .Some(rate) { parts.push("DECODE ${srv_fmt_fixed(rate, 1)} tok/s") }
+    if drafts is .Some(d) {
+        if d.0 > 0 { parts.push("DRAFT ${srv_fmt_fixed(d.1.to_f64() * 100.0 / d.0.to_f64(), 1)}%") }
+    }
+    std.text.join(parts, " · ")
+}
+
+// --- Draft / expert / quality status lines ---
+
+pub fn term_draft_status(value: Option<(u64, u64)>) -> str {
+    if value is .Some(v) {
+        if v.0 == 0 { return "DRAFT acceptance —" }
+        return "DRAFT acceptance ${srv_fmt_fixed(v.1.to_f64() * 100.0 / v.0.to_f64(), 1)}% · ${term_format_count(v.1)}/${term_format_count(v.0)} · cumulative"
+    }
+    "DRAFT acceptance —"
+}
+
+pub fn term_expert_status(value: Option<(u64, u64)>) -> str {
+    if value is .Some(v) {
+        let total = term_sat_add(v.0, v.1)
+        if total == 0 { return "EXPERT hit rate —" }
+        return "EXPERT hit rate ${srv_fmt_fixed(v.0.to_f64() * 100.0 / total.to_f64(), 1)}% · ${term_format_count(v.0)} hits / ${term_format_count(v.1)} misses · cumulative"
+    }
+    "EXPERT hit rate —"
+}
+
+pub struct TermQuality {
+    pub drafts: Option<(u64, u64)>,
+    pub experts: Option<(u64, u64)>,
+}
+
+pub fn term_quality_new() -> TermQuality { TermQuality { drafts: .None, experts: .None } }
+
+pub fn term_quality_status(q: TermQuality) -> str {
+    let parts: Vec<str> = Vec.new()
+    if q.drafts is .Some(v) {
+        let s = term_draft_status(.Some(v))
+        if !s.ends_with("—") { parts.push(s) }
+    }
+    if q.experts is .Some(v) {
+        let s = term_expert_status(.Some(v))
+        if !s.ends_with("—") { parts.push(s) }
+    }
+    std.text.join(parts, "   ·   ")
+}
+
+pub fn term_styled_quality_status(q: TermQuality, on: bool) -> str {
+    let s = term_quality_status(q)
+    let t = s.replace("DRAFT acceptance", term_paint(on, "1;33", "DRAFT acceptance"))
+    t.replace("EXPERT hit rate", term_paint(on, "1;36", "EXPERT hit rate"))
+}
+
+// --- Paired columns and the Braille graph ---
+
+pub fn term_paired_column_width(width: u64) -> u64 { term_sat_sub(width, 3) / 2 }
+
+pub fn term_graph_column_width(width: u64) -> u64 {
+    let p = term_paired_column_width(width)
+    if p < 50 { p } else { 50 }
+}
+
+pub fn term_fit_column(value: str, width: u64) -> str {
+    let cs = term_cps(value.clone())
+    let take = if cs.len() < width { cs.len() } else { width }
+    let kept: Vec<u32> = Vec.new()
+    let i = 0u64
+    while i < take { kept.push(cs[i]); i = i + 1 }
+    if cs.len() > take && width > 0 {
+        kept = kept.slice(0, kept.len() - 1)
+        kept.push(0x2026)
+    }
+    let out = term_str_from_cps(kept.clone())
+    let pad = term_repeat(" ", term_sat_sub(width, kept.len()))
+    "${out}${pad}"
+}
+
+pub fn term_paired_text(left: str, right: str, width: u64) -> str {
+    let cw = term_paired_column_width(width)
+    "${term_fit_column(left, cw)} │ ${term_fit_column(right, cw)}"
+}
+
+pub fn term_graph_height(rate: f64, max_rate: f64) -> u64 {
+    if !std.f64.is_finite(rate) || rate <= 0.0 || !std.f64.is_finite(max_rate) || max_rate <= 0.0 {
+        return 0
+    }
+    let h = std.f64.ceil(rate / max_rate * 16.0)
+    std.f64.clamp(h, 1.0, 16.0).to_u64()
+}
+
+pub fn term_braille_row_bits(height: u64, right: bool, row: u64) -> u32 {
+    let dots = if right { term_braille_dots_right() } else { term_braille_dots_left() }
+    let levels_below = (3 - row) * 4
+    let filled = if term_sat_sub(height, levels_below) < 4 { term_sat_sub(height, levels_below) } else { 4 }
+    let bits = 0u32
+    let i = 0u64
+    while i < filled { bits = bits | dots[i]; i = i + 1 }
+    bits
+}
+
+pub fn term_braille_graph(values: Vec<f64>, width: u64) -> Vec<str> {
+    let w = if width < 50 { width } else { 50 }
+    let rows: Vec<str> = Vec.new()
+    if w == 0 {
+        for r0 in 0..4 { rows.push("") }
+        return rows
+    }
+    let sample_count = if values.len() < w * 2 { values.len() } else { w * 2 }
+    let start = values.len() - sample_count
+    let max_rate = 0.0
+    for i in start..values.len() {
+        let r = values[i]
+        if std.f64.is_finite(r) && r > 0.0 && r > max_rate { max_rate = r }
+    }
+    let cells = Vec.filled(4 * w, 0x2800u32)
+    let i = start
+    let pair = 0u64
+    while i < values.len() {
+        let left = term_graph_height(values[i], max_rate)
+        let right = if i + 1 < values.len() { term_graph_height(values[i + 1], max_rate) } else { 0 }
+        for row in 0..4 {
+            let bits = term_braille_row_bits(left, false, row) | term_braille_row_bits(right, true, row)
+            cells[row * w + pair] = 0x2800 + bits
+        }
+        pair = pair + 1
+        i = i + 2
+    }
+    for row in 0..4 {
+        rows.push(term_str_from_cps(cells.slice(row * w, row * w + w)))
+    }
+    rows
+}
+
+pub fn term_push_graph_sample(mut history: Vec<f64>, rate: f64) -> () {
+    if history.len() == 100 { history = history.slice(1, history.len()) }
+    history.push(rate)
+}
+
+// set_graph_rows over supplied graph presence: .None when the run has
+// no graph bars; cleared (four empty rows) when width < 3.
+pub fn term_graph_rows(has_graph: bool, prefill: Vec<f64>, decode: Vec<f64>, show_prefill: bool, show_decode: bool, width: u64) -> Option<Vec<str>> {
+    if !has_graph { return .None }
+    if width < 3 {
+        let cleared: Vec<str> = Vec.new()
+        for r0 in 0..4 { cleared.push("") }
+        return .Some(cleared)
+    }
+    let cw = term_graph_column_width(width)
+    let blank: Vec<str> = Vec.new()
+    for r0 in 0..4 { blank.push(term_repeat("⠀", cw)) }
+    let p = if show_prefill { term_braille_graph(prefill, cw) } else { blank.clone() }
+    let d = if show_decode { term_braille_graph(decode, cw) } else { blank }
+    let out: Vec<str> = Vec.new()
+    for row in 0..4 { out.push("${p[row]} │ ${d[row]}") }
+    .Some(out)
+}
+
+// --- Sample rates and the speed line ---
+
+pub fn term_sample_rate(delta: u64, elapsed_s: f64) -> f64 {
+    if delta == 0 || !std.f64.is_finite(elapsed_s) || elapsed_s <= 0.0 {
+        0.0
+    } else { delta.to_f64() / elapsed_s }
+}
+
+pub fn term_visible_phases(prefill_delta: u64, decode_delta: u64, prefill_pending: bool, decode_enabled: bool, prefilled: u64, decoded: u64) -> (bool, bool) {
+    let prefill = prefill_delta > 0 || prefill_pending || prefilled > 0
+    let decode = decode_enabled && (decode_delta > 0 || decoded > 0)
+    (prefill, decode)
+}
+
+// speed_line(dp, dd, np, nd, prefill_s, window_s, decode): dp/dd are
+// the run's totals, np/nd the tokens since the last line (the oracle's
+// parameter names and order).
+pub fn term_speed_line(dp: u64, dd: u64, np: u64, nd: u64, prefill_s: f64, window_s: f64, decode: bool) -> Option<str> {
+    if dd > 0 {
+        if decode && nd > 0 {
+            return .Some("decode: ${srv_fmt_fixed(nd.to_f64() / std.f64.max(window_s, 0.000000001), 1)} tok/s, ${std.text.show(dd)} tok")
+        }
+        return .None
+    }
+    if np > 0 {
+        return .Some("prefill: ${srv_fmt_fixed(dp.to_f64() / std.f64.max(prefill_s, 0.000000001), 1)} tok/s, ${std.text.show(dp)} tok")
+    }
+    .None
+}
+
+// --- The prefill bar's pure core (draw_prefill_progress) ---
+
+pub struct TermBar {
+    pub template: str,
+    pub progress_chars: str,
+    pub prefix: str,
+    pub length: u64,
+    pub position: u64,
+    pub message: str,
+}
+
+// The bar draw_prefill_progress would set, over the run's supplied
+// fields: total is the idle run's last prefill or the expected
+// prefill; a zero total collapses the bar to the plain {msg} style
+// with an empty message (the oracle's early return).
+pub fn term_prefill_bar(persistent: bool, active: u64, last_prefill_tokens: u64, expected_prefill: u64, state_prefill: u64, prefill_rate: f64, width: u64) -> TermBar {
+    let idle = persistent && active == 0
+    let total = if idle { last_prefill_tokens } else { expected_prefill }
+    if total == 0 {
+        return TermBar { template: term_msg_template(), progress_chars: "", prefix: "", length: 0, position: 0, message: "" }
+    }
+    let completed = if idle { total } else { if state_prefill < total { state_prefill } else { total } }
+    let column_width = if term_graph_column_width(width) < 30 { term_graph_column_width(width) } else { 30 }
+    let bw = term_sat_sub(column_width, 3)
+    if bw > 8 { bw = 8 }
+    let bar_width = if bw < 1 { 1 } else { bw }
+    let message_width = term_sat_sub(column_width, bar_width + 1)
+    let eta = if completed >= total {
+        "complete"
+    } else if std.f64.is_finite(prefill_rate) && prefill_rate > 0.0 {
+        let remaining = term_sat_sub(total, completed)
+        let seconds = remaining.to_f64() / prefill_rate
+        if !std.f64.is_finite(seconds) || seconds >= 18446744073709551615.0 {
+            "ETA ${term_format_eta(18446744073709551615.0)}"
+        } else {
+            "ETA ${term_format_eta(std.f64.max(seconds, 0.0))}"
+        }
+    } else { "ETA —" }
+    let label = "${term_format_progress_count(completed)}/${term_format_progress_count(total)} ${eta}"
+    let fitted = term_fit_column(label, message_width)
+    let spaces = term_repeat(" ", column_width)
+    TermBar {
+        template: term_prefill_progress_template(bar_width), progress_chars: term_progress_chars(),
+        prefix: "", length: if total < 1 { 1 } else { total },
+        position: if completed < total { completed } else { total },
+        message: "${fitted} │ ${spaces}",
+    }
+}
+
+// --- The Run view and draw_rows' message computation ---
+
+pub struct TermRun {
+    pub active: u64,
+    pub persistent: bool,
+    pub decode: bool,
+    pub calibration_mode: bool,
+    pub calibration_completed: u64,
+    pub calibration_total: u64,
+    pub calibration_elapsed_s: f64,
+    pub calibration_sample: str,
+    pub calibration_result: str,
+    pub requests: u64,
+    pub prefill_tokens: u64,
+    pub prefill_seconds: f64,
+    pub decode_tokens: u64,
+    pub decode_seconds: f64,
+    pub last_prefill_tokens: u64,
+    pub last_cached_tokens: u64,
+    pub last_prefill_seconds: f64,
+    pub last_decode_tokens: u64,
+    pub last_decode_seconds: f64,
+    pub expected_prefill: u64,
+    pub quality: TermQuality,
+    pub has_graph: bool,
+    pub dirty: bool,
+}
+
+pub fn term_run_new() -> TermRun {
+    TermRun {
+        active: 0, persistent: false, decode: false, calibration_mode: false,
+        calibration_completed: 0, calibration_total: 0, calibration_elapsed_s: 0.0, calibration_sample: "", calibration_result: "",
+        requests: 0, prefill_tokens: 0, prefill_seconds: 0.0, decode_tokens: 0, decode_seconds: 0.0,
+        last_prefill_tokens: 0, last_cached_tokens: 0, last_prefill_seconds: 0.0,
+        last_decode_tokens: 0, last_decode_seconds: 0.0, expected_prefill: 0,
+        quality: term_quality_new(), has_graph: false, dirty: false,
+    }
+}
+
+pub struct TermSample {
+    pub elapsed_s: f64,
+    pub prefill: u64,
+    pub decode: u64,
+    pub prefill_delta: u64,
+    pub decode_delta: u64,
+    pub prefill_rate: f64,
+    pub decode_rate: f64,
+    pub prefill_history: Vec<f64>,
+    pub decode_history: Vec<f64>,
+}
+
+pub struct TermRowsText {
+    pub header: str,
+    pub phase: str,
+    pub bar: TermBar,
+    pub summary: str,
+    pub details: str,
+    pub quality: str,
+    pub graph: Option<Vec<str>>,
+}
+
+// The AVG-side and LAST-side texts of the server branches, shared by
+// the idle and active persistent paths exactly as in the oracle.
+priv fn term_avg_text(tokens: u64, seconds: f64) -> str {
+    if term_weighted_rate(tokens, seconds) is .Some(rate) {
+        "${term_format_compact_rate(rate)} tok/s"
+    } else { "—" }
+}
+
+priv fn term_last_prefill(r: TermRun) -> str {
+    if r.requests == 0 { return "LAST —" }
+    let cached = if r.last_cached_tokens > 0 {
+        " +${term_format_progress_count(r.last_cached_tokens)}c"
+    } else { "" }
+    let rate = if term_weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds) is .Some(x) {
+        " · ${term_format_compact_rate(x)} tok/s"
+    } else { "" }
+    "LAST ${term_format_compact_count(r.last_prefill_tokens)} new${cached}${rate}"
+}
+
+priv fn term_last_decode(r: TermRun) -> str {
+    if r.requests == 0 { return "LAST —" }
+    let rate = if term_weighted_rate(r.last_decode_tokens, r.last_decode_seconds) is .Some(x) {
+        " · ${term_format_compact_rate(x)} tok/s"
+    } else { "" }
+    "LAST ${term_format_compact_count(r.last_decode_tokens)}${rate}"
+}
+
+pub fn term_draw_messages(r: TermRun, s: TermSample, width: u64, err_on: bool) -> TermRowsText {
+    let elapsed = term_format_duration(s.elapsed_s)
+    let active_suffix = if r.active > 1 {
+        " · ${std.text.show(r.active)} active requests (aggregate)"
+    } else { "" }
+    let title = if r.calibration_mode { "CALIBRATION" } else if r.persistent { "SERVER" } else { "INFERENCE" }
+    let header = "${title} · ${elapsed}${active_suffix}"
+
+    if r.calibration_mode {
+        let cal_bar = TermBar {
+            template: term_prefill_bar_template(err_on), progress_chars: term_progress_chars(),
+            prefix: "CAL", length: if r.calibration_total < 1 { 1 } else { r.calibration_total },
+            position: if r.calibration_completed < r.calibration_total { r.calibration_completed } else { r.calibration_total },
+            message: term_calibration_progress(r.calibration_completed, r.calibration_total, r.calibration_elapsed_s),
+        }
+        let graph = term_graph_rows(r.has_graph, Vec.new(), Vec.new(), false, false, 0)
+        return TermRowsText {
+            header: header,
+            phase: "SAMPLE ${std.text.show(r.calibration_completed)}/${std.text.show(r.calibration_total)}",
+            bar: cal_bar, summary: r.calibration_result.clone(), details: "", quality: "", graph: graph,
+        }
+    }
+
+    if r.persistent && r.active == 0 {
+        let idle_header = if r.requests == 0 {
+            "SERVER · waiting for requests"
+        } else {
+            "SERVER · idle · ${std.text.show(r.requests)} requests"
+        }
+        let p_avg = term_avg_text(r.prefill_tokens, r.prefill_seconds)
+        let d_avg = term_avg_text(r.decode_tokens, r.decode_seconds)
+        let graph = term_graph_rows(r.has_graph, s.prefill_history.clone(), s.decode_history.clone(),
+            !s.prefill_history.is_empty(), !s.decode_history.is_empty(), width)
+        return TermRowsText {
+            header: idle_header,
+            phase: term_paired_text("PREFILL AVG ${p_avg}", "DECODE AVG ${d_avg}", width),
+            bar: term_prefill_bar(r.persistent, r.active, r.last_prefill_tokens, r.expected_prefill, s.prefill, s.prefill_rate, width),
+            summary: term_paired_text(term_last_prefill(r.clone()), term_last_decode(r.clone()), width),
+            details: "", quality: term_styled_quality_status(r.quality.clone(), err_on), graph: graph,
+        }
+    }
+
+    let prefill_pending = r.expected_prefill > s.prefill
+    let vis = term_visible_phases(s.prefill_delta, s.decode_delta, prefill_pending, r.decode, s.prefill, s.decode)
+    let prefill_visible = vis.0 || !s.prefill_history.is_empty()
+    let decode_visible = vis.1 || (r.decode && !s.decode_history.is_empty())
+    let p_rate = if s.prefill_rate > 0.0 { "${term_format_compact_rate(s.prefill_rate)} tok/s" } else { "— tok/s" }
+    let d_rate = if s.decode_rate > 0.0 { "${term_format_compact_rate(s.decode_rate)} tok/s" } else { "— tok/s" }
+    let p_phase = if prefill_visible {
+        "PREFILL ${term_format_compact_count(s.prefill)} · ${p_rate}"
+    } else { "PREFILL —" }
+    let d_phase = if decode_visible {
+        "DECODE ${term_format_compact_count(s.decode)} · ${d_rate}"
+    } else { "DECODE —" }
+
+    let summary = if r.persistent {
+        let p_avg = term_avg_text(r.prefill_tokens, r.prefill_seconds)
+        let d_avg = term_avg_text(r.decode_tokens, r.decode_seconds)
+        term_paired_text("AVG ${p_avg} · ${term_last_prefill(r.clone())}", "AVG ${d_avg} · ${term_last_decode(r.clone())}", width)
+    } else { "" }
+
+    let graph = term_graph_rows(r.has_graph, s.prefill_history.clone(), s.decode_history.clone(), prefill_visible, decode_visible, width)
+    let plural = if r.active == 1 { "" } else { "s" }
+    TermRowsText {
+        header: header,
+        phase: term_paired_text(p_phase, d_phase, width),
+        bar: term_prefill_bar(r.persistent, r.active, r.last_prefill_tokens, r.expected_prefill, s.prefill, s.prefill_rate, width),
+        summary: summary,
+        details: "ELAPSED ${elapsed} · ${std.text.show(r.active)} active request${plural}",
+        quality: term_styled_quality_status(r.quality.clone(), err_on), graph: graph,
+    }
+}
+
+// --- Pure Run field transitions ---
+
+// server_sample's updates (the oracle applies them only to a live
+// persistent run; that gate is the caller's, as is the wakeup).
+pub fn term_server_sample(mut r: TermRun, prefill_tokens: u64, cached_tokens: u64, prefill_seconds: f64, decode_tokens: u64, decode_seconds: f64) -> () {
+    r.prefill_tokens = term_sat_add(r.prefill_tokens, prefill_tokens)
+    r.prefill_seconds = r.prefill_seconds + std.f64.max(prefill_seconds, 0.0)
+    r.decode_tokens = term_sat_add(r.decode_tokens, decode_tokens)
+    r.decode_seconds = r.decode_seconds + std.f64.max(decode_seconds, 0.0)
+    r.last_prefill_tokens = prefill_tokens
+    r.last_cached_tokens = cached_tokens
+    r.last_prefill_seconds = std.f64.max(prefill_seconds, 0.0)
+    r.last_decode_tokens = decode_tokens
+    r.last_decode_seconds = std.f64.max(decode_seconds, 0.0)
+    r.requests = term_sat_add(r.requests, 1)
+    r.dirty = true
+}
+
+// The Live goal trackers (prefill_total / prefill_cached) over the
+// goals and the run's expected/cached totals.
+pub struct TermGoals {
+    pub prefill_goal: u64,
+    pub cached_goal: u64,
+    pub expected_prefill: u64,
+    pub cached_prefill: u64,
+}
+
+pub fn term_goals_new() -> TermGoals { TermGoals { prefill_goal: 0, cached_goal: 0, expected_prefill: 0, cached_prefill: 0 } }
+
+pub fn term_prefill_total(mut g: TermGoals, total: u64) -> () {
+    let add = term_sat_sub(total, g.prefill_goal)
+    g.prefill_goal = total
+    g.expected_prefill = term_sat_add(g.expected_prefill, add)
+}
+
+pub fn term_prefill_cached(mut g: TermGoals, cached: u64) -> () {
+    let add = term_sat_sub(cached, g.cached_goal)
+    let remove = term_sat_sub(g.cached_goal, cached)
+    g.cached_goal = cached
+    g.cached_prefill = term_sat_sub(term_sat_add(g.cached_prefill, add), remove)
+}
+
+// quality(): a side is replaced only when the caller supplies it.
+pub fn term_quality_apply(mut q: TermQuality, experts: Option<(u64, u64)>, drafts: Option<(u64, u64)>) -> () {
+    if experts is .Some(v) { q.experts = .Some(v) }
+    if drafts is .Some(v) { q.drafts = .Some(v) }
+}
+
+// server_quality(): the whole summary is replaced (the persistent
+// gate and the dirty flag are the caller's).
+pub fn term_server_quality(experts: Option<(u64, u64)>, drafts: Option<(u64, u64)>) -> TermQuality {
+    TermQuality { drafts: drafts, experts: experts }
+}
+
+// The calibration transitions (CalibrationStatus over the run; the
+// started/sample_started instants arrive as the elapsed values the
+// draw reads).
+pub fn term_calibration_start(mut r: TermRun, total: u64) -> () {
+    r.calibration_mode = true
+    r.calibration_completed = 0
+    r.calibration_total = total
+    r.calibration_elapsed_s = 0.0
+    r.calibration_sample = ""
+    r.calibration_result = ""
+}
+
+pub fn term_calibration_sample_start(mut r: TermRun, label: str) -> () {
+    r.calibration_sample = label.clone()
+    r.calibration_result = ""
+}
+
+pub fn term_calibration_sample_done(mut r: TermRun, label: str, prefill: Option<f64>, decode: Option<f64>, drafts: Option<(u64, u64)>) -> () {
+    r.calibration_completed = term_sat_add(r.calibration_completed, 1)
+    r.calibration_sample = label.clone()
+    r.calibration_result = term_calibration_result(prefill, decode, drafts)
+}
+
+// --- Tests (the oracle's six term.rs tests, ported; the clock test
+// runs over supplied (h, m, s) and the style-construction assertions
+// become template-text assertions, both declared in the header) ---
+
+test "term status styles by prefix and is plain when off" {
+    assert term_status_on(false, "warning: x") == "warning: x"
+    assert term_status_on(true, "warning: x") == "\x1b[1;33mwarning\x1b[0m: x"
+    assert term_status_on(true, "error: x") == "\x1b[1;31merror\x1b[0m: x"
+    assert term_status_on(true, "loaded m") == "\x1b[2mloaded m\x1b[0m"
+    assert !term_status_on(true, "attn_decode_gqa*").contains("\x1b[1;33mdecode\x1b[0m")
+    assert !term_status_on(true, "attn_prefill_*").contains("\x1b[1;32mprefill\x1b[0m")
+    assert term_paint(false, "1", "a") == "a"
+    assert term_status(true, 9, 5, 3, "\n\nwarning: x") == "\n\n\x1b[2m[09:05:03]\x1b[0m \x1b[1;33mwarning\x1b[0m: x"
+}
+
+test "term paired metrics use available terminal width" {
+    assert term_format_compact_count(512) == "512"
+    assert term_format_compact_count(12345) == "12.3k"
+    assert term_format_compact_rate(32.6) == "32.6"
+    assert term_format_compact_rate(1284.0) == "1,284"
+
+    assert term_paired_column_width(2) == 0
+    assert term_paired_column_width(120) == 58
+    assert term_graph_column_width(2) == 0
+    assert term_graph_column_width(3) == 0
+    assert term_graph_column_width(80) == 38
+    assert term_graph_column_width(120) == 50
+    assert term_graph_column_width(300) == 50
+    assert term_max_graph_samples() == 100
+
+    let left = "AVG 90.2 tok/s · LAST 57 new"
+    let right = "AVG 25.8 tok/s · LAST 511 · 3.0s"
+    let paired = term_paired_text(left, right, 120)
+    let pcs = term_cps(paired.clone())
+    assert pcs.len() == term_paired_column_width(120) * 2 + 3
+    assert term_str_from_cps(pcs.slice(0, 58)).trim() == left
+    assert term_str_from_cps(pcs.slice(61, pcs.len())).trim() == right
+    assert !paired.contains("…")
+    assert !paired.contains("\n")
+
+    let narrow = term_paired_text(left, right, 24)
+    assert term_cps(narrow.clone()).len() == term_paired_column_width(24) * 2 + 3
+    assert narrow.contains("…")
+}
+
+test "term prefill progress helpers handle large counts" {
+    assert term_format_progress_count(0) == "0"
+    assert term_format_progress_count(9999) == "9,999"
+    assert term_format_progress_count(10000) == "10k"
+    assert term_format_progress_count(15999) == "15k"
+    // The oracle constructs the indicatif styles to validate their
+    // templates; the port asserts the template texts themselves.
+    assert term_prefill_bar_template(true) == "{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}"
+    assert term_prefill_bar_template(false) == "{prefix} {bar:12} {wide_msg:!}"
+    assert term_prefill_progress_template(1) == "{bar:1.green/green} {msg}"
+    assert term_prefill_progress_template(8) == "{bar:8.green/green} {msg}"
+    assert term_plain_template() == "{wide_msg:!}"
+}
+
+test "term clock and speed lines" {
+    let c = term_clock(13, 4, 9)
+    assert c == "[13:04:09]"
+    assert term_cps(c.clone()).len() == 10 && c.starts_with("[") && c.ends_with("]") && std.bytes.of_str(c.clone())[3] == 58
+    assert term_speed_line(0, 0, 0, 0, 0.0, 2.0, true) == .None
+    assert term_speed_line(1000, 0, 500, 0, 4.0, 2.0, true) == .Some("prefill: 250.0 tok/s, 1000 tok")
+    assert term_speed_line(1000, 0, 0, 0, 4.0, 2.0, true) == .None
+    assert term_speed_line(1000, 40, 0, 30, 4.0, 2.0, true) == .Some("decode: 15.0 tok/s, 40 tok")
+    assert term_speed_line(1000, 40, 0, 30, 4.0, 2.0, false) == .None
+    assert term_server_average_status(0, "PREFILL", 0, 0.0) == ""
+    assert term_server_average_status(1, "PREFILL", 24, 2.0).contains("AVG PREFILL · 12.0 tok/s")
+    assert term_server_last_status("DECODE", 8, 2.0).contains("LAST 8 tokens · 4.0 tok/s · 2.00s")
+}
+
+test "term phase switching, graph and status lines" {
+    assert term_visible_phases(0, 10, false, true, 4096, 10) == (true, true)
+    assert term_visible_phases(10, 0, true, true, 100, 0) == (true, false)
+    assert term_visible_phases(10, 4, true, true, 100, 4) == (true, true)
+    assert term_visible_phases(0, 0, false, true, 4096, 128) == (true, true)
+    assert term_visible_phases(0, 0, false, true, 0, 0) == (false, false)
+    assert term_format_count(4096) == "4,096"
+    assert term_format_compact_count(15000) == "15.0k"
+    assert term_format_compact_rate(500.0) == "500"
+    assert term_format_compact_rate(5000.0) == "5,000"
+    assert term_format_compact_rate(32.6) == "32.6"
+    assert term_sample_rate(500, 1.0) == 500.0
+    assert term_sample_rate(2500, 0.5) == 5000.0
+    assert term_sample_rate(0, 1.0) == 0.0
+
+    assert term_graph_height(1.0, 16.0) == 1
+    assert term_graph_height(4.0, 16.0) == 4
+    assert term_graph_height(8.0, 16.0) == 8
+    assert term_graph_height(16.0, 16.0) == 16
+    assert term_graph_height(0.0 / 0.0, 16.0) == 0
+    assert term_graph_height(1.0 / 0.0, 16.0) == 0
+
+    let graph = term_braille_graph([16.0, 1.0], 1)
+    assert graph.len() == 4
+    let codes: Vec<u32> = Vec.new()
+    for row in graph.clone() {
+        assert term_cps(row.clone()).len() == 1
+        codes.push(term_cps(row.clone())[0] - 0x2800)
+    }
+    assert codes == [0x47, 0x47, 0x47, 0xC7]
+
+    let right_only = term_braille_graph([0.0, 16.0], 1)
+    let right_codes: Vec<u32> = Vec.new()
+    for row in right_only { right_codes.push(term_cps(row.clone())[0] - 0x2800) }
+    assert right_codes == [0xB8, 0xB8, 0xB8, 0xB8]
+
+    let graph2 = term_braille_graph([1.0, 2.0, 3.0], 2)
+    assert graph2.len() == 4
+    for row in graph2 { assert term_cps(row.clone()).len() == 2 }
+    assert term_graph_column_width(2) == 0
+
+    let history: Vec<f64> = Vec.new()
+    for n in 1..101 { term_push_graph_sample(mut history, n.to_f64()) }
+    assert history.len() == 100
+    assert history[0] == 1.0
+    assert history[99] == 100.0
+    term_push_graph_sample(mut history, 101.0)
+    assert history.len() == 100
+    assert history[0] == 2.0
+    assert history[99] == 101.0
+
+    let p = "PREFILL ${term_format_count(4096)}/${term_format_count(8192)} uncached · ${term_format_count(512)} cached · ${term_format_compact_rate(1284.0)} tok/s · ETA ${term_format_duration(3.19)}"
+    let d = "DECODE ${term_format_count(128)} generated · ${term_format_compact_rate(32.6)} tok/s"
+    assert p.contains("4,096/8,192 uncached") && p.contains("512 cached") && p.contains("ETA 3.19s")
+    assert d.contains("128 generated") && d.contains("32.6 tok/s") && !d.contains("ETA")
+    assert term_format_eta(3.19) == "3.2s"
+    assert term_format_progress_count(15000) == "15k"
+    assert term_draft_status(.Some((100, 75))).contains("75.0% · 75/100")
+    assert term_expert_status(.Some((80, 20))).contains("80.0% · 80 hits / 20 misses")
+    assert term_draft_status(.Some((0, 0))) == "DRAFT acceptance —"
+    assert term_expert_status(.None) == "EXPERT hit rate —"
+    assert term_quality_status(term_quality_new()) == ""
+    let quality = term_styled_quality_status(TermQuality { drafts: .Some((100, 75)), experts: .Some((80, 20)) }, false)
+    assert quality.contains("DRAFT acceptance") && quality.contains("75.0%")
+    assert quality.contains("EXPERT hit rate") && quality.contains("80.0%")
+    assert term_calibration_progress(1, 4, 8.0) == "25% · ETA 24s · 3 left"
+    assert term_calibration_result(.Some(1284.0), .Some(32.6), .Some((100, 75))) == "PREFILL 1284 tok/s · DECODE 32.6 tok/s · DRAFT 75.0%"
+    assert term_weighted_rate(120, 2.0) == .Some(60.0)
+    assert term_weighted_rate(0, 2.0) == .Some(0.0)
+    assert term_weighted_rate(20, 0.0) == .None
+    assert term_average_status("PREFILL", 120, 2.0).contains("60.0 tok/s")
+    assert term_average_status("DECODE", 0, 0.0) == ""
+}
+
+test "term measured rate uses the actual elapsed window" {
+    assert term_sample_rate(500, 1.0) == 500.0
+    assert term_sample_rate(250, 0.5) == 500.0
+    assert term_sample_rate(2500, 0.5) == 5000.0
+    assert term_sample_rate(0, 0.5) == 0.0
+    assert term_sample_rate(100, 0.0) == 0.0
+    assert term_format_compact_rate(500.0) == "500"
+    assert term_format_compact_rate(5000.0) == "5,000"
+}
+
+test "term counters, goals and idle draw" {
+    let c = term_counters_new()
+    term_prefilled(mut c, 100)
+    term_reused(mut c, 30)
+    assert term_reuse_progress(c.clone()) == .Some((30, 0))
+    term_prefilled(mut c, 50)
+    assert term_reuse_progress(c.clone()) == .Some((30, 50))
+    term_reuse_reset(mut c)
+    assert term_reuse_progress(c.clone()) == .None
+    let c2 = term_counters_new()
+    c2.hide_decode_at = 0
+    assert term_decoded(mut c2, 3)
+    assert !term_decoded(mut c2, 3)
+    assert term_prefilled_count(c2.clone()) == 0
+
+    let g = term_goals_new()
+    term_prefill_total(mut g, 100)
+    assert g.expected_prefill == 100 && g.prefill_goal == 100
+    term_prefill_total(mut g, 150)
+    assert g.expected_prefill == 150
+    term_prefill_cached(mut g, 40)
+    assert g.cached_prefill == 40
+    term_prefill_cached(mut g, 25)
+    assert g.cached_prefill == 25
+
+    let r = term_run_new()
+    r.persistent = true
+    term_server_sample(mut r, 500, 100, 5.0, 40, 2.0)
+    term_server_sample(mut r, 500, 100, 5.0, 160, 8.0)
+    assert r.requests == 2 && r.prefill_tokens == 1000 && r.last_prefill_tokens == 500
+    let s = TermSample { elapsed_s: 12.0, prefill: 0, decode: 0, prefill_delta: 0, decode_delta: 0, prefill_rate: 0.0, decode_rate: 0.0, prefill_history: Vec.new(), decode_history: Vec.new() }
+    let rows = term_draw_messages(r.clone(), s, 120, false)
+    assert rows.header == "SERVER · idle · 2 requests"
+    assert rows.phase.contains("PREFILL AVG 100 tok/s")
+    assert rows.summary.contains("LAST 500 new +100c")
+    assert rows.graph is .None
+}
