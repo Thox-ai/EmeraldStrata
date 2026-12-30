@@ -1,0 +1,511 @@
+// EmeraldStrata — emerald/src/gemma4_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gemma4/mod.rs (595 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 16): the family's CONFIG surface is
+// ported completely, plus the file's pure chat-template
+// and visual-prefix surfaces.
+//   - GEMMA4_ARCH ("gemma4", read from the oracle
+//     source's architecture check), Gemma4Config and
+//     gemma4_config_from_gguf in full: the per-layer
+//     array rule (an array, or one scalar broadcast to
+//     every layer — the E models store head_count_kv
+//     and the 26B feed_forward_length that way), the
+//     sliding-window pattern as booleans, the length
+//     validation, the shared-KV rule (shared == 0 or
+//     shared + 2 <= n_layer) with kv_from =
+//     n_layer - shared, the optional keys with the
+//     oracle's unwrap_or defaults (expert_count 0,
+//     expert_used_count 0, expert_feed_forward_length
+//     0, final_logit_softcapping 0.0, shared_kv_layers
+//     0, embedding_length_per_layer_input 0 — any read
+//     error also lands on the default, as unwrap_or
+//     does), n_vocab from token_embd.weight, and every
+//     error string; gemma4_hd (per-layer head width)
+//     and gemma4_kv_src (the shared-KV source layer).
+//   - gemma4_chat_prompt + gemma4_strip_thinking: the
+//     plain-text chat template complete (system /
+//     developer first turn, the <|think|> marker, model
+//     role rename, thinking stripped from fed-back
+//     assistant turns, the no-think thought channel
+//     tail), with the oracle's prompt_matches_template
+//     test ported verbatim.
+//   - The visual prefix-cache surface over supplied
+//     rows: VISUAL_CACHE_BYTES (64 MiB),
+//     gemma4_visual_bytes (the saturating byte total of
+//     the soft rows, 4 bytes per f32) and
+//     gemma4_visual_snapshot_keeps (the budget
+//     decision), and gemma4_reusable_prefix complete
+//     over caller-supplied row bit patterns (f32 bits,
+//     the oracle compares to_bits): the cvec gate, the
+//     strict-extension rule, and the row-by-row visual
+//     match incl. position checks — with the oracle's
+//     four prefix/snapshot tests ported.
+//
+// NOT PORTED (declared): generate / generate_image /
+// chat / serve / decode / decode_greedy bodies (model
+// and tokenizer execution, stdin/stdout, the HTTP/SSE
+// runtime), prompt_seq / prompt_seq_with (tokenizer-
+// bound image expansion), feed, stop_ids (tokenizer),
+// gpu_defaults (env writes for the device defaults),
+// and the forward module itself (src/gemma4/forward.rs
+// and its gpu / gpu_prefill bodies — DEVICE, a later
+// phase). No device execution is claimed.
+//
+// Declared difference: anyhow::Result becomes
+// `fails { Gemma4Error }` with the oracle's message
+// text carried in Msg; a missing or mistyped required
+// key fails with the key name, as the oracle's
+// with_context does.
+
+namespace emeraldstrata
+
+pub enum Gemma4Error {
+    Msg { msg: str },
+}
+
+// GGUF architecture of Gemma 4.
+pub const GEMMA4_ARCH: str = "gemma4"
+
+pub const GEMMA4_VISUAL_CACHE_BYTES: u64 = 67108864
+
+@derive(Show)
+pub struct Gemma4Config {
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_vocab: u64,
+    // Per layer (the E models double it in their later
+    // layers).
+    pub n_ff: Vec<u64>,
+    pub n_expert: u64,
+    pub n_used: u64,
+    pub n_ff_exp: u64,
+    pub eps: f32,
+    pub softcap: f32,
+    pub window: u64,
+    pub n_ctx_train: u64,
+    // Per layer: sliding-window layer?
+    pub swa: Vec<bool>,
+    pub n_kv: Vec<u64>,
+    pub hd_swa: u64,
+    pub hd_full: u64,
+    pub base_swa: f32,
+    pub base_full: f32,
+    // Layers from this one on reuse the K/V of an
+    // earlier layer (`gemma4_kv_src`); `n_layer` when
+    // none do.
+    pub kv_from: u64,
+    // Width of each layer's slice of the per-layer
+    // embeddings (E2B/E4B), 0 when the model has none.
+    pub n_embd_pl: u64,
+}
+
+priv fn g4_key(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(GEMMA4_ARCH.clone())
+    parts.push(".")
+    parts.push(s.clone())
+    std.text.join(parts, "")
+}
+
+priv fn g4_msg1(a: str, x: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a.clone())
+    parts.push(std.text.show(x))
+    std.text.join(parts, "")
+}
+
+priv fn g4_msg3(a: str, x: u64, b: str, y: u64, c: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(a.clone())
+    parts.push(std.text.show(x))
+    parts.push(b.clone())
+    parts.push(std.text.show(y))
+    parts.push(c.clone())
+    std.text.join(parts, "")
+}
+
+priv fn g4_u(g: Gguf, s: str) -> u64 fails { Gemma4Error } {
+    let key = g4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn g4_f(g: Gguf, s: str) -> f32 fails { Gemma4Error } {
+    let key = g4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+// The oracle's unwrap_or reads: any error (missing or
+// mistyped) lands on the default.
+priv fn g4_u_or(g: Gguf, s: str, def: u64) -> u64 {
+    if g.meta.lookup(g4_key(s)) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { def }
+    } else { def }
+}
+
+priv fn g4_f_or(g: Gguf, s: str, def: f32) -> f32 {
+    if g.meta.lookup(g4_key(s)) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { def }
+    } else { def }
+}
+
+// A per-layer array, or one value for every layer.
+priv fn g4_arr(g: Gguf, s: str, n_layer: u64) -> Vec<u64> fails { Gemma4Error } {
+    let key = g4_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<u64> = Vec.new()
+            for x in a {
+                if x.as_u64() is .Some(m) { out.push(m) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else {
+            if v.as_u64() is .Some(n) {
+                let out: Vec<u64> = Vec.new()
+                for _ in 0..n_layer { out.push(n) }
+                out
+            } else { fail .Msg { msg: key } }
+        }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+pub fn gemma4_config_from_gguf(g: Gguf) -> Gemma4Config fails { Gemma4Error } {
+    let arch = if g.meta.lookup("general.architecture") is .Some(v) {
+        if v.as_str() is .Some(a) { a } else { "" }
+    } else {
+        fail .Msg { msg: "general.architecture" }
+    }
+    if arch != GEMMA4_ARCH {
+        let parts: Vec<str> = Vec.new()
+        parts.push("architecture '")
+        parts.push(arch.clone())
+        parts.push("' is not gemma4")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    let n_layer = g4_u(g, "block_count")?
+    let swa_raw = g4_arr(g, "attention.sliding_window_pattern", n_layer)?
+    let swa: Vec<bool> = Vec.new()
+    for b in swa_raw { swa.push(b != 0) }
+    let n_kv = g4_arr(g, "attention.head_count_kv", n_layer)?
+    let n_ff = g4_arr(g, "feed_forward_length", n_layer)?
+    if !(swa.len() == n_layer && n_kv.len() == n_layer && n_ff.len() == n_layer) {
+        fail .Msg { msg: "per-layer arrays do not match block_count" }
+    }
+    let shared = g4_u_or(g, "attention.shared_kv_layers", 0)
+    if !(shared == 0 || shared + 2 <= n_layer) {
+        fail .Msg { msg: g4_msg3("", shared, " shared-KV layers of ", n_layer, "") }
+    }
+    let kv_from = n_layer - shared
+    let n_vocab = if g.tensors.lookup("token_embd.weight") is .Some(t) {
+        if t.dims.len() >= 2 { t.dims[1] } else { fail .Msg { msg: "missing token_embd.weight" } }
+    } else {
+        fail .Msg { msg: "missing token_embd.weight" }
+    }
+    Gemma4Config {
+        n_layer: n_layer,
+        n_embd: g4_u(g, "embedding_length")?,
+        n_head: g4_u(g, "attention.head_count")?,
+        n_vocab: n_vocab,
+        n_ff: n_ff,
+        n_expert: g4_u_or(g, "expert_count", 0),
+        n_used: g4_u_or(g, "expert_used_count", 0),
+        n_ff_exp: g4_u_or(g, "expert_feed_forward_length", 0),
+        eps: g4_f(g, "attention.layer_norm_rms_epsilon")?,
+        softcap: g4_f_or(g, "final_logit_softcapping", 0.0),
+        window: g4_u(g, "attention.sliding_window")?,
+        n_ctx_train: g4_u(g, "context_length")?,
+        swa: swa,
+        n_kv: n_kv,
+        hd_swa: g4_u(g, "attention.key_length_swa")?,
+        hd_full: g4_u(g, "attention.key_length")?,
+        base_swa: g4_f(g, "rope.freq_base_swa")?,
+        base_full: g4_f(g, "rope.freq_base")?,
+        kv_from: kv_from,
+        n_embd_pl: g4_u_or(g, "embedding_length_per_layer_input", 0),
+    }
+}
+
+pub fn gemma4_hd(c: Gemma4Config, il: u64) -> u64 {
+    if c.swa[il] { c.hd_swa } else { c.hd_full }
+}
+
+// The layer whose K/V cache layer `il` attends to: its
+// own, or for a shared-KV layer the last layer of the
+// same kind (sliding or full) before them, as llama.cpp
+// maps them.
+pub fn gemma4_kv_src(c: Gemma4Config, il: u64) -> u64 {
+    if il < c.kv_from { il } else { c.kv_from - if c.swa[il] { 2 } else { 1 } }
+}
+
+// ---------------------------------------------------------------------------
+// chat template
+// ---------------------------------------------------------------------------
+
+priv fn g4_cat(a: str, b: str) -> str { std.text.join([a.clone(), b.clone()], "") }
+
+priv fn g4_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+// Remove thinking blocks from an assistant message
+// before it is fed back, like the template's
+// `strip_thinking`: per <channel|>-separated part, keep
+// only what precedes a <|channel> opener; then trim.
+pub fn gemma4_strip_thinking(text: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    let rest = text.clone()
+    let done = false
+    while !done {
+        if g4_find_from(rest.clone(), "<channel|>", 0) is .Some(p) {
+            let part = rest[0..p].clone()
+            if g4_find_from(part.clone(), "<|channel>", 0) is .Some(q) {
+                parts.push(part[0..q].clone())
+            } else {
+                parts.push(part)
+            }
+            rest = rest[p + 10..rest.len()].clone()
+        } else {
+            if g4_find_from(rest.clone(), "<|channel>", 0) is .Some(q) {
+                parts.push(rest[0..q].clone())
+            } else {
+                parts.push(rest.clone())
+            }
+            done = true
+        }
+    }
+    std.text.trim(std.text.join(parts, ""))
+}
+
+// Gemma 4 chat template for plain text messages: `<bos>`
+// is added by the caller. Roles: system, user, assistant
+// (rendered as `model`). Matches the model's
+// `tokenizer.chat_template` for no tools. Messages
+// arrive as (role, text) pairs.
+pub fn gemma4_chat_prompt(msgs: [(str, str)], think: bool) -> str {
+    let parts: Vec<str> = Vec.new()
+    let first_system = !msgs.is_empty() && (msgs[0].0 == "system" || msgs[0].0 == "developer")
+    if think || first_system {
+        parts.push("<|turn>system\n")
+        if think { parts.push("<|think|>\n") }
+        if first_system { parts.push(std.text.trim(msgs[0].1.clone())) }
+        parts.push("<turn|>\n")
+    }
+    let start: u64 = if first_system { 1 } else { 0 }
+    for i in start..msgs.len() {
+        let (role, text) = msgs[i]
+        let r = if role == "assistant" { "model" } else { role.clone() }
+        let t = if r == "model" { gemma4_strip_thinking(text) } else { std.text.trim(text.clone()) }
+        parts.push("<|turn>")
+        parts.push(r)
+        parts.push("\n")
+        parts.push(t)
+        parts.push("<turn|>\n")
+    }
+    parts.push("<|turn>model\n")
+    if !think { parts.push("<|channel>thought\n<channel|>") }
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// visual prefix cache (over supplied rows)
+// ---------------------------------------------------------------------------
+
+// The saturating byte total of a snapshot's soft rows:
+// each row slice is len * 4 bytes (size_of_val of an
+// f32 slice), saturating as the oracle's fold does.
+pub fn gemma4_visual_bytes(row_lens: [u64]) -> u64 {
+    let acc = 0u64
+    for n in row_lens {
+        let add = n * 4
+        acc = if 18446744073709551615 - acc < add { 18446744073709551615 } else { acc + add }
+    }
+    acc
+}
+
+// visual_snapshot's budget decision: the snapshot is
+// kept unless its rows exceed VISUAL_CACHE_BYTES.
+pub fn gemma4_visual_snapshot_keeps(row_lens: [u64]) -> bool {
+    gemma4_visual_bytes(row_lens) <= GEMMA4_VISUAL_CACHE_BYTES
+}
+
+// reusable_prefix over supplied data: `visual` is the
+// saved snapshot's (position, row bits) list; `seq_rows`
+// holds each sequence token's soft-row bits or None.
+// Different images can have identical soft token IDs,
+// so the rows themselves must match, in order, at the
+// same positions, with none left over in the prefix.
+pub fn gemma4_reusable_prefix(cached: [u64], visual: Option<Vec<(u64, Vec<u32>)>>, ids: [u64], seq_rows: [Option<Vec<u32>>], cvec_ok: bool) -> bool {
+    if !cvec_ok { return false }
+    if cached.len() >= ids.len() { return false }
+    let prefix_ok = true
+    for i in 0..cached.len() { if ids[i] != cached[i] { prefix_ok = false } }
+    if !prefix_ok { return false }
+    if visual is .Some(old) {
+        // The visual rows of seq[..cached.len()], in order.
+        let rows: Vec<(u64, Vec<u32>)> = Vec.new()
+        for i in 0..cached.len() {
+            if seq_rows[i] is .Some(r) { rows.push((i, r.clone())) }
+        }
+        if rows.len() < old.len() { return false }
+        for n in 0..old.len() {
+            if rows[n].0 != old[n].0 { return false }
+            if rows[n].1 != old[n].1 { return false }
+        }
+        rows.len() == old.len()
+    } else { false }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle file's five tests — the four
+// prefix/snapshot tests and prompt_matches_template
+// ported verbatim in substance (rows ride as f32 bit
+// patterns, see the header) — plus the port's own
+// config tests (the oracle config has no Rust tests).
+// ---------------------------------------------------------------------------
+
+test "gemma4 prompt matches template" {
+    assert gemma4_chat_prompt([("user", "Hi")], false) == "<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    assert gemma4_chat_prompt([("system", "Be brief."), ("user", "Hi")], false) == "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    assert gemma4_chat_prompt([("system", "Be brief."), ("user", "Hi")], true) == "<|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+    assert gemma4_chat_prompt([("user", "Hi")], true) == "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+    assert gemma4_chat_prompt([("user", "Hi"), ("assistant", "<|channel>thought\nsecret\n<channel|>Hello")], false) == "<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+}
+
+test "gemma4 prefix reuse checks image rows" {
+    // red = [1.0, 0.0], blue = [0.0, 1.0] as f32 bits.
+    let red: Vec<u32> = [1065353216, 0]
+    let blue: Vec<u32> = [0, 1065353216]
+    let cached: Vec<u64> = [2, 3, 3, 4]
+    let ids: Vec<u64> = [2, 3, 3, 4, 5]
+    let seq: Vec<Option<Vec<u32>>> = [.None, .Some(red.clone()), .Some(red.clone()), .None, .None]
+    let visual = gemma4_test_visual(seq.view_of(), 4)
+    assert gemma4_reusable_prefix(cached.view_of(), visual.clone(), ids.view_of(), seq.view_of(), true)
+    let changed: Vec<Option<Vec<u32>>> = [.None, .Some(red.clone()), .Some(blue.clone()), .None, .None]
+    assert !gemma4_reusable_prefix(cached.view_of(), visual.clone(), ids.view_of(), changed.view_of(), true)
+    let missing: Vec<Option<Vec<u32>>> = [.None, .Some(red.clone()), .None, .None, .None]
+    assert !gemma4_reusable_prefix(cached.view_of(), visual.clone(), ids.view_of(), missing.view_of(), true)
+    let extra: Vec<Option<Vec<u32>>> = [.None, .Some(red.clone()), .Some(red.clone()), .Some(blue.clone()), .None]
+    assert !gemma4_reusable_prefix(cached.view_of(), visual.clone(), ids.view_of(), extra.view_of(), true)
+    let shifted: Vec<Option<Vec<u32>>> = [.None, .None, .Some(red.clone()), .Some(red.clone()), .None]
+    assert !gemma4_reusable_prefix(cached.view_of(), visual.clone(), ids.view_of(), shifted.view_of(), true)
+    assert !gemma4_reusable_prefix(cached.view_of(), .None, ids.view_of(), seq.view_of(), true)
+    let appended: Vec<Option<Vec<u32>>> = [.None, .Some(red.clone()), .Some(red.clone()), .None, .Some(blue.clone())]
+    assert gemma4_reusable_prefix(cached.view_of(), visual, [2, 3, 3, 4, 3], appended.view_of(), true)
+}
+
+// The snapshot of seq[..n]: the (position, bits) rows.
+priv fn gemma4_test_visual(seq: [Option<Vec<u32>>], n: u64) -> Option<Vec<(u64, Vec<u32>)>> {
+    let rows: Vec<(u64, Vec<u32>)> = Vec.new()
+    for i in 0..n {
+        if seq[i] is .Some(r) { rows.push((i, r.clone())) }
+    }
+    .Some(rows)
+}
+
+test "gemma4 prefix reuse invalidates on cvec change" {
+    let red: Vec<u32> = [1065353216, 0]
+    let cached: Vec<u64> = [2, 3, 4]
+    let ids: Vec<u64> = [2, 3, 4, 5]
+    let img_seq: Vec<Option<Vec<u32>>> = [.None, .Some(red.clone()), .None, .None]
+    let img_visual = gemma4_test_visual(img_seq.view_of(), 3)
+    assert gemma4_reusable_prefix(cached.view_of(), img_visual.clone(), ids.view_of(), img_seq.view_of(), true)
+    assert !gemma4_reusable_prefix(cached.view_of(), img_visual, ids.view_of(), img_seq.view_of(), false)
+    let text_seq: Vec<Option<Vec<u32>>> = [.None, .None, .None, .None]
+    let text_visual = gemma4_test_visual(text_seq.view_of(), 3)
+    assert gemma4_reusable_prefix(cached.view_of(), text_visual.clone(), ids.view_of(), text_seq.view_of(), true)
+    assert !gemma4_reusable_prefix(cached.view_of(), text_visual, ids.view_of(), text_seq.view_of(), false)
+}
+
+test "gemma4 visual snapshot drops when over budget" {
+    // One row of 1024 f32 (4096 bytes); the oracle's
+    // count is VISUAL_CACHE_BYTES / 4096 + 1 rows.
+    let count = GEMMA4_VISUAL_CACHE_BYTES / 4096 + 1
+    let lens: Vec<u64> = Vec.new()
+    for _ in 0..count { lens.push(1024) }
+    assert !gemma4_visual_snapshot_keeps(lens.view_of())
+    assert gemma4_visual_snapshot_keeps([1024, 2048])
+}
+
+test "gemma4 text prefix reuse" {
+    let seq: Vec<Option<Vec<u32>>> = [.None, .None, .None]
+    let visual = gemma4_test_visual(seq.view_of(), 2)
+    assert gemma4_reusable_prefix([2, 3], visual, [2, 3, 4], seq.view_of(), true)
+}
+
+priv fn gemma4_test_gguf(shared: u64) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str(GEMMA4_ARCH))
+    meta.insert(g4_key("block_count"), .U32(4))
+    meta.insert(g4_key("embedding_length"), .U32(8))
+    meta.insert(g4_key("attention.head_count"), .U32(2))
+    let pat: Vec<Value> = Vec.new()
+    for x in [1u64, 0, 1, 0] { pat.push(.U32(x.to_u32())) }
+    meta.insert(g4_key("attention.sliding_window_pattern"), .Arr(pat))
+    meta.insert(g4_key("attention.head_count_kv"), .U32(1))
+    let ff: Vec<Value> = Vec.new()
+    for x in [16u64, 16, 32, 32] { ff.push(.U32(x.to_u32())) }
+    meta.insert(g4_key("feed_forward_length"), .Arr(ff))
+    meta.insert(g4_key("attention.sliding_window"), .U32(128))
+    meta.insert(g4_key("context_length"), .U32(4096))
+    meta.insert(g4_key("attention.key_length_swa"), .U32(64))
+    meta.insert(g4_key("attention.key_length"), .U32(128))
+    meta.insert(g4_key("attention.layer_norm_rms_epsilon"), .F32(0.000001))
+    meta.insert(g4_key("rope.freq_base_swa"), .F32(10000.0))
+    meta.insert(g4_key("rope.freq_base"), .F32(1000000.0))
+    if shared > 0 { meta.insert(g4_key("attention.shared_kv_layers"), .U32(shared.to_u32())) }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [8, 100], ty: 0, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+test "gemma4 config derives layers and sharing" {
+    let c = gemma4_config_from_gguf(gemma4_test_gguf(0))?
+    assert c.n_layer == 4 && c.n_vocab == 100 && c.n_ctx_train == 4096
+    assert c.swa == [true, false, true, false]
+    assert c.n_kv == [1, 1, 1, 1]
+    assert c.n_ff == [16, 16, 32, 32]
+    assert c.n_expert == 0 && c.n_used == 0 && c.n_ff_exp == 0 && c.softcap == 0.0 && c.n_embd_pl == 0
+    assert c.kv_from == 4
+    assert gemma4_hd(c, 0) == 64 && gemma4_hd(c, 1) == 128
+    assert gemma4_kv_src(c, 3) == 3
+    let c2 = gemma4_config_from_gguf(gemma4_test_gguf(2))?
+    assert c2.kv_from == 2
+    // Layer 2 is sliding: source is kv_from - 2 = 0.
+    assert gemma4_kv_src(c2, 2) == 0
+    // Layer 3 is full: source is kv_from - 1 = 1.
+    assert gemma4_kv_src(c2, 3) == 1
+}
+
+test "gemma4 config rejects bad files" {
+    let g = gemma4_test_gguf(0)
+    g.meta.insert("general.architecture", .Str("llama"))
+    let bad = try { gemma4_config_from_gguf(g)?; false } catch { _ => true }
+    assert bad
+    // shared + 2 > n_layer.
+    let bad2 = try { gemma4_config_from_gguf(gemma4_test_gguf(3))?; false } catch { _ => true }
+    assert bad2
+    // A per-layer array of the wrong length.
+    let g3 = gemma4_test_gguf(0)
+    let pat: Vec<Value> = Vec.new()
+    for x in [1u64, 0, 1] { pat.push(.U32(x.to_u32())) }
+    g3.meta.insert(g4_key("attention.sliding_window_pattern"), .Arr(pat))
+    let bad3 = try { gemma4_config_from_gguf(g3)?; false } catch { _ => true }
+    assert bad3
+}
