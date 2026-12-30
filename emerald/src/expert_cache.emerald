@@ -1,0 +1,871 @@
+// EmeraldStrata — emerald/src/expert_cache.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/expert_cache.rs (1,955 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 7): the module's PURE POLICY CORE is ported —
+// the addressing-mode parse, the slot geometry (slot_layout offsets,
+// full_cache_bytes), the pool sizing and retry rules the module
+// delegates to gpu_arena (pool_slots / retry_frac, ported here in
+// their expert_cache form; the canonical gpu_arena port will own
+// them when that group lands), the Evicted slab's first-fit
+// coalescing offset allocator (gpu_arena FreeOffsets, the slab
+// ExpertCache::Evicted wraps), the routing-count state (record /
+// record_prompt / decay / blend_prompt), the cold ranking
+// (cold_experts, expert_score, coldest_slot), the swap DECISION
+// (ec_swap_plan: swap_inner's selection and threshold arithmetic with
+// the placement removed), the residency accounting (slot / resident /
+// resident_count / total_experts / fully_resident / active_set_bytes
+// / token_bytes / mapped_bytes), the mapped-mode address arithmetic
+// (expert_mat_addrs / mat_addrs in value form), and profile_update
+// (the profile merge rule). The state is carried in an explicit
+// EcCache value of plain tables and counts, standing in for the
+// oracle's ExpertCache fields the policy reads.
+//
+// NOT PORTED (declared, grouped):
+// - GPU / Backend: everything that moves bytes or owns device
+//   buffers — Pool construction and alloc_pools' retry loop over a
+//   live backend, place_in / place, sync_table*, fit_below, resize
+//   (contiguous and indirect), evict_put / restore_slot (device
+//   copies), settle / adapt / swap's placement half, save_profile's
+//   file write (its merge rule, profile_update, is ported), the
+//   mapped-mode map_experts device registration, prefetch geometry
+//   (device addresses), quarantine/poison. The swap policy's decision
+//   half is ported as ec_swap_plan; applying a plan is Backend work.
+// - Model / file bound: ExpertSource and its Model implementation,
+//   slot_layout's tensor reads (the port takes the three matrices'
+//   byte lengths as parameters), profile_path / cache_dir (paths and
+//   env), cold_ranges_for_next's mmap ranges (its ranking rule is
+//   cold_experts' and is ported there).
+// - Env reads: ExpertAddressing::from_env and the settle mode read
+//   arrive as parameters (no Blood env getter).
+//
+// Declared substitutions: usize becomes u64; GgmlType in Mat is
+// carried as its u32 discriminant (mat_ty) since the geometry never
+// branches on it; device addresses are plain u64 values (0 = none,
+// as in the oracle's slot_addr fallback); the oracle's
+// select_nth_unstable + sort in `smallest` becomes a full sort (the
+// selected set and its final order are identical, as in the Phase 4
+// ops port); f32 total_cmp is reproduced by the total-order bit key
+// (the Phase 4 pattern).
+
+namespace emeraldstrata
+
+// Share of each count kept per `adapt` (every 8 tokens by default):
+// `counts` and `long` (the oracle's KEEP / LONG_KEEP).
+pub const EC_KEEP: f32 = 0.95
+pub const EC_LONG_KEEP: f32 = 0.999
+
+// The three expert matrices of a MoE layer, in read order.
+pub const EC_MATS: [str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+
+// Addressing mode for routed experts in ExpertCache.
+@derive(Eq, Copy)
+pub enum EcAddressing {
+    Contiguous,
+    Indirect,
+}
+
+// The oracle's ExpertAddressing::parse: "indirect" (trimmed,
+// case-insensitive) opts in, everything else is Contiguous.
+// from_env's env read is NOT PORTED (see header); the raw value
+// arrives as a parameter.
+pub fn ec_addressing_parse(raw: Option<str>) -> EcAddressing {
+    match raw {
+        .Some(s) => if ec_str_lower_trimmed_is(s, "indirect") { .Indirect } else { .Contiguous },
+        .None => .Contiguous,
+    }
+}
+
+// True when `s`, trimmed of ASCII whitespace and lowercased, equals
+// `want` (want must already be lowercase ASCII).
+priv fn ec_str_lower_trimmed_is(s: str, want: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let w = std.bytes.of_str(want)
+    let lo: u64 = 0
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    if hi - lo != w.len() { return false }
+    for i in 0..w.len() {
+        let c = b[lo + i]
+        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lc != w[i] { return false }
+    }
+    true
+}
+
+// Per-resize telemetry recorded by ExpertCache::resize() (the
+// oracle's ResizeTelemetry, all fields; resize itself is NOT PORTED,
+// see header).
+@derive(Copy)
+pub struct EcResizeTelemetry {
+    pub requested_budget_bytes: u64,
+    pub effective_budget_bytes: u64,
+    pub actual_allocated_bytes: u64,
+    pub weight_htod_bytes: u64,
+    pub metadata_htod_bytes: u64,
+    pub dtod_bytes: u64,
+    pub retained_weight_bytes: u64,
+    pub released_gpu_bytes: u64,
+    pub allocated_gpu_bytes: u64,
+    pub evicted_experts: u64,
+    pub relocated_experts: u64,
+    pub admitted_experts: u64,
+    pub reused_logical_slots: u64,
+}
+
+pub fn ec_resize_telemetry_default() -> EcResizeTelemetry {
+    EcResizeTelemetry { requested_budget_bytes: 0, effective_budget_bytes: 0, actual_allocated_bytes: 0, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, retained_weight_bytes: 0, released_gpu_bytes: 0, allocated_gpu_bytes: 0, evicted_experts: 0, relocated_experts: 0, admitted_experts: 0, reused_logical_slots: 0 }
+}
+
+// One expert matrix's place in a slot (the oracle's Mat; the type is
+// its GgmlType discriminant, see header).
+@derive(Copy)
+pub struct EcMat {
+    pub ty: u32,
+    pub rows: u64,
+    pub cols: u64,
+    pub off: u64,
+    pub bytes: u64,
+}
+
+// The slot layout for the three matrices of byte lengths `lens`:
+// each matrix at the running offset, the offset then rounded up to
+// a multiple of 16 (the oracle's slot_layout arithmetic, with its
+// checked-overflow failure as .None; the tensor reads that produce
+// the lengths are NOT PORTED, see header).
+pub fn ec_slot_layout(lens: [u64; 3]) -> Option<([u64; 3], u64)> {
+    let offs: [u64; 3] = [0, 0, 0]
+    let off: u64 = 0
+    for i in 0..3 {
+        offs[i] = off
+        if lens[i] > std.u64.MAX - off { return .None }
+        let sum = off + lens[i]
+        if sum > std.u64.MAX - 15 { return .None }
+        off = if sum % 16 == 0 { sum } else { sum + (16 - sum % 16) }
+    }
+    .Some((offs, off))
+}
+
+// Bytes a full cache of every expert of every MoE layer takes (the
+// oracle's full_cache_bytes): per MoE layer, slot stride times the
+// expert count, summed with the oracle's checked arithmetic (.None
+// on overflow). `strides[il]` is layer il's slot stride and
+// `is_moe[il]` its MoE flag (slot_layout / the config produce them in
+// the oracle).
+pub fn ec_full_cache_bytes(strides: [u64], is_moe: [bool], n_expert: u64) -> Option<u64> {
+    let total: u64 = 0
+    for il in 0..strides.len() {
+        if is_moe[il] {
+            if n_expert != 0 && strides[il] > std.u64.MAX / n_expert { return .None }
+            let bytes = strides[il] * n_expert
+            if bytes > std.u64.MAX - total { return .None }
+            total = total + bytes
+        }
+    }
+    .Some(total)
+}
+
+// Slots for `frac` of a pool's `k` experts, at least `min` and at
+// most `k` (the oracle's pool_slots, delegated to
+// gpu_arena::pool_slots; ported here in its expert_cache form).
+pub fn ec_pool_slots(frac: f64, k: u64, min_slots: u64) -> u64 {
+    let n = (frac * k.to_f64()).to_u64()
+    if n < min_slots { if min_slots < k { min_slots } else { k } } else if n > k { k } else { n }
+}
+
+// The 2% a refused slot set gives up per retry (the oracle's
+// gpu_arena RETRY_STEP).
+pub const EC_RETRY_STEP: f64 = 0.98
+
+// Share of the pools one slot set of `total` bytes asks for, from a
+// failed attempt at `failed`, the backend's free VRAM now (`free`)
+// and `margin`, the --vram-margin the budget leaves free. The step
+// is RETRY_STEP unless the free figure is more than that below the
+// failed size (the oracle's retry_frac, delegated to gpu_arena;
+// ported here in its expert_cache form).
+pub fn ec_retry_frac(failed: f64, free: Option<u64>, margin: u64, total: u64) -> f64 {
+    let step = failed * EC_RETRY_STEP
+    let sized = match free {
+        .Some(f) => if f > margin { (f - margin).to_f64() } else { 0.0 } / (if total > 1 { total } else { 1 }).to_f64(),
+        .None => step,
+    }
+    if sized < step { sized } else { step }
+}
+
+// GB/s for `bytes` moved in `secs` seconds (the oracle's rate).
+pub fn ec_rate(bytes: u64, secs: f64) -> f64 {
+    bytes.to_f64() / (if secs > 1e-6 { secs } else { 1e-6 }) / 1e9
+}
+
+// ---------------------------------------------------------------------------
+// The Evicted slab's offset allocator (the oracle's Evicted over
+// gpu_arena::FreeOffsets): first-fit over the free-block list, with
+// eager coalescing past 32 fragments. `used` counts every byte ever
+// handed out from the bump end plus given-back blocks in the list;
+// live() is what is currently handed out.
+// ---------------------------------------------------------------------------
+
+pub struct EcFreeOffsets {
+    pub cap: u64,
+    pub used: u64,
+    pub blocks: Vec<(u64, u64)>,
+}
+
+pub fn ec_free_offsets_new(cap: u64) -> EcFreeOffsets {
+    EcFreeOffsets { cap: cap, used: 0, blocks: Vec.new() }
+}
+
+pub fn ec_free_offsets_live(s: EcFreeOffsets) -> u64 {
+    let free: u64 = 0
+    for b in s.blocks { free = free + b.1 }
+    if s.used >= free { s.used - free } else { 0 }
+}
+
+priv fn ec_free_offsets_take(s_in: EcFreeOffsets, len: u64) -> (EcFreeOffsets, Option<u64>) {
+    let s = s_in.clone()
+    for i in 0..s.blocks.len() {
+        let (off, block) = s.blocks[i]
+        if block >= len {
+            // swap_remove(i): the last block fills the hole (the
+            // list is rebuilt by hand: Vec.pop/remove raise
+            // std.NotFound in Blood, a rebuild cannot).
+            let last = s.blocks[s.blocks.len() - 1]
+            let nb: Vec<(u64, u64)> = Vec.new()
+            for j in 0..s.blocks.len() - 1 {
+                nb.push(if j == i { last } else { s.blocks[j] })
+            }
+            s.blocks = nb
+            if block > len { s.blocks.push((off + len, block - len)) }
+            return (s, .Some(off))
+        }
+    }
+    // Bump from the end while there is cap left.
+    if s.used + len <= s.cap {
+        let off = s.used
+        s.used = s.used + len
+        return (s, .Some(off))
+    }
+    (s, .None)
+}
+
+priv fn ec_free_offsets_coalesce(s_in: EcFreeOffsets) -> EcFreeOffsets {
+    let s = s_in.clone()
+    s.blocks.sort_by({ (a, b) -> Ordering => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { .Equal } })
+    let out: Vec<(u64, u64)> = Vec.new()
+    for blk in s.blocks {
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            if last.0 + last.1 == blk.0 {
+                out[out.len() - 1] = (last.0, last.1 + blk.1)
+                continue
+            }
+        }
+        out.push(blk)
+    }
+    s.blocks = out
+    s
+}
+
+// A block of `len` bytes: a reused free block when one fits (after a
+// coalesce when the first pass refuses), else fresh bump room (the
+// oracle's FreeOffsets::room; Evicted::room is this over the slab).
+pub fn ec_free_offsets_room(s: EcFreeOffsets, len: u64) -> (EcFreeOffsets, Option<u64>) {
+    let (s2, r) = ec_free_offsets_take(s, len)
+    match r {
+        .Some(_) => (s2, r),
+        .None => ec_free_offsets_take(ec_free_offsets_coalesce(s2), len),
+    }
+}
+
+// Give a block back (the oracle's FreeOffsets::give / Evicted::give);
+// past 32 fragments the list coalesces eagerly.
+pub fn ec_free_offsets_give(s_in: EcFreeOffsets, off: u64, len: u64) -> EcFreeOffsets {
+    let s2 = s_in.clone()
+    s2.blocks.push((off, len))
+    if s2.blocks.len() > 32 { ec_free_offsets_coalesce(s2) } else { s2 }
+}
+
+// ---------------------------------------------------------------------------
+// The cache policy state (the fields of the oracle's ExpertCache the
+// pure policy reads): per-layer tables of slot per expert (-1 = on
+// the CPU), per-pool owner per slot, and the routing counts.
+// owners are encoded (il + 1) * n_expert + e + 1 per slot in a flat
+// per-pool list, 0 = empty (the oracle's Option<(usize, usize)>).
+// ---------------------------------------------------------------------------
+
+pub struct EcCache {
+    pub n_expert: u64,
+    pub n_layer: u64,
+    // table[il * n_expert + e]: slot of expert e of layer il, or -1.
+    pub tables: Vec<i32>,
+    // has_layer[il]: layer il has a LayerExperts entry.
+    pub has_layer: Vec<bool>,
+    // mats_bytes[il * 3 + i]: byte length of matrix i of layer il.
+    pub mats_bytes: Vec<u64>,
+    // mats_off[il * 3 + i]: matrix i's offset inside a slot.
+    pub mats_off: Vec<u64>,
+    // layer_pool[il]: the pool serving layer il.
+    pub layer_pool: Vec<u64>,
+    // host[il * 3 + i]: mapped mode — the device address of matrix
+    // i's tensor of layer il; 0 entries when not mapped.
+    pub host: Vec<u64>,
+    pub mapped: bool,
+    // pool_slot_bytes[p], pool_buf_addr[p] (0 = no buffer address),
+    // pool_total_bytes[p] (segments summed for indirect pools).
+    pub pool_slot_bytes: Vec<u64>,
+    pub pool_buf_addr: Vec<u64>,
+    pub pool_total_bytes: Vec<u64>,
+    // pool_indirect[p]: the pool resolves slots through its address
+    // table.
+    pub pool_indirect: Vec<bool>,
+    // owners[p] is pool p's flat owner list (encoding above);
+    // slot_addrs[p] is pool p's flat device-address list (indirect).
+    pub owners: Vec<Vec<u64>>,
+    pub slot_addrs: Vec<Vec<u64>>,
+    // Routing counts: short-term, long-term, and the prompt's.
+    pub counts: Vec<f32>,
+    pub long: Vec<f32>,
+    pub prompt: Vec<f32>,
+    // Steady-state count total per layer (the oracle's `steady`).
+    pub steady: f32,
+    pub recorded: bool,
+    pub swaps: u64,
+}
+
+pub fn ec_cache_slot(c: EcCache, il: u64, e: u64) -> i32 {
+    if il < c.n_layer && c.has_layer[il] { c.tables[il * c.n_expert + e] } else { -1 }
+}
+
+pub fn ec_cache_resident(c: EcCache, il: u64, e: u64) -> bool {
+    il < c.n_layer && c.has_layer[il] && c.tables[il * c.n_expert + e] >= 0
+}
+
+// Resident experts: the total in mapped mode (every expert reads in
+// place), else the pools' occupied slots (the oracle's
+// resident_count).
+pub fn ec_cache_resident_count(c: EcCache) -> u64 {
+    if c.mapped { return ec_cache_total_experts(c) }
+    let n: u64 = 0
+    for p in 0..c.owners.len() {
+        for o in c.owners[p] {
+            if o != 0 { n = n + 1 }
+        }
+    }
+    n
+}
+
+pub fn ec_cache_total_experts(c: EcCache) -> u64 {
+    let layers: u64 = 0
+    for h in c.has_layer {
+        if h { layers = layers + 1 }
+    }
+    layers * c.n_expert
+}
+
+pub fn ec_cache_fully_resident(c: EcCache) -> bool {
+    ec_cache_total_experts(c) > 0 && ec_cache_resident_count(c) == ec_cache_total_experts(c)
+}
+
+// Sum of the pools' total bytes (the oracle's slot_bytes_total).
+pub fn ec_cache_slot_bytes_total(c: EcCache) -> u64 {
+    let t: u64 = 0
+    for b in c.pool_total_bytes { t = t + b }
+    t
+}
+
+// Mapped bytes: every held layer's three matrices times the expert
+// count, in mapped mode only (the oracle's mapped_bytes).
+pub fn ec_cache_mapped_bytes(c: EcCache) -> u64 {
+    if !c.mapped { return 0 }
+    let per: u64 = 0
+    for il in 0..c.n_layer {
+        if c.has_layer[il] {
+            for i in 0..3 { per = per + c.mats_bytes[il * 3 + i] }
+        }
+    }
+    per * c.n_expert
+}
+
+// Bytes one token reads from layer `il`'s routed experts (the
+// oracle's active_set_bytes): k times the layer's three matrices in
+// mapped mode, k times the pool's slot bytes otherwise; 0 for a
+// layer the cache does not hold.
+pub fn ec_cache_active_set_bytes(c: EcCache, il: u64, k: u64) -> u64 {
+    if il >= c.n_layer || !c.has_layer[il] { return 0 }
+    if c.mapped {
+        let s: u64 = 0
+        for i in 0..3 { s = s + c.mats_bytes[il * 3 + i] }
+        k * s
+    } else {
+        k * c.pool_slot_bytes[c.layer_pool[il]]
+    }
+}
+
+// Bytes one token reads from its routed experts, over all layers
+// (the oracle's token_bytes).
+pub fn ec_cache_token_bytes(c: EcCache, k: u64) -> u64 {
+    let t: u64 = 0
+    for il in 0..c.n_layer { t = t + ec_cache_active_set_bytes(c, il, k) }
+    t
+}
+
+// The device addresses of expert `e` of layer `il`'s three matrices
+// (the oracle's expert_mat_addrs, in value form): mapped mode adds
+// the slot times each matrix's own byte length to the tensor
+// address; pooled mode adds each matrix's slot offset to the slot's
+// base address. .None when the expert is not resident, or the pooled
+// slot's base address is 0 (the oracle's checks; the poisoned check
+// is state the port does not carry — the cache value here is the
+// unpoisoned policy state).
+pub fn ec_cache_expert_mat_addrs(c: EcCache, il: u64, e: u64) -> Option<[u64; 3]> {
+    if il >= c.n_layer || !c.has_layer[il] { return .None }
+    let s = c.tables[il * c.n_expert + e]
+    if s < 0 { return .None }
+    let out: [u64; 3] = [0, 0, 0]
+    if c.host[il * 3] != 0 || c.host[il * 3 + 1] != 0 || c.host[il * 3 + 2] != 0 {
+        for i in 0..3 { out[i] = c.host[il * 3 + i] + s.to_u64() * c.mats_bytes[il * 3 + i] }
+    } else {
+        let p = c.layer_pool[il]
+        let base = ec_pool_slot_addr(c, p, s.to_u64())
+        if base == 0 { return .None }
+        for i in 0..3 { out[i] = base + c.mats_off[il * 3 + i] }
+    }
+    .Some(out)
+}
+
+// A pool's device address for a slot (the oracle's Pool::slot_addr):
+// the recorded address for indirect pools (0 when unrecorded), else
+// buffer address + slot * slot_bytes.
+pub fn ec_pool_slot_addr(c: EcCache, p: u64, slot: u64) -> u64 {
+    if c.pool_indirect[p] {
+        if slot < c.slot_addrs[p].len() { c.slot_addrs[p][slot] } else { 0 }
+    } else {
+        c.pool_buf_addr[p] + slot * c.pool_slot_bytes[p]
+    }
+}
+
+// The (address, stride) pairs of a layer's three matrices (the
+// oracle's mat_addrs, in value form): mapped mode pairs each tensor
+// address with its own byte length; an indirect pool pairs the
+// address-table device address (carried in pool_buf_addr for such
+// pools in this port) with the stride flag | matrix offset — the
+// flag is the oracle's INDIRECT_STRIDE_FLAG, passed in as
+// `indirect_stride_flag` since backend.rs is not ported yet; a
+// contiguous pool pairs buffer address + offset with the slot bytes.
+pub fn ec_cache_mat_addrs(c: EcCache, il: u64, indirect_stride_flag: u64) -> [(u64, u64); 3] {
+    let out: [(u64, u64); 3] = [(0, 0), (0, 0), (0, 0)]
+    let p = c.layer_pool[il]
+    if c.host[il * 3] != 0 || c.host[il * 3 + 1] != 0 || c.host[il * 3 + 2] != 0 {
+        for i in 0..3 { out[i] = (c.host[il * 3 + i], c.mats_bytes[il * 3 + i]) }
+    } else if c.pool_indirect[p] {
+        for i in 0..3 { out[i] = (c.pool_buf_addr[p], indirect_stride_flag | c.mats_off[il * 3 + i]) }
+    } else {
+        for i in 0..3 { out[i] = (c.pool_buf_addr[p] + c.mats_off[il * 3 + i], c.pool_slot_bytes[p]) }
+    }
+    out
+}
+
+// Routing of one token (the oracle's record): counts and long both
+// gain one per routed expert id.
+pub fn ec_cache_record(mut c: EcCache, il: u64, ids: [i32]) {
+    c.recorded = true
+    for e in ids {
+        c.counts[il * c.n_expert + e.to_u64()] = c.counts[il * c.n_expert + e.to_u64()] + 1.0
+        c.long[il * c.n_expert + e.to_u64()] = c.long[il * c.n_expert + e.to_u64()] + 1.0
+    }
+}
+
+// Routing of a prefill chunk (the oracle's record_prompt).
+pub fn ec_cache_record_prompt(mut c: EcCache, il: u64, ids: [i32]) {
+    for e in ids {
+        c.prompt[il * c.n_expert + e.to_u64()] = c.prompt[il * c.n_expert + e.to_u64()] + 1.0
+    }
+}
+
+// The decay half of the oracle's adapt: counts keep KEEP, long keeps
+// LONG_KEEP (the swap half's decision is ec_swap_plan).
+pub fn ec_cache_decay(mut c: EcCache) {
+    for i in 0..c.counts.len() { c.counts[i] = c.counts[i] * EC_KEEP }
+    for i in 0..c.long.len() { c.long[i] = c.long[i] * EC_LONG_KEEP }
+}
+
+// settle's blend (the oracle's blend_prompt): per layer, add the
+// prompt's routing (capped at 25% of steady state when `protect`) to
+// counts and scale the layer back to steady-state size.
+pub fn ec_cache_blend_prompt(mut c: EcCache, protect: bool) {
+    let n = c.n_expert
+    let prompt_cap = if protect { 0.25 * c.steady } else { std.f32.MAX }
+    for il in 0..c.n_layer {
+        let psum: f32 = 0.0
+        for i in il * n..(il + 1) * n { psum = psum + c.prompt[i] }
+        let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 }
+        for i in il * n..(il + 1) * n { c.counts[i] = c.counts[i] + c.prompt[i] * pscale }
+        let sum: f32 = 0.0
+        for i in il * n..(il + 1) * n { sum = sum + c.counts[i] }
+        if sum > c.steady {
+            for i in il * n..(il + 1) * n { c.counts[i] = c.counts[i] * (c.steady / sum) }
+        }
+    }
+}
+
+// Rust f32::total_cmp as an order-preserving u64 key (the Phase 4
+// pattern, reproduced for this module's rankings).
+priv fn ec_total_key(x: f32) -> u64 {
+    let bits = std.f32.to_bits(x)
+    if bits >= 2147483648 { (4294967295 - bits).to_u64() } else { (bits + 2147483648).to_u64() }
+}
+
+// The score cold ranking uses (the oracle's expert_score, shared by
+// cold_experts / cold_ranges_for_next / coldest_slot).
+pub fn ec_expert_score(c: EcCache, il: u64, e: u64) -> f32 {
+    c.counts[il * c.n_expert + e] + 0.01 * c.long[il * c.n_expert + e]
+}
+
+// The non-resident experts of layer `il`, hottest first (score
+// descending, ties to the lower expert id): the oracle's
+// cold_experts (its sort is score-descending total_cmp, then id).
+pub fn ec_cache_cold_experts(c: EcCache, il: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if il >= c.n_layer || !c.has_layer[il] { return out }
+    for e in 0..c.n_expert {
+        if c.tables[il * c.n_expert + e] < 0 { out.push(e) }
+    }
+    out.sort_by({ (a, b) -> Ordering => ec_rank_desc(ec_expert_score(c, il, a), a, ec_expert_score(c, il, b), b) })
+    out
+}
+
+priv fn ec_rank_desc(sa: f32, a: u64, sb: f32, b: u64) -> Ordering {
+    let ka = ec_total_key(sa)
+    let kb = ec_total_key(sb)
+    if kb != ka { if ka > kb { .Less } else { .Greater } } else if a != b { if a < b { .Less } else { .Greater } } else { .Equal }
+}
+
+// The coldest occupied slot of pool `p` (the oracle's coldest_slot):
+// the occupied slot whose owner's score is smallest (total_cmp
+// order; the oracle's min_by keeps the first on ties, as does this
+// scan). .None when the pool is empty.
+pub fn ec_cache_coldest_slot(c: EcCache, p: u64) -> Option<u64> {
+    let best: u64 = 0
+    let found: bool = false
+    for s in 0..c.owners[p].len() {
+        let o = c.owners[p][s]
+        if o != 0 {
+            if !found || ec_total_key(ec_owner_score(c, o)) < ec_total_key(ec_owner_score(c, c.owners[p][best])) {
+                best = s
+                found = true
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn ec_owner_score(c: EcCache, owner_code: u64) -> f32 {
+    let idx = owner_code - 1
+    c.counts[idx] + 0.01 * c.long[idx]
+}
+
+// Keeps the `k` first elements of `v` in the order a stable sort by
+// the supplied keys gives (the oracle's `smallest`: select_nth +
+// sort there, a full sort here with the same result — the keys are
+// the elements' rank keys, descending or ascending per `desc`, ties
+// to the lower element, which is the tie rule the oracle adds).
+pub fn ec_smallest(v: [u64], keys: [u64], k: u64, desc: bool) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..v.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering => ec_smallest_cmp(keys[a], v[a], keys[b], v[b], desc) })
+    let take = if k < v.len() { k } else { v.len() }
+    let out: Vec<u64> = Vec.new()
+    for i in 0..take { out.push(v[idx[i]]) }
+    out
+}
+
+priv fn ec_smallest_cmp(ka: u64, a: u64, kb: u64, b: u64, desc: bool) -> Ordering {
+    if ka != kb {
+        if desc { if ka > kb { .Less } else { .Greater } } else { if ka < kb { .Less } else { .Greater } }
+    } else if a != b {
+        if a < b { .Less } else { .Greater }
+    } else {
+        .Equal
+    }
+}
+
+// One planned swap: expert `hot` (a flat counts index, layer = hot /
+// n_expert, expert = hot % n_expert) takes over pool slot `slot`,
+// evicting its current owner (the oracle swap_inner's pairing).
+@derive(Copy)
+pub struct EcSwap {
+    pub hot: u64,
+    pub slot: u64,
+}
+
+// The DECISION half of the oracle's swap_inner, per pool, as a pure
+// plan (placement, table sync and the swaps counter are the Backend
+// half, NOT PORTED): the pool's hottest missed experts (counts
+// descending) pair with its coldest occupied slots (owner counts
+// ascending), at most max_swaps pairs, and pairing stops at the
+// first pair whose hot count is below 1.5 * the slot owner's count
+// + 2.0 (the oracle's break). Returns the plans per pool (empty
+// pools included, in pool order).
+pub fn ec_swap_plan(c: EcCache, max_swaps: u64) -> Vec<Vec<EcSwap>> {
+    let n = c.n_expert
+    let plans: Vec<Vec<EcSwap>> = Vec.new()
+    for p in 0..c.owners.len() {
+        // Hot: flat indices of missed experts of layers on this pool.
+        let hot_all: Vec<u64> = Vec.new()
+        let hot_keys: Vec<u64> = Vec.new()
+        for i in 0..c.counts.len() {
+            let il = i / n
+            if il < c.n_layer && c.has_layer[il] && c.layer_pool[il] == p && c.tables[i] < 0 {
+                hot_all.push(i)
+                hot_keys.push(ec_total_key(c.counts[i]))
+            }
+        }
+        let hot = ec_smallest(hot_all.view_of(), hot_keys.view_of(), max_swaps, true)
+        // Cold: occupied slots of this pool, owner counts ascending.
+        let cold_all: Vec<u64> = Vec.new()
+        let cold_keys: Vec<u64> = Vec.new()
+        for s in 0..c.owners[p].len() {
+            if c.owners[p][s] != 0 {
+                cold_all.push(s)
+                cold_keys.push(ec_total_key(c.counts[c.owners[p][s] - 1]))
+            }
+        }
+        let cold = ec_smallest(cold_all.view_of(), cold_keys.view_of(), max_swaps, false)
+        let plan: Vec<EcSwap> = Vec.new()
+        let pairs = if hot.len() < cold.len() { hot.len() } else { cold.len() }
+        for i in 0..pairs {
+            let h = hot[i]
+            let slot = cold[i]
+            let owner_count = c.counts[c.owners[p][slot] - 1]
+            if c.counts[h] < 1.5 * owner_count + 2.0 { break }
+            plan.push(EcSwap { hot: h, slot: slot })
+        }
+        plans.push(plan)
+    }
+    plans
+}
+
+// The counts to save: `existing` (the file's, other caches' layers
+// included) with every layer this cache holds replaced by its `long`
+// counts (the oracle's profile_update, complete).
+pub fn ec_profile_update(existing: [f32], n_expert: u64, long_counts: [f32], moe: [bool]) -> Vec<f32> {
+    let all: Vec<f32> = Vec.new()
+    for v in existing { all.push(v) }
+    while all.len() < long_counts.len() { all.push(0.0) }
+    for il in 0..moe.len() {
+        if moe[il] {
+            for i in 0..n_expert { all[il * n_expert + i] = long_counts[il * n_expert + i] }
+        }
+    }
+    all
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's pure cases — the host-cache slab test (over
+// EcFreeOffsets), pool_slots, fully_resident, the mapped cache's
+// accounting, active_set, profile_update, retry_frac, blend_prompt,
+// plus the gpu_arena helper contracts (pool_slots / retry_frac /
+// FreeOffsets / SegmentPlan lives in expert_cache_indirect) the
+// module delegates to. The oracle's Backend/Model-bound cache tests
+// (map_experts, the switch, fit_below's swap case) stay unported with
+// the Backend half.
+
+// A fake cache in the shape of the oracle test module's `fake`:
+// `layers` layers of `n` experts, one pool of layers*n slots of 128
+// bytes, the first `resident` experts of every layer placed.
+priv fn ec_test_fake(layers: u64, n: u64, resident: u64) -> EcCache {
+    let tables: Vec<i32> = Vec.filled(layers * n, -1)
+    let owners0: Vec<u64> = Vec.new()
+    for il in 0..layers {
+        for e in 0..resident {
+            tables[il * n + e] = e.to_i32()
+            owners0.push((il * n + e) + 1)
+        }
+    }
+    while owners0.len() < layers * n { owners0.push(0) }
+    let mats_bytes: Vec<u64> = Vec.filled(layers * 3, 128)
+    let mats_off: Vec<u64> = Vec.new()
+    for _ in 0..layers { for i in 0..3 { mats_off.push(i * 128) } }
+    EcCache {
+        n_expert: n,
+        n_layer: layers,
+        tables: tables,
+        has_layer: Vec.filled(layers, true),
+        mats_bytes: mats_bytes,
+        mats_off: mats_off,
+        layer_pool: Vec.filled(layers, 0),
+        host: Vec.filled(layers * 3, 0),
+        mapped: false,
+        pool_slot_bytes: [128],
+        pool_buf_addr: [4096],
+        pool_total_bytes: [layers * n * 128],
+        pool_indirect: [false],
+        owners: [owners0],
+        slot_addrs: [Vec.filled(layers * n, 0)],
+        counts: Vec.filled(layers * n, 0.0),
+        long: Vec.filled(layers * n, 0.0),
+        prompt: Vec.filled(layers * n, 0.0),
+        steady: 1.0,
+        recorded: false,
+        swaps: 0,
+    }
+}
+
+test "expert_cache host slab hands out blocks and takes them back" {
+    // The oracle's the_host_cache_hands_out_its_blocks_and_takes_
+    // them_back, over the slab allocator (Evicted::new over 1024).
+    let s = ec_free_offsets_new(1024)
+    let (s, a) = match ec_free_offsets_room(s, 400) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    let (s, b) = match ec_free_offsets_room(s, 400) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    assert a == 0 && b == 400
+    let (s, r) = ec_free_offsets_room(s, 400)
+    assert r == .None
+    let s = ec_free_offsets_give(s, a, 400)
+    assert ec_free_offsets_live(s) == 400
+    let (s, r) = ec_free_offsets_room(s, 200)
+    assert r == .Some(0)
+    let (s, r) = ec_free_offsets_room(s, 200)
+    assert r == .Some(200)
+    assert ec_free_offsets_live(s) == 800
+    // The free list is merged before it refuses.
+    let s2 = ec_free_offsets_new(4096)
+    let s2 = ec_free_offsets_give(s2, 0, 200)
+    let s2 = ec_free_offsets_give(s2, 200, 200)
+    let (_, r2) = ec_free_offsets_room(s2, 400)
+    assert r2 == .Some(0)
+}
+
+test "expert_cache pool slots keep the floor and the ceiling" {
+    assert ec_pool_slots(0.0, 256, 1) == 1
+    assert ec_pool_slots(0.0, 256, 0) == 0
+    assert ec_pool_slots(0.5, 255, 1) == 127
+    assert ec_pool_slots(1.0, 256, 1) == 256
+    assert ec_pool_slots(2.0, 256, 1) == 256
+}
+
+test "expert_cache fully resident only when every expert is placed" {
+    assert ec_cache_fully_resident(ec_test_fake(2, 4, 4))
+    assert !ec_cache_fully_resident(ec_test_fake(2, 4, 3))
+    let empty = ec_test_fake(0, 4, 0)
+    assert ec_cache_total_experts(empty) == 0
+    assert !ec_cache_fully_resident(empty)
+}
+
+test "expert_cache active set is k slots per layer" {
+    let c = ec_test_fake(3, 4, 2)
+    assert ec_cache_active_set_bytes(c, 0, 8) == 8 * 128
+    assert ec_cache_active_set_bytes(c, 9, 8) == 0
+    assert ec_cache_token_bytes(c, 8) == 3 * 8 * 128
+}
+
+test "expert_cache mapped accounting and addresses" {
+    // The oracle's mapped_cache test in value form: two layers, host
+    // tensor addresses set, every expert its own slot.
+    let c2 = ec_test_fake(2, 4, 4)
+    c2.mapped = true
+    c2.host = [65536, 131072, 196608, 262144, 327680, 393216]
+    c2.pool_total_bytes = [0]
+    assert ec_cache_mapped_bytes(c2) == 2 * 3 * 4 * 128
+    assert ec_cache_resident_count(c2) == 8
+    assert ec_cache_slot_bytes_total(c2) == 0
+    match ec_cache_expert_mat_addrs(c2, 1, 3) {
+        .Some(a) => assert a == [262144 + 3 * 128, 327680 + 3 * 128, 393216 + 3 * 128],
+        .None => assert false,
+    }
+    assert ec_cache_active_set_bytes(c2, 0, 2) == 2 * 3 * 128
+    assert ec_cache_token_bytes(c2, 2) == 2 * 2 * 3 * 128
+    assert ec_cache_cold_experts(c2, 0).len() == 0
+}
+
+test "expert_cache profile update keeps other caches layers" {
+    let existing: [f32; 8] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+    let long_counts: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let all = ec_profile_update(existing, 4, long_counts, [true, false])
+    assert all[0] == 1.0 && all[3] == 1.0 && all[4] == 9.0 && all[7] == 9.0
+    let longer = ec_profile_update(existing, 4, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [true, false, true])
+    assert longer.len() == 12
+}
+
+test "expert_cache retry frac steps two percent unless free is lower" {
+    let total: u64 = 8 << 30
+    assert std.f64.abs(ec_retry_frac(0.9, .Some(6 << 30), 1 << 30, total) - 5.0 / 8.0) < 1e-9
+    assert ec_retry_frac(0.5, .Some(1 << 29), 1 << 30, total) == 0.0
+    assert std.f64.abs(ec_retry_frac(0.5, .Some(8 << 30), 1 << 30, total) - 0.49) < 1e-9
+    assert std.f64.abs(ec_retry_frac(0.5, .Some(5 << 30), 1 << 30, total) - 0.49) < 1e-9
+    assert std.f64.abs(ec_retry_frac(0.5, .None, 1 << 30, total) - 0.49) < 1e-9
+}
+
+test "expert_cache prefill protect blends gently" {
+    // The oracle's prefill_protect_blends_gently test: hot decode
+    // experts 0 and 1, a huge prompt on cold experts 2 and 3.
+    let c4 = ec_test_fake(1, 4, 2)
+    c4.counts = [40.0, 40.0, 0.0, 0.0]
+    c4.steady = 80.0
+    ec_cache_record_prompt(mut c4, 0, [2, 2, 2, 2, 3, 3, 3, 3])
+    ec_cache_blend_prompt(mut c4, true)
+    let s: f32 = 0.0
+    for v in c4.counts { s = s + v }
+    assert std.f32.abs(s - 80.0) < 1e-3
+    assert c4.counts[0] > 8.0 * c4.counts[2]
+    assert c4.counts[2] > 0.0
+}
+
+test "expert_cache record decay and cold ranking" {
+    let c2 = ec_test_fake(1, 4, 2)
+    ec_cache_record(mut c2, 0, [2, 2, 3])
+    assert c2.recorded
+    assert c2.counts[2] == 2.0 && c2.counts[3] == 1.0 && c2.long[2] == 2.0
+    // Experts 0 and 1 are resident; cold ranking is 2 (score 2.02)
+    // before 3 (score 1.01).
+    assert ec_cache_cold_experts(c2, 0) == [2, 3]
+    ec_cache_decay(mut c2)
+    assert std.f32.abs(c2.counts[2] - 1.9) < 1e-6
+    assert std.f32.abs(c2.long[2] - 1.998) < 1e-6
+    // Coldest occupied slot: owners are experts 0 and 1, both count 0;
+    // the first wins the tie.
+    assert ec_cache_coldest_slot(c2, 0) == .Some(0)
+}
+
+test "expert_cache swap plan threshold and pairing" {
+    // One layer, 4 experts, 2 resident (slots hold experts 0 and 1).
+    // Missed expert 2 is hot (10), missed expert 3 is warm (3);
+    // slot owners count 0 and 4.
+    let c2 = ec_test_fake(1, 4, 2)
+    c2.counts = [0.0, 4.0, 10.0, 3.0]
+    let plans = ec_swap_plan(c2, 2)
+    // Cold order: slot 0 (count 0) then slot 1 (count 4). Hot order:
+    // expert 2 (10) then expert 3 (3). Pair 1: 10 >= 1.5*0+2 passes.
+    // Pair 2: 3 < 1.5*4+2 = 8 stops the pairing.
+    assert plans.len() == 1
+    assert plans[0].len() == 1
+    assert plans[0][0].hot == 2 && plans[0][0].slot == 0
+    // max_swaps caps the plan.
+    let plans1 = ec_swap_plan(c2, 1)
+    assert plans1[0].len() == 1
+    // Nothing hot enough: no swaps.
+    c2.counts = [0.0, 4.0, 1.0, 1.0]
+    assert ec_swap_plan(c2, 2)[0].len() == 0
+}
+
+test "expert_cache slot layout and addressing parse" {
+    match ec_slot_layout([100, 200, 300]) {
+        .Some((offs, stride)) => {
+            assert offs == [0, 112, 320]
+            assert stride == 624
+        },
+        .None => assert false,
+    }
+    assert ec_addressing_parse(.Some("indirect")) == .Indirect
+    assert ec_addressing_parse(.Some(" Indirect ")) == .Indirect
+    assert ec_addressing_parse(.Some("contiguous")) == .Contiguous
+    assert ec_addressing_parse(.None) == .Contiguous
+    assert ec_rate(2000000000, 2.0) == 1.0
+    match ec_full_cache_bytes([624, 624], [true, false], 4) {
+        .Some(t) => assert t == 624 * 4,
+        .None => assert false,
+    }
+}

@@ -1,0 +1,505 @@
+// EmeraldStrata — emerald/src/cpu_worker.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/cpu_worker.rs (775 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 7): the module's PURE logic is ported completely —
+// the mailbox word layout and Mailbox geometry, the tail-skip ranking
+// (tail_keep / cpu_picks, the module's scheduling arithmetic), the
+// skip-word selection, the wait decision predicates (as single-step
+// checks over supplied words: the Phase 6 dispatch-predicate pattern),
+// the bounded-wait decision step, the missed-result extraction over an
+// in-memory mailbox (read_missed_y_from_host with the buffer standing
+// in for host-mapped memory), the wait-timeout env rule (env value as a
+// parameter), and the scalar read_wc copy (the oracle's non-SSE path).
+//
+// NOT PORTED (declared, grouped):
+// - Threading: the CpuWorker itself (spawn/join, the spin/sleep wait
+//   loops wait_req / wait_req_hot, Rayon broadcast), HostExperts /
+//   ModelExperts (bound to the Model forward and cpu_moe threaded
+//   experts), and Drop. Blood 0.0.26 has no thread spawn/sync; the
+//   waits are ported as the single-step predicates the loops evaluate
+//   per iteration (cw_wait_check, cw_wait_done_step), never as loops
+//   over real time. The oracle's timing tests (a wait naps, the hot
+//   wait sees late requests) are thread/clock tests and stay unported.
+// - Atomics / process state: TAIL_SKIP / TAIL_PICKS / TAIL_DROPPED are
+//   process-wide atomics; tail_select and the report take the rank and
+//   the counters as parameters and return the deltas instead.
+// - OS: core pinning (pin_cores / first_sibling read Linux sysfs,
+//   set_affinity is sched_setaffinity FFI, pin_host) — no Blood
+//   counterpart; n_cores' counting rule is ported as a pure function
+//   over a supplied sibling table (cw_count_physical_cores).
+// - FFI / SIMD: read_wc's SSE4.1 streaming-load path is NOT PORTED and
+//   not faked; the port is the oracle's scalar copy path, which is
+//   what every non-SSE4.1 build runs.
+// - The tail-skip report's formatted string: ported as its numeric
+//   parts (cw_tail_skip_report_parts); Blood string formatting of the
+//   percentage is not reproduced.
+//
+// Declared substitutions: usize becomes u64; Duration becomes u64
+// milliseconds (microseconds where the oracle compares sub-ms elapsed,
+// noted per function); the mailbox is a word slice instead of a raw
+// pointer into pinned host memory; buffer-capacity assertions from
+// the oracle's read_missed_y test are not ported (Blood Vec growth
+// differs from the Rust allocator; contents are exact).
+
+namespace emeraldstrata
+
+// Word offsets inside one layer's mailbox. Flags sit on separate
+// cache lines (the oracle's REQ / NTOK / SKIP / VERDICT / DONE / IDS).
+pub const CW_REQ: u64 = 0
+pub const CW_NTOK: u64 = 1
+pub const CW_SKIP: u64 = 2
+pub const CW_VERDICT: u64 = 8
+pub const CW_DONE: u64 = 16
+pub const CW_IDS: u64 = 32
+
+// Most tokens one request may carry (1 current + up to 16 speculative
+// draft tokens).
+pub const CW_TMAX: u64 = 17
+
+priv fn cw_next_multiple_of(x: u64, m: u64) -> u64 {
+    if x % m == 0 { x } else { x + (m - x % m) }
+}
+
+// Per layer: ids, weights and slots for up to TMAX tokens of `k`
+// entries (token t at t * k; the three arrays are each NTOK * k long),
+// then TMAX activations of `n` floats at `h` and TMAX results at `y`.
+@derive(Copy)
+pub struct CwMailbox {
+    pub k: u64,
+    pub n: u64,
+    pub h: u64,
+    pub y: u64,
+    pub stride: u64,
+}
+
+pub fn cw_mailbox_new(k: u64, n: u64) -> CwMailbox {
+    let h = cw_next_multiple_of(CW_IDS + 3 * CW_TMAX * k, 16)
+    CwMailbox { k: k, n: n, h: h, y: h + CW_TMAX * n, stride: cw_next_multiple_of(h + 2 * CW_TMAX * n, 16) }
+}
+
+// One (expert, weight) pick of a token (the oracle's (usize, f32)
+// pairs in cpu_picks).
+@derive(Copy)
+pub struct CwPick {
+    pub expert: u64,
+    pub weight: f32,
+}
+
+// Which picks of a request run. `v` is a mailbox's ids, weight bits
+// and slots, `kt` words each, for tokens of `k` picks (token t at
+// t * k); slot -1 is an expert on the CPU (-2: the GPU reads it from
+// host memory). A CPU pick is dropped when its expert's best rank over
+// the request's tokens is `rank` or lower (0-based within the token,
+// by weight, ties by position): in a verify window an expert one token
+// needs runs for all of them. GPU picks, and every pick at `rank` 0,
+// are kept. (The oracle's tail_keep, complete.)
+pub fn cw_tail_keep(v: [u32], kt: u64, k: u64, rank: u64) -> Vec<bool> {
+    let keep: Vec<bool> = Vec.filled(kt, true)
+    if rank == 0 { return keep }
+    let best: Map<u32, u64> = Map.new()
+    for j in 0..kt {
+        if v[2 * kt + j] == 4294967295 {
+            // rank of j within its token: count of picks of the same
+            // token with greater weight, or equal weight earlier.
+            let t0 = j / k * k
+            let wj = std.f32.from_bits(v[kt + j])
+            let r: u64 = 0
+            for i in t0..t0 + k {
+                let wi = std.f32.from_bits(v[kt + i])
+                if wi > wj || (wi == wj && i < j) { r = r + 1 }
+            }
+            match best.lookup(v[j]) {
+                .Some(b) => { if r < b { best.insert(v[j], r) } },
+                .None => best.insert(v[j], r),
+            }
+        }
+    }
+    for j in 0..kt {
+        if v[2 * kt + j] == 4294967295 {
+            match best.lookup(v[j]) {
+                .Some(b) => keep[j] = b < rank,
+                .None => keep[j] = true,
+            }
+        }
+    }
+    keep
+}
+
+// `tail_keep` with a supplied rank (the oracle's tail_select reads the
+// process-wide atomic), returning also the CPU picks seen and dropped
+// (the oracle folds them into process-wide atomic counters; here they
+// come back as deltas for the caller to accumulate).
+pub fn cw_tail_select(v: [u32], kt: u64, k: u64, rank: u64) -> (Vec<bool>, u64, u64) {
+    let keep = cw_tail_keep(v, kt, k, rank)
+    let picks: u64 = 0
+    let dropped: u64 = 0
+    if rank > 0 {
+        for j in 0..kt {
+            if v[2 * kt + j] == 4294967295 {
+                picks = picks + 1
+                if !keep[j] { dropped = dropped + 1 }
+            }
+        }
+    }
+    (keep, picks, dropped)
+}
+
+// The end-of-run line for `--tail-skip` as its numeric parts (picks,
+// dropped, percent): .None when no CPU pick was seen (the oracle's
+// tail_skip_report returns None then; its formatted string is NOT
+// PORTED, see header).
+pub fn cw_tail_skip_report_parts(picks: u64, dropped: u64) -> Option<(u64, u64, f64)> {
+    if picks > 0 { .Some((picks, dropped, 100.0 * dropped.to_f64() / picks.to_f64())) } else { .None }
+}
+
+// Token `t`'s CPU picks that run, as (expert, weight) picks, and
+// whether it had any CPU pick at all. A token whose CPU picks were all
+// dropped still needs its result written, as zeros: the combine adds
+// it whenever a slot missed. (The oracle's cpu_picks, complete.)
+pub fn cw_cpu_picks(v: [u32], kt: u64, k: u64, t: u64, keep: [bool]) -> (Vec<CwPick>, bool) {
+    let sel: Vec<CwPick> = Vec.new()
+    let any_cpu: bool = false
+    for j in t * k..(t + 1) * k {
+        if v[2 * kt + j] == 4294967295 {
+            any_cpu = true
+            if keep[j] { sel.push(CwPick { expert: v[j].to_u64(), weight: std.f32.from_bits(v[kt + j]) }) }
+        }
+    }
+    (sel, any_cpu)
+}
+
+// The skip word a layer's wait reads for `seq`: a newer seq the GPU
+// raised on the first MoE layer (`first_req`, `first_skip`), else the
+// layer's own (`own`). Sequence comparison is wrapping, as the
+// oracle's (the oracle's skip_word, complete).
+pub fn cw_skip_word(seq: u32, own: u32, first_req: u32, first_skip: u32) -> u32 {
+    if cw_seq_newer(first_req, seq) { first_req } else if cw_seq_newer(first_skip, seq) { first_skip } else { own }
+}
+
+// v is a strictly newer sequence than `seq` (wrapping u32 arithmetic,
+// the oracle's `v != 0 && (v.wrapping_sub(seq) as i32) > 0`).
+priv fn cw_seq_diff(v: u32, seq: u32) -> u64 {
+    (v.to_u64() + 4294967296 - seq.to_u64()) % 4294967296
+}
+
+priv fn cw_seq_newer(v: u32, seq: u32) -> bool {
+    if v == 0 { return false }
+    let d = cw_seq_diff(v, seq)
+    d > 0 && d < 2147483648
+}
+
+// v is at or past `seq` (the wait's `ahead`: `v != 0 &&
+// (v.wrapping_sub(seq) as i32) >= 0`).
+priv fn cw_seq_ahead(v: u32, seq: u32) -> bool {
+    v != 0 && cw_seq_diff(v, seq) < 2147483648
+}
+
+// The outcome of one evaluation of the wait loop's condition (the
+// oracle's wait_req body, one iteration).
+@derive(Eq, Copy)
+pub enum CwWaitCheck {
+    Ready(u32),
+    Stopped,
+    Pending,
+}
+
+// One check of the oracle's wait_req: returns the request word when it
+// holds `seq` or a newer one, or when the skip word is ahead (the
+// layer was skipped / the GPU moved on); Stopped when the stop flag is
+// set and nothing is ready; Pending otherwise (the oracle then spins
+// 2 ms, then naps 50 us a check — the loop and its timing are NOT
+// PORTED, see header).
+pub fn cw_wait_check(seq: u32, req_word: u32, skip_word_value: u32, stopped: bool) -> CwWaitCheck {
+    if req_word == seq || cw_seq_ahead(req_word, seq) || cw_seq_ahead(skip_word_value, seq) {
+        return .Ready(req_word)
+    }
+    if stopped { return .Stopped }
+    .Pending
+}
+
+// The outcome of one evaluation of the bounded wait_done loop.
+@derive(Eq, Copy)
+pub enum CwWaitDoneStep {
+    Done,
+    Continue,
+    Stopped,
+    TimedOut,
+}
+
+// One check of the oracle's wait_done_with_timeout loop body, in its
+// evaluation order: DONE holding `seq` ends the wait (the oracle then
+// clears VERDICT — a mailbox write, modelled by the Done result); a
+// stopped worker fails before the timeout is consulted; an elapsed
+// time at or past the timeout fails; otherwise the wait continues.
+// Times are microseconds (the oracle compares Durations; ZERO and
+// MAX timeouts behave as in the oracle: elapsed >= 0-length timeout
+// times out on the first check unless DONE already holds seq, and a
+// MAX timeout never times out for any realistic elapsed).
+pub fn cw_wait_done_step(done_word: u32, seq: u32, stopped: bool, elapsed_us: u64, timeout_us: u64) -> CwWaitDoneStep {
+    if done_word == seq { return .Done }
+    if stopped { return .Stopped }
+    if elapsed_us >= timeout_us { return .TimedOut }
+    .Continue
+}
+
+// The wait timeout in milliseconds from a STRATA_CPU_WAIT_TIMEOUT_MS
+// value (the oracle's wait_timeout): a parsed value above zero wins,
+// anything else is the 30 s default. The env read itself is NOT
+// PORTED (no Blood env getter); the value arrives as a parameter.
+pub fn cw_wait_timeout_ms(env_value: Option<str>) -> u64 {
+    match env_value {
+        .Some(s) => match cw_parse_u64(s) {
+            .Some(v) => if v > 0 { v } else { 30000 },
+            .None => 30000,
+        },
+        .None => 30000,
+    }
+}
+
+// A strict unsigned-integer parse (the oracle's `str::parse::<u64>`
+// in wait_timeout: digits only, no sign, no whitespace).
+priv fn cw_parse_u64(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+// The physical-core count of the oracle's n_cores, as a pure function:
+// `siblings[i]` is the first SMT sibling of logical CPU i (the
+// oracle's first_sibling over sysfs), and the count is the CPUs that
+// are their own first sibling. The sysfs reads are NOT PORTED (OS,
+// see header); the table arrives as a parameter.
+pub fn cw_count_physical_cores(siblings: [u64]) -> u64 {
+    let n: u64 = 0
+    for i in 0..siblings.len() {
+        if siblings[i] == i { n = n + 1 }
+    }
+    n
+}
+
+// The pin list of the oracle's pin_cores, as a pure function over the
+// same sibling table: one logical CPU per physical core (the first of
+// its SMT siblings), skipping the first core, `n` of them; .None when
+// there are not more physical cores than `n` (the oracle's
+// `(cores.len() > n).then(...)`), or off Linux (the oracle returns
+// None there — pass is_linux=false).
+pub fn cw_pin_cores(siblings: [u64], n: u64, is_linux: bool) -> Option<Vec<u64>> {
+    if !is_linux { return .None }
+    let cores: Vec<u64> = Vec.new()
+    for i in 0..siblings.len() {
+        if siblings[i] == i { cores.push(i) }
+    }
+    if cores.len() > n {
+        let out: Vec<u64> = Vec.new()
+        for i in 1..n + 1 { out.push(cores[i]) }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+// Copies `count` words starting at `off` out of a mailbox word buffer
+// (the oracle's read_wc scalar path: a plain copy; the SSE4.1
+// streaming-load path is NOT PORTED, see header).
+pub fn cw_read_wc(words: [u32], off: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for i in 0..count { out.push(words[off + i]) }
+    out
+}
+
+// If any token of layer `il`'s request had a CPU-missed expert
+// (slot == -1), each token's CPU output (`nt * n` floats, zeroed for
+// tokens without misses); the first result is whether any token
+// missed. (The oracle's read_missed_y_from_host over an in-memory
+// word buffer standing in for the host mailbox; the route words are
+// padded to a multiple of 4 exactly as the oracle resizes them, and
+// the y words are read as f32 bit patterns, the oracle's read_wc /
+// copy paths. Buffer reuse is the caller's; see header.)
+pub fn cw_read_missed_y(words: [u32], layout: CwMailbox, il: u64, nt: u64) -> (bool, Vec<f32>) {
+    let b = il * layout.stride
+    let k = layout.k
+    let kt = k * nt
+    let n = layout.n
+    let padded = cw_next_multiple_of(3 * kt, 4)
+    let route = cw_read_wc(words, b + CW_IDS, padded)
+    let any_miss: bool = false
+    for j in 0..kt {
+        if route[2 * kt + j] == 4294967295 { any_miss = true }
+    }
+    if !any_miss { return (false, Vec.new()) }
+    let out: Vec<f32> = Vec.filled(nt * n, 0.0)
+    for t in 0..nt {
+        let t_missed: bool = false
+        for j in t * k..(t + 1) * k {
+            if route[2 * kt + j] == 4294967295 { t_missed = true }
+        }
+        if t_missed {
+            for i in 0..n {
+                out[t * n + i] = std.f32.from_bits(words[b + layout.y + t * n + i])
+            }
+        }
+    }
+    (true, out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's pure cases (tail_keep x3, cpu_picks, skip_word /
+// wait predicates in their non-timing form, the wait_done decision
+// cases, read_missed_y's value cases). The oracle's thread/clock
+// tests (a_wait_for_a_request_that_never_comes_naps,
+// a_hot_wait_sees_its_request, the timed half of
+// a_wait_ends_on_its_seq_or_a_newer_one) are NOT PORTED with the
+// threading they test.
+
+// Mailbox words for a request's (expert, weight, slot) picks (the
+// oracle test module's `words` helper).
+priv fn cw_test_words(picks: Vec<(u32, f32, i32)>) -> Vec<u32> {
+    let kt = picks.len()
+    let v: Vec<u32> = Vec.filled(3 * kt, 0u32)
+    for j in 0..kt {
+        let p = picks[j]
+        v[j] = p.0
+        v[kt + j] = std.f32.to_bits(p.1)
+        v[2 * kt + j] = if p.2 >= 0 { p.2.to_u32() } else { 4294967295 - (-p.2 - 1).to_u32() }
+    }
+    v
+}
+
+test "cpu_worker tail_keep drops low ranked cpu picks only" {
+    // One token of 4 picks, out of weight order: ranks 2, 0, 3, 1;
+    // expert 11 is in VRAM.
+    let v = cw_test_words([(10, 0.2, -1), (11, 0.4, 3), (12, 0.1, -1), (13, 0.3, -1)])
+    assert cw_tail_keep(v.view_of(), 4, 4, 0) == [true, true, true, true]
+    assert cw_tail_keep(v.view_of(), 4, 4, 2) == [false, true, false, true]
+    assert cw_tail_keep(v.view_of(), 4, 4, 1) == [false, true, false, false]
+    assert cw_tail_keep(v.view_of(), 4, 4, 4) == [true, true, true, true]
+}
+
+test "cpu_worker tail_keep runs an expert any token ranks high" {
+    // Expert 7 is rank 2 in token 0 and rank 0 in token 1; expert 8
+    // is rank 2 in token 1 only.
+    let v = cw_test_words([(5, 0.5, 0), (6, 0.3, -1), (7, 0.2, -1), (7, 0.6, -1), (9, 0.3, 2), (8, 0.1, -1)])
+    assert cw_tail_keep(v.view_of(), 6, 3, 2) == [true, true, true, true, true, false]
+}
+
+test "cpu_worker tail_keep breaks weight ties by position" {
+    let v = cw_test_words([(1, 0.25, -1), (2, 0.25, -1), (3, 0.25, -1), (4, 0.25, -1)])
+    assert cw_tail_keep(v.view_of(), 4, 4, 2) == [true, true, false, false]
+}
+
+test "cpu_worker tail_select counts picks and drops" {
+    let v = cw_test_words([(10, 0.2, -1), (11, 0.4, 3), (12, 0.1, -1), (13, 0.3, -1)])
+    let (keep, picks, dropped) = cw_tail_select(v.view_of(), 4, 4, 2)
+    assert keep == [false, true, false, true]
+    assert picks == 3
+    assert dropped == 2
+    let (_, p0, d0) = cw_tail_select(v.view_of(), 4, 4, 0)
+    assert p0 == 0 && d0 == 0
+    match cw_tail_skip_report_parts(3, 2) {
+        .Some(parts) => {
+            assert parts.0 == 3 && parts.1 == 2
+            assert parts.2 > 66.6 && parts.2 < 66.7
+        },
+        .None => assert false,
+    }
+    match cw_tail_skip_report_parts(0, 0) { .Some(_) => assert false, .None => assert true }
+}
+
+test "cpu_worker dropped cpu picks are still answered" {
+    // Token 0: its one CPU pick is dropped; token 1: GPU picks only;
+    // token 2: its CPU pick runs.
+    let v = cw_test_words([(1, 0.9, 0), (2, 0.1, -1), (3, 0.6, 1), (4, 0.4, 2), (5, 0.7, -1), (6, 0.3, 4)])
+    let keep = cw_tail_keep(v.view_of(), 6, 2, 1)
+    let (sel0, any0) = cw_cpu_picks(v.view_of(), 6, 2, 0, keep.view_of())
+    assert sel0.len() == 0 && any0
+    let (sel1, any1) = cw_cpu_picks(v.view_of(), 6, 2, 1, keep.view_of())
+    assert sel1.len() == 0 && !any1
+    let (sel2, any2) = cw_cpu_picks(v.view_of(), 6, 2, 2, keep.view_of())
+    assert sel2.len() == 1 && any2
+    assert sel2[0].expert == 5 && sel2[0].weight == 0.7
+}
+
+test "cpu_worker skip word and wait checks" {
+    // The oracle's skip_word cases (a newer seq on the first layer
+    // ends the old token).
+    assert cw_skip_word(7, 3, 8, 0) == 8
+    assert cw_skip_word(7, 3, 0, 8) == 8
+    assert cw_skip_word(7, 3, 7, 0) == 3
+    assert cw_skip_word(7, 3, 0, 7) == 3
+    assert cw_skip_word(4294967295, 0, 1, 0) == 1
+    // The oracle's immediate wait_req cases, as single checks.
+    assert cw_wait_check(5, 5, 0, false) == .Ready(5)
+    assert cw_wait_check(5, 6, 0, false) == .Ready(6)
+    assert cw_wait_check(5, 4, 5, false) == .Ready(4)
+    assert cw_wait_check(7, 6, cw_skip_word(7, 0, 8, 0), false) == .Ready(6)
+    assert cw_wait_check(5, 4, 0, false) == .Pending
+    assert cw_wait_check(5, 4, 0, true) == .Stopped
+}
+
+test "cpu_worker wait done step contract" {
+    // The oracle's stopped case: DONE holds an old seq, the worker is
+    // stopped, the step fails as Stopped (VERDICT untouched: only the
+    // Done result clears it).
+    assert cw_wait_done_step(41, 42, true, 0, 0) == .Stopped
+    // The oracle's bounded case: 5 ms elapsed at a 5 ms timeout.
+    assert cw_wait_done_step(0, 42, false, 5000, 5000) == .TimedOut
+    assert cw_wait_done_step(0, 42, false, 4999, 5000) == .Continue
+    // DONE matching seq succeeds even past the timeout (the oracle's
+    // loop condition is checked first).
+    assert cw_wait_done_step(42, 42, false, 60000, 5000) == .Done
+    assert cw_wait_done_step(42, 42, true, 0, 0) == .Done
+}
+
+test "cpu_worker mailbox geometry and timeout rule" {
+    let layout = cw_mailbox_new(2, 4)
+    assert layout.h == cw_next_multiple_of(32 + 3 * 17 * 2, 16)
+    assert layout.y == layout.h + 17 * 4
+    assert layout.stride == cw_next_multiple_of(layout.h + 2 * 17 * 4, 16)
+    assert cw_wait_timeout_ms(.None) == 30000
+    assert cw_wait_timeout_ms(.Some("250")) == 250
+    assert cw_wait_timeout_ms(.Some("0")) == 30000
+    assert cw_wait_timeout_ms(.Some("abc")) == 30000
+    assert cw_wait_timeout_ms(.Some("")) == 30000
+}
+
+test "cpu_worker pin cores over a sibling table" {
+    // 4 logical CPUs, 2 physical cores (SMT pairs 0-1, 2-3).
+    let sib = [0u64, 0, 2, 2]
+    assert cw_count_physical_cores(sib) == 2
+    assert cw_pin_cores(sib, 1, true) == .Some([2])
+    assert cw_pin_cores(sib, 2, true) == .None
+    assert cw_pin_cores(sib, 1, false) == .None
+}
+
+test "cpu_worker read missed y zeroes non missed tokens" {
+    // The oracle's read_missed_y value cases (buffer-reuse capacity
+    // assertions not ported, declared in the header): 2 tokens, k=2;
+    // token 0 all hits, token 1 has a CPU miss.
+    let layout = cw_mailbox_new(2, 4)
+    let buf: Vec<u32> = Vec.filled(layout.stride, 0u32)
+    let w = cw_test_words([(10, 0.5, 1), (11, 0.5, 2), (12, 0.6, -1), (13, 0.4, 3)])
+    for i in 0..w.len() { buf[CW_IDS + i] = w[i] }
+    for i in 0..4 {
+        buf[layout.y + i] = std.f32.to_bits(999.0)
+        buf[layout.y + 4 + i] = std.f32.to_bits((i + 1).to_f32())
+    }
+    let (missed, out) = cw_read_missed_y(buf.view_of(), layout, 0, 2)
+    assert missed
+    assert out == [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]
+    // No misses: false, empty out.
+    let hits = cw_test_words([(10, 0.5, 1), (11, 0.5, 2), (12, 0.6, 0), (13, 0.4, 3)])
+    for i in 0..hits.len() { buf[CW_IDS + i] = hits[i] }
+    let (missed2, out2) = cw_read_missed_y(buf.view_of(), layout, 0, 2)
+    assert !missed2 && out2.len() == 0
+}

@@ -1,0 +1,253 @@
+// EmeraldStrata — emerald/src/memory_windows_controls.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/memory/windows_controls.rs (698 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 7): the module's one platform-independent pure
+// function is ported completely — parse_system_pagefile_entries, the
+// validated parser over the kernel's SystemPageFileInformation
+// (class 18) buffer, with every validation rule and the oracle's
+// full parser test set. The consumed-counter shapes (MemoryStatus,
+// ProcessMemory, ProcessIoCounters, PrivilegeOutcome) are ported as
+// plain structs, and the SoftQuotaTrimmer's one pure decision (the
+// quota minimum for a target: 204800 unless the current minimum is
+// usable, never above the target) is ported as mwc_quota_min.
+//
+// NOT PORTED (declared, grouped):
+// - Win32/NT FFI (the module's reason to exist): GlobalMemoryStatusEx,
+//   K32GetProcessMemoryInfo, GetProcessIoCounters,
+//   NtQuerySystemInformation (system_pagefile_in_use_bytes' retry
+//   loop over it — its parser is ported), OpenProcessToken /
+//   LookupPrivilegeValue / AdjustTokenPrivileges
+//   (enable_privileges and its outcome tallies), and
+//   SoftQuotaTrimmer::trim's SetProcessWorkingSetSizeEx /
+//   SetProcessWorkingSetSize variant attempts. Blood 0.0.26 has no
+//   Win32 bindings in this port; the oracle's Windows-gated
+//   privilege tests stay unported with the FFI, as does its
+//   non-Windows stub test (it asserts the stub's FFI-absence
+//   behaviour, which is the declared NOT PORTED itself).
+//
+// Declared substitutions: usize becomes u64; the parser's absolute
+// address alignment check ((base + off) % 4) becomes the
+// `base_aligned` parameter — a Blood Vec<u8>'s data address is not
+// queryable, so the caller states whether the buffer base is
+// 4-aligned (the oracle's own test fixture guarantees it with an
+// 8-aligned backing; the base_misalignment oracle case passes
+// false). The relative offset alignment check is ported as-is.
+// Checked arithmetic from the oracle (checked_add on offsets) is
+// written as explicit overflow guards.
+
+namespace emeraldstrata
+
+// Fixed prefix of an NtQuerySystemInformation class-18 entry:
+// 24 bytes; only the size/alignment anchors are used — fields are
+// read by byte-copy in the parser.
+pub const MWC_ENTRY_SIZE: u64 = 24
+pub const MWC_ENTRY_ALIGN: u64 = 4
+pub const MWC_PAGE_SIZE_BYTES: u64 = 4096
+
+// `GlobalMemoryStatusEx` totals the oracle consumes.
+@derive(Copy)
+pub struct MwcMemoryStatus {
+    pub total_phys: u64,
+    pub avail_phys: u64,
+}
+
+// `K32GetProcessMemoryInfo` counters the oracle consumes.
+@derive(Copy)
+pub struct MwcProcessMemory {
+    pub working_set: u64,
+    pub pagefile_usage: u64,
+    pub private_usage: u64,
+}
+
+// `GetProcessIoCounters` totals the oracle consumes.
+@derive(Copy)
+pub struct MwcProcessIoCounters {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_ops: u64,
+}
+
+// Outcome of enable_privileges (tallies only; the function itself is
+// FFI, NOT PORTED — see header).
+@derive(Copy)
+pub struct MwcPrivilegeOutcome {
+    pub attempted: u64,
+    pub token_open_failed: bool,
+    pub lookup_failed: u64,
+    pub adjust_failed: u64,
+    pub not_assigned: u64,
+    pub enabled: u64,
+}
+
+pub fn mwc_privilege_outcome_default() -> MwcPrivilegeOutcome {
+    MwcPrivilegeOutcome { attempted: 0, token_open_failed: false, lookup_failed: 0, adjust_failed: 0, not_assigned: 0, enabled: 0 }
+}
+
+// Total pagefile-in-use bytes from a class-18 buffer: the sum of
+// every entry's total_in_use pages times the 4 KiB page size. Pure
+// and platform-independent (the oracle's
+// parse_system_pagefile_entries).
+//
+// Validation — ANY failure returns .None (never a partial sum, never
+// .Some(0) on truncated data):
+// * `returned_len` exceeds the buffer, or is smaller than one entry
+//   (covers 0);
+// * the buffer base is not entry-aligned (base_aligned, see header),
+//   or an entry offset is not aligned to the entry alignment;
+// * an entry would run past `returned_len` (truncated trailing
+//   entry);
+// * a `next_entry_offset` makes no progress (< ENTRY_SIZE), does not
+//   land inside `returned_len`, or overflows.
+//
+// Fields are read by byte-copy, never by aligned dereference, as in
+// the oracle.
+pub fn mwc_parse_system_pagefile_entries(buf: [u8], returned_len: u64, base_aligned: bool) -> Option<u64> {
+    let len = returned_len
+    if len > buf.len() || len < MWC_ENTRY_SIZE { return .None }
+    if !base_aligned { return .None }
+    let total_in_use_pages: u64 = 0
+    let off: u64 = 0
+    loop {
+        if off % MWC_ENTRY_ALIGN != 0 { return .None }
+        if off > std.u64.MAX - MWC_ENTRY_SIZE { return .None }
+        let end = off + MWC_ENTRY_SIZE
+        if end > len { return .None }
+        let next = mwc_field(buf, off, 0).to_u64()
+        let in_use = mwc_field(buf, off, 8)
+        total_in_use_pages = total_in_use_pages + in_use.to_u64()
+        if next == 0 { return .Some(total_in_use_pages * MWC_PAGE_SIZE_BYTES) }
+        if next < MWC_ENTRY_SIZE { return .None }
+        if next > std.u64.MAX - off { return .None }
+        off = off + next
+        if off > len { return .None }
+    }
+}
+
+// One little-endian u32 field at byte offset `at` within the entry
+// at `off` (the oracle's byte-copy field read).
+priv fn mwc_field(buf: [u8], off: u64, at: u64) -> u32 {
+    let b0 = buf[off + at].to_u32()
+    let b1 = buf[off + at + 1].to_u32()
+    let b2 = buf[off + at + 2].to_u32()
+    let b3 = buf[off + at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+// The SoftQuotaTrimmer's quota minimum for a trim toward `target`
+// (the oracle's qmin rule inside trim): the current minimum when it
+// is usable (nonzero, not usize::MAX, not above the target), else
+// 204800, never above the target. The trim calls themselves are FFI,
+// NOT PORTED (see header); the usize::MAX case arrives as
+// std.u64.MAX.
+pub fn mwc_quota_min(cur_min: u64, target: u64) -> u64 {
+    if cur_min == std.u64.MAX || cur_min == 0 || cur_min > target {
+        if 204800 < target { 204800 } else { target }
+    } else {
+        cur_min
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's parser test set, complete (its fixture entries
+// are built byte by byte here, as the oracle's make_entry builds
+// them; the fixture's 8-aligned backing is the base_aligned=true
+// argument). The privilege tests are FFI-bound and stay unported
+// (see header).
+
+// One 24-byte entry: next_entry_offset at 0, total_in_use at 8 (the
+// oracle test module's make_entry).
+priv fn mwc_test_entry(next: u32, in_use: u32) -> Vec<u8> {
+    let e: Vec<u8> = Vec.filled(24, 0u8)
+    mwc_test_put_u32(mut e, 0, next)
+    mwc_test_put_u32(mut e, 8, in_use)
+    e
+}
+
+priv fn mwc_test_put_u32(mut e: Vec<u8>, at: u64, v: u32) {
+    e[at] = (v & 255).to_u8()
+    e[at + 1] = ((v >> 8) & 255).to_u8()
+    e[at + 2] = ((v >> 16) & 255).to_u8()
+    e[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+// A 256-byte fixture buffer with entries written at offsets (the
+// oracle's Fixture).
+priv fn mwc_test_fixture(entries: Vec<(u64, u32, u32)>) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    for (off, next, in_use) in entries {
+        let e = mwc_test_entry(next, in_use)
+        for i in 0..24 { buf[off + i] = e[i] }
+    }
+    buf
+}
+
+test "memory_windows_controls valid single entry" {
+    let buf = mwc_test_fixture([(0, 0, 100)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 24, true) == .Some(100 * 4096)
+}
+
+test "memory_windows_controls valid two entries" {
+    let buf = mwc_test_fixture([(0, 32, 10), (32, 0, 5)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 64, true) == .Some(15 * 4096)
+}
+
+test "memory_windows_controls truncated returned len" {
+    let buf = mwc_test_fixture([(0, 0, 100)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 10, true) == .None
+}
+
+test "memory_windows_controls returned len exceeds buf" {
+    let buf = mwc_test_fixture([(0, 0, 100)])
+    assert mwc_parse_system_pagefile_entries(buf[0..24], 4096, true) == .None
+}
+
+test "memory_windows_controls returned len zero" {
+    let buf = mwc_test_fixture([])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 0, true) == .None
+}
+
+test "memory_windows_controls truncated trailing entry" {
+    let buf = mwc_test_fixture([(0, 32, 10), (32, 0, 5)])
+    // Second entry starts at 32 but only 10 of its 24 bytes were
+    // returned.
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 32 + 10, true) == .None
+}
+
+test "memory_windows_controls misaligned offset" {
+    let buf = mwc_test_fixture([(0, 26, 10), (26, 0, 5)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 64, true) == .None
+}
+
+test "memory_windows_controls next beyond buffer" {
+    let buf = mwc_test_fixture([(0, 200, 10)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 48, true) == .None
+}
+
+test "memory_windows_controls next zero stops" {
+    let buf = mwc_test_fixture([(0, 0, 7), (24, 0, 999)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 48, true) == .Some(7 * 4096)
+}
+
+test "memory_windows_controls offset progress" {
+    let buf = mwc_test_fixture([(0, 4, 10)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 64, true) == .None
+}
+
+test "memory_windows_controls base misalignment" {
+    // The oracle's base_misalignment: the entry address is not
+    // 4-aligned (here: the caller reports an unaligned base).
+    let buf = mwc_test_fixture([(0, 0, 100)])
+    assert mwc_parse_system_pagefile_entries(buf.view_of(), 24, false) == .None
+}
+
+test "memory_windows_controls quota min rule" {
+    assert mwc_quota_min(0, 1000000) == 204800
+    assert mwc_quota_min(std.u64.MAX, 1000000) == 204800
+    assert mwc_quota_min(500000, 1000000) == 500000
+    assert mwc_quota_min(2000000, 1000000) == 204800
+    assert mwc_quota_min(0, 100000) == 100000
+}

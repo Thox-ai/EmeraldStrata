@@ -1,0 +1,627 @@
+// EmeraldStrata — emerald/src/memory.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/memory.rs (1,748 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 7): the module's PURE ACCOUNTING AND POLICY
+// LOGIC is ported completely — the RAM watchdog's full predicate set
+// (below-floor / no-measure streaks, pagefile growth, spill and
+// spill-ceiling, avail collapse, disk IO, the three read-storm
+// signatures, anon thrash, shed/refault thrash) with every threshold
+// constant, the watchdog floor rule (env value as a parameter, the
+// oracle's clamp), the governor's pure target math (quota_step,
+// trim_cooldown as seconds, gov_file_room, sustainable_target_cap,
+// anon_safe_target / anon_safe_shed_ok, gov_target), and ram_cap
+// over a supplied total. Every predicate takes its measurements as
+// parameters (the Phase 6 dispatch-predicate pattern): the watchdog
+// loop that polls them is OS/thread work, NOT PORTED.
+//
+// NOT PORTED (declared, grouped):
+// - OS counter reads: total_ram / available_ram / cgroup_limit
+//   (sysinfo and /proc reads), watchdog_avail, pagefile_bytes /
+//   pagefile_current_bytes, process working-set / private-commit /
+//   IO counter reads — the values arrive as parameters; the
+//   windows_controls port (memory_windows_controls.emerald) carries
+//   that module's pure parser.
+// - Process control and threads: spawn_ram_watchdog (the polling
+//   loop and its exit(3) trips), spawn_ws_governor (the trimming
+//   loop; its target math is ported), enable/arm_ram_guards state.
+// - Atomics / process state: every counter static (WS_TRIMS,
+//   WATCHDOG_* tallies, avail-min, decode-started) — counters are
+//   values the caller threads through, never process state here.
+// - Env reads: STRATA_RAM_FLOOR_MB, STRATA_WD_READ_STORM,
+//   STRATA_NO_WD_GATING and STRATA_WS_CAP_MB arrive as parameters
+//   (bisect_off / wd_gating_enabled / the kill switch are ported as
+//   predicates over a supplied env value).
+// - The oracle tests ram_guards_opt_in_gate and
+//   watchdog_measurements_do_not_panic exercise exactly the state
+//   and OS reads above and stay unported with them; the
+//   cgroup_limit_caps_total test is Linux-OS-bound likewise.
+//
+// Declared substitutions: usize becomes u64; Duration becomes u64
+// seconds (trim_cooldown); saturating arithmetic is written with
+// std.u64.saturating_* exactly where the oracle saturates.
+
+namespace emeraldstrata
+
+// Margin above the watchdog floor where the disk trips arm (avail <
+// floor + 512 MiB): saturation-zone trips fire only below that gate.
+pub const MEM_ANON_SATURATION_MARGIN: u64 = 512 << 20
+
+// The watchdog floor in MiB from a STRATA_RAM_FLOOR_MB value (the
+// oracle's watchdog_floor_mb): a parsed value wins, clamped to
+// [512, 16384]; anything else is 2048. The env read is NOT PORTED;
+// the value arrives as a parameter.
+pub fn mem_watchdog_floor_mb(env_value: Option<str>) -> u64 {
+    let v = match env_value {
+        .Some(s) => match mem_parse_u64_trimmed(s) { .Some(n) => n, .None => 2048 },
+        .None => 2048,
+    }
+    if v < 512 { 512 } else if v > 16384 { 16384 } else { v }
+}
+
+// The oracle's `v.trim().parse::<u64>()`: ASCII whitespace-trimmed,
+// digits only.
+priv fn mem_parse_u64_trimmed(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    let lo: u64 = 0
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    if lo >= hi { return .None }
+    let n: u64 = 0
+    for i in lo..hi {
+        let c = b[i]
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+// Bisection kill-switch helper (the oracle's bisect_off): true when
+// the named env value is exactly "1" after trimming. The env read is
+// NOT PORTED; the value arrives as a parameter.
+pub fn mem_bisect_off(env_value: Option<str>) -> bool {
+    match env_value {
+        .Some(s) => mem_str_trimmed_is(s, "1"),
+        .None => false,
+    }
+}
+
+priv fn mem_str_trimmed_is(s: str, want: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let w = std.bytes.of_str(want)
+    let lo: u64 = 0
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    if hi - lo != w.len() { return false }
+    for i in 0..w.len() {
+        if b[lo + i] != w[i] { return false }
+    }
+    true
+}
+
+// Watchdog gating (the oracle's wd_gating_enabled): on unless
+// STRATA_NO_WD_GATING is exactly "1".
+pub fn mem_wd_gating_enabled(no_wd_gating_value: Option<str>) -> bool {
+    !mem_bisect_off(no_wd_gating_value)
+}
+
+// The ungated read-storm kill switch (the oracle's
+// wd_read_storm_kill_switch): STRATA_WD_READ_STORM trimmed == "0".
+pub fn mem_wd_read_storm_kill_switch(env_value: Option<str>) -> bool {
+    match env_value {
+        .Some(s) => mem_str_trimmed_is(s, "0"),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog trip predicates (the oracle's wave-7 pure set). Poll
+// cadence 500 ms: below-floor/no-measure streaks of 4 ≈ 2 s;
+// pagefile window 20 polls = 10 s; thrash window 60 polls = 30 s.
+// ---------------------------------------------------------------------------
+
+pub const MEM_WD_BELOW_FLOOR_POLLS: u64 = 4
+pub const MEM_WD_NO_MEASURE_POLLS: u64 = 4
+pub const MEM_WD_PAGEFILE_WINDOW_POLLS: u64 = 20
+pub const MEM_WD_PAGEFILE_GROWTH_MAX: u64 = 256 << 20
+pub const MEM_WD_THRASH_WINDOW_POLLS: u64 = 60
+pub const MEM_WD_THRASH_TRIMS_MIN: u64 = 6
+
+pub fn mem_wd_below_floor_trip(unhealthy_streak: u64) -> bool {
+    unhealthy_streak >= MEM_WD_BELOW_FLOOR_POLLS
+}
+
+pub fn mem_wd_no_measure_trip(fail_streak: u64) -> bool {
+    fail_streak >= MEM_WD_NO_MEASURE_POLLS
+}
+
+// Spill in progress (wave 8): system pagefile usage grew by more
+// than 256 MiB over the 10 s window while avail sits under
+// floor+512 MiB.
+pub fn mem_wd_pagefile_trip(pf_now: u64, pf_then: u64, avail: u64, floor: u64) -> bool {
+    avail < std.u64.saturating_add(floor, 512 << 20)
+        && std.u64.saturating_sub(pf_now, pf_then) > MEM_WD_PAGEFILE_GROWTH_MAX
+}
+
+pub const MEM_WD_SPILL_WINDOW_POLLS: u64 = 4
+pub const MEM_WD_SPILL_GROWTH_MAX: u64 = 64 << 20
+pub const MEM_WD_SPILL_CEILING: u64 = 256 << 20
+
+// True spill-in-progress over pagefile-in-use (wave 11): >64 MiB of
+// real pager write-out over a 2 s window while pressured.
+pub fn mem_wd_spill_trip(pf_now: u64, pf_then: u64, pressured: bool) -> bool {
+    pressured && std.u64.saturating_sub(pf_now, pf_then) > MEM_WD_SPILL_GROWTH_MAX
+}
+
+// The absolute cumulative ceiling above the run-start pagefile
+// baseline (wave 11b).
+pub fn mem_wd_spill_ceiling_trip(pf_now: u64, pf_base: u64, pressured: bool) -> bool {
+    pressured && std.u64.saturating_sub(pf_now, pf_base) > MEM_WD_SPILL_CEILING
+}
+
+pub const MEM_WD_SLOPE_DROP_MAX: u64 = 1 << 30
+
+// Avail-collapse slope (wave 9a): >1 GiB drop over a 10 s window,
+// inside the saturation zone only.
+pub fn mem_wd_avail_collapse_trip(avail_now: u64, avail_then: u64, floor: u64) -> bool {
+    avail_now < std.u64.saturating_add(floor, 512 << 20)
+        && std.u64.saturating_sub(avail_then, avail_now) > MEM_WD_SLOPE_DROP_MAX
+}
+
+// Process IO rate (wave 9b): read+write bytes >1 GiB/s sustained
+// over the window, inside the saturation zone only (delta > polls ×
+// 512 MiB at 500 ms per poll).
+pub fn mem_wd_disk_io_trip(io_delta: u64, window_polls: u64, avail: u64, floor: u64) -> bool {
+    avail < std.u64.saturating_add(floor, 512 << 20)
+        && io_delta > window_polls * (512 << 20)
+}
+
+pub const MEM_WD_READ_RATE_PER_POLL: u64 = 350 << 20
+
+// Sustained faulty READ trip, saturation-zone gated: sustained
+// reads above 700 MiB/s (delta > polls × 350 MiB) inside the zone.
+pub fn mem_wd_read_storm_trip(read_delta: u64, window_polls: u64, avail: u64, floor: u64) -> bool {
+    avail < std.u64.saturating_add(floor, 512 << 20)
+        && read_delta > window_polls * MEM_WD_READ_RATE_PER_POLL
+}
+
+pub const MEM_WD_READ_OPS_STORM_PER_POLL: u64 = 12500
+pub const MEM_WD_READ_BW_STORM_PER_POLL: u64 = 600 << 20
+pub const MEM_WD_READ_BW_STORM_POLLS: u64 = 40
+pub const MEM_WD_READ_STORM_WINDOW_POLLS: u64 = 20
+pub const MEM_WD_READ_TOTAL_BUDGET: u64 = 12 << 30
+pub const MEM_WD_READ_TOTAL_WINDOW_POLLS: u64 = 120
+
+// Ungated read-storm signatures: (a) sustained read ops >25k/s.
+pub fn mem_wd_read_ops_storm_trip(ops_delta: u64, window_polls: u64) -> bool {
+    ops_delta > window_polls * MEM_WD_READ_OPS_STORM_PER_POLL
+}
+
+// (b) sustained read bandwidth >1.2 GiB/s over 20 s.
+pub fn mem_wd_read_bw_storm_trip(read_delta: u64, window_polls: u64) -> bool {
+    read_delta > window_polls * MEM_WD_READ_BW_STORM_PER_POLL
+}
+
+// Cumulative decode read-amplification: >12 GiB of process reads
+// inside 60 s (120 polls) after decode begins.
+pub fn mem_wd_read_total_storm_trip(read_delta: u64, window_polls: u64) -> bool {
+    window_polls <= MEM_WD_READ_TOTAL_WINDOW_POLLS && read_delta > MEM_WD_READ_TOTAL_BUDGET
+}
+
+pub const MEM_WD_ANON_THRASH_WINDOW_POLLS: u64 = 60
+pub const MEM_WD_ANON_THRASH_TRIMS_MIN: u64 = 4
+pub const MEM_WD_ANON_THRASH_REBOUNDS_MIN: u64 = 3
+pub const MEM_WD_ANON_THRASH_PF_DELTA_MIN: u64 = 2 << 30
+pub const MEM_WD_ANON_THRASH_COMMIT_MIN: u64 = 8 << 30
+
+// Anon thrash: governor trims and refault rebounds alongside real
+// pagefile growth and a large dirty-anon commit, near the floor.
+pub fn mem_wd_anon_thrash_trip(proc_pf_delta: u64, dirty_anon: u64, trims_in_window: u64, rebounds_in_window: u64, avail: u64, floor: u64) -> bool {
+    trims_in_window >= MEM_WD_ANON_THRASH_TRIMS_MIN
+        && rebounds_in_window >= MEM_WD_ANON_THRASH_REBOUNDS_MIN
+        && proc_pf_delta >= MEM_WD_ANON_THRASH_PF_DELTA_MIN
+        && dirty_anon >= MEM_WD_ANON_THRASH_COMMIT_MIN
+        && avail < std.u64.saturating_add(floor, 2 << 30)
+}
+
+// Shed/refault thrash: at least 6 governor trims inside 30 s while
+// avail never recovered — in the ungated form (gating off) above
+// floor+2 GiB; in the gated form inside the saturation zone and with
+// a poor shed rate (<64 MiB per trim). The gating flag is the
+// oracle's wd_gating_enabled() result, as a parameter.
+pub fn mem_wd_thrash_trip(trims_in_window: u64, avail_max_in_window: u64, shed_in_window: u64, floor: u64, gating_enabled: bool) -> bool {
+    if !gating_enabled {
+        return trims_in_window >= MEM_WD_THRASH_TRIMS_MIN
+            && avail_max_in_window < std.u64.saturating_add(floor, 2 << 30)
+    }
+    trims_in_window >= MEM_WD_THRASH_TRIMS_MIN
+        && avail_max_in_window < std.u64.saturating_add(floor, MEM_ANON_SATURATION_MARGIN)
+        && shed_in_window < trims_in_window * (64 << 20)
+}
+
+// ---------------------------------------------------------------------------
+// Governor pure math (the oracle's windows/test-gated helpers; the
+// governor loop that applies them is NOT PORTED, see header).
+// ---------------------------------------------------------------------------
+
+// Minimum sheddable clean excess for an emergency soft quota surge.
+pub const MEM_HARD_CLEAN_EXCESS_MIN: u64 = 512 << 20
+
+// Governor quota step for one tick (wave 3): under avail pressure
+// clamp(excess/2, 256 MiB, 1 GiB); without pressure the gentle
+// 256 MiB step.
+pub fn mem_quota_step(excess: u64, under_pressure: bool) -> u64 {
+    if !under_pressure { return 256 << 20 }
+    let half = excess / 2
+    if half < 256 << 20 { 256 << 20 } else if half > 1 << 30 { 1 << 30 } else { half }
+}
+
+// Anti-thrash post-trim cool-down in seconds (wave 7): 2 s base +
+// 1 s per GiB shed in one step + 2 s per consecutive ineffective
+// trim, capped at 30 s (the oracle's trim_cooldown Duration, as
+// whole seconds — the oracle's value is always whole seconds).
+pub fn mem_trim_cooldown_secs(step_bytes: u64, ineffective_streak: u64) -> u64 {
+    let secs = 2 + (step_bytes >> 30) + 2 * ineffective_streak
+    if secs < 30 { secs } else { 30 }
+}
+
+// File-page room for the general governor target: legacy fixed
+// 5 GiB, clamped to the current headroom above floor + margin and
+// to at least a third of measured avail (floored at 2 GiB); at/below
+// floor+margin the room collapses to 0.
+pub fn mem_gov_file_room(avail: Option<u64>, floor_bytes: u64) -> u64 {
+    let want: u64 = 5 << 30
+    match avail {
+        .Some(a) => {
+            let head = std.u64.saturating_sub(a, std.u64.saturating_add(floor_bytes, MEM_ANON_SATURATION_MARGIN))
+            let third = a / 3
+            let room = if want < head { want } else { head }
+            let min_room: u64 = 2 << 30
+            if room < (if third > min_room { third } else { min_room }) { room } else { if third > min_room { third } else { min_room } }
+        },
+        .None => want,
+    }
+}
+
+// Sustainable governor target (wave 7): while measured avail sits
+// below floor+4 GiB, the target may not bless growth beyond the
+// current working set plus measured headroom, floored at
+// `untrimmable`. Inert at healthy avail and when unmeasurable.
+pub fn mem_sustainable_target_cap(target: u64, ws_now: u64, avail: Option<u64>, floor: u64, untrimmable: u64) -> u64 {
+    let a = match avail { .Some(v) => v, .None => return target }
+    if a >= std.u64.saturating_add(floor, 4 << 30) { return target }
+    let headroom = std.u64.saturating_sub(std.u64.saturating_sub(a, floor), 256 << 20)
+    let cap0 = std.u64.saturating_add(ws_now, headroom)
+    let cap = if cap0 > untrimmable { cap0 } else { untrimmable }
+    if target < cap { target } else { cap }
+}
+
+pub const MEM_ANON_SAFE_CLEAN_ROOM: u64 = 512 << 20
+pub const MEM_ANON_THRASH_REBOUND_LIMIT: u64 = 4
+
+// The anon-safe floor: the target never drops below private commit
+// plus the clean room (shedding dirty anon would spill it).
+pub fn mem_anon_safe_target(target: u64, private_commit: u64, clean_room: u64) -> u64 {
+    let floor_v = std.u64.saturating_add(private_commit, clean_room)
+    if target > floor_v { target } else { floor_v }
+}
+
+// A shed is only worth its refault cost below the rebound limit and
+// with more than the minimum clean excess above the floor.
+pub fn mem_anon_safe_shed_ok(ws: u64, private_commit: u64, clean_room: u64, rebounds: u64) -> bool {
+    rebounds < MEM_ANON_THRASH_REBOUND_LIMIT
+        && ws > std.u64.saturating_add(std.u64.saturating_add(private_commit, clean_room), MEM_HARD_CLEAN_EXCESS_MIN)
+}
+
+// General governor target: measured private commit plus file room;
+// the env cap (STRATA_WS_CAP_MB, 0 = unset) tightens only, never
+// below private + 2 GiB; avail below floor+2 GiB tightens by the
+// shortfall, floored at private + 2 GiB; the sustainable cap then
+// bounds growth into measured headroom (reported via the degraded
+// flag); finally the anon-safe floor holds private + 512 MiB.
+// Returns (target, degraded) in bytes.
+pub fn mem_gov_target(ws: u64, private: u64, avail: Option<u64>, floor: u64, env_cap_mb: u64) -> (u64, bool) {
+    let target0 = std.u64.saturating_add(private, mem_gov_file_room(avail, floor))
+    let target = target0
+    if env_cap_mb > 0 {
+        let cap_floor = std.u64.saturating_add(private, 2 << 30)
+        let cap = env_cap_mb << 20
+        let capped = if cap > cap_floor { cap } else { cap_floor }
+        if capped < target { target = capped }
+    }
+    if avail is .Some(a) {
+        let want = std.u64.saturating_add(floor, 2 << 30)
+        if a < want {
+            let short = want - a
+            let lowered = std.u64.saturating_sub(target, short)
+            let floor2 = std.u64.saturating_add(private, 2 << 30)
+            target = if lowered > floor2 { lowered } else { floor2 }
+        }
+    }
+    let before = target
+    target = mem_sustainable_target_cap(target, ws, avail, floor, private)
+    let degraded = target < before
+    target = mem_anon_safe_target(target, private, MEM_ANON_SAFE_CLEAN_ROOM)
+    (target, degraded)
+}
+
+// The RAM cap for a run (the oracle's ram_cap over a supplied
+// total): an explicit max wins; else total minus margin (saturating);
+// .None when the total is unmeasurable (the OS read is NOT PORTED).
+pub fn mem_ram_cap(total: Option<u64>, margin: u64, max_ram: u64) -> Option<u64> {
+    if max_ram > 0 { return .Some(max_ram) }
+    match total {
+        .Some(t) => .Some(std.u64.saturating_sub(t, margin)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's pure cases, verbatim where the oracle's test
+// inputs are values (the fork-mapping comments in the oracle's test
+// module describe Kaleidoscope-fork equivalents; the port follows the
+// oracle's own asserts). OS/state tests stay unported (see header).
+
+test "memory explicit max ram wins and margin is subtracted" {
+    assert mem_ram_cap(.Some(64 << 30), 512 << 20, 8 << 30) == .Some(8 << 30)
+    assert mem_ram_cap(.Some(16 << 30), 1 << 30, 0) == .Some((16 << 30) - (1 << 30))
+    assert mem_ram_cap(.None, 1 << 30, 0) == .None
+    assert mem_watchdog_floor_mb(.None) == 2048
+    assert mem_watchdog_floor_mb(.Some("1024")) == 1024
+    assert mem_watchdog_floor_mb(.Some("100")) == 512
+    assert mem_watchdog_floor_mb(.Some("99999")) == 16384
+    assert mem_watchdog_floor_mb(.Some("abc")) == 2048
+}
+
+test "memory watchdog anon thrash predicate" {
+    let gib: u64 = 1 << 30
+    let floor: u64 = 2048 << 20
+    assert mem_wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 3, floor + gib, floor)
+    assert !mem_wd_anon_thrash_trip(gib, 12 * gib, 6, 3, floor + gib, floor)
+    assert !mem_wd_anon_thrash_trip(3 * gib, 4 * gib, 6, 3, floor + gib, floor)
+    assert !mem_wd_anon_thrash_trip(3 * gib, 12 * gib, 3, 3, floor + gib, floor)
+    assert !mem_wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 2, floor + gib, floor)
+    assert !mem_wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 3, floor + 3 * gib, floor)
+}
+
+test "memory watchdog trip predicates fire and hold" {
+    let mib: u64 = 1 << 20
+    let gib: u64 = 1 << 30
+    let floor: u64 = 2048 * mib
+    // (ii-wave11) true pagefile-in-use spill: >64 MiB while pressured.
+    assert mem_wd_spill_trip(10 * gib + 65 * mib, 10 * gib, true)
+    assert !mem_wd_spill_trip(10 * gib + 64 * mib, 10 * gib, true)
+    assert !mem_wd_spill_trip(10 * gib + 300 * mib, 10 * gib, false)
+    assert mem_wd_spill_ceiling_trip(10 * gib + 257 * mib, 10 * gib, true)
+    assert !mem_wd_spill_ceiling_trip(10 * gib + 256 * mib, 10 * gib, true)
+    assert !mem_wd_spill_ceiling_trip(10 * gib + 300 * mib, 10 * gib, false)
+    // (i)/(iv) streaks: 3 polls hold, 4 trip.
+    assert !mem_wd_below_floor_trip(3)
+    assert mem_wd_below_floor_trip(4)
+    assert !mem_wd_no_measure_trip(3)
+    assert mem_wd_no_measure_trip(4)
+    // (ii) pagefile growth >256 MiB while avail < floor+512 MiB.
+    assert mem_wd_pagefile_trip(10 * gib + 300 * mib, 10 * gib, floor + 256 * mib, floor)
+    assert !mem_wd_pagefile_trip(10 * gib + 256 * mib, 10 * gib, floor + 256 * mib, floor)
+    assert !mem_wd_pagefile_trip(10 * gib + 300 * mib, 10 * gib, floor + 512 * mib, floor)
+    assert mem_wd_pagefile_trip(10 * gib + 257 * mib, 10 * gib, floor + 512 * mib - 1, floor)
+    // (v) avail collapse >1 GiB inside the saturation zone only.
+    assert mem_wd_avail_collapse_trip(floor + 256 * mib, floor + 256 * mib + 2 * gib, floor)
+    assert !mem_wd_avail_collapse_trip(floor + 256 * mib, floor + 256 * mib + gib, floor)
+    assert !mem_wd_avail_collapse_trip(floor + 512 * mib, floor + 512 * mib + 2 * gib, floor)
+    assert mem_wd_avail_collapse_trip(floor + 512 * mib - 1, floor + 512 * mib - 1 + 2 * gib, floor)
+    assert !mem_wd_avail_collapse_trip(floor + 5 * gib, floor + 5 * gib + 3 * gib, floor)
+    // (vi) disk-io: >1 GiB/s sustained inside the zone.
+    assert mem_wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 256 * mib, floor)
+    assert !mem_wd_disk_io_trip(20 * 512 * mib, 20, floor + 256 * mib, floor)
+    assert !mem_wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 512 * mib, floor)
+    assert !mem_wd_disk_io_trip(0, 20, floor, floor)
+    // (vii) read-storm: >700 MiB/s sustained inside the zone.
+    assert mem_wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 256 * mib, floor)
+    assert !mem_wd_read_storm_trip(20 * 350 * mib, 20, floor + 256 * mib, floor)
+    assert !mem_wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 512 * mib, floor)
+    assert !mem_wd_read_storm_trip(0, 20, floor, floor)
+    // (vii-b) ungated read ops.
+    assert mem_wd_read_ops_storm_trip(20 * 12500 + 1, 20)
+    assert !mem_wd_read_ops_storm_trip(20 * 12500, 20)
+    assert !mem_wd_read_ops_storm_trip(20 * 2000, 20)
+    // (vii-c) ungated sustained read bandwidth.
+    assert mem_wd_read_bw_storm_trip(40 * 600 * mib + 1, 40)
+    assert !mem_wd_read_bw_storm_trip(40 * 600 * mib, 40)
+    // (vii-d) cumulative decode read amplification.
+    assert mem_wd_read_total_storm_trip(12 * gib + 1, 120)
+    assert !mem_wd_read_total_storm_trip(12 * gib, 120)
+    assert !mem_wd_read_total_storm_trip(12 * gib + 1, 121)
+    assert !mem_wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)
+    // (iii) thrash (gated form, as the oracle's wd_gating_enabled
+    // defaults to on): >=6 trims inside the zone with poor shed.
+    assert mem_wd_thrash_trip(6, floor + 256 * mib, 0, floor, true)
+    assert !mem_wd_thrash_trip(5, floor + 256 * mib, 0, floor, true)
+    assert !mem_wd_thrash_trip(10, floor + 512 * mib, 0, floor, true)
+    assert !mem_wd_thrash_trip(10, floor + 2 * gib, 0, floor, true)
+    assert !mem_wd_thrash_trip(10, floor + 3 * gib, 0, floor, true)
+    assert !mem_wd_thrash_trip(6, floor + 256 * mib, 6 * 64 * mib, floor, true)
+    assert mem_wd_thrash_trip(6, floor, 0, floor, true)
+    // The ungated form keeps the floor+2 GiB bound.
+    assert mem_wd_thrash_trip(6, floor + 256 * mib, 0, floor, false)
+    assert !mem_wd_thrash_trip(6, floor + 2 * gib, 0, floor, false)
+}
+
+test "memory wd thrash gating never trips healthy utilization" {
+    let mib: u64 = 1 << 20
+    let gib: u64 = 1 << 30
+    let floor: u64 = 2048 * mib
+    assert !mem_wd_thrash_trip(60, floor + 30 * gib, 0, floor, true)
+    assert mem_wd_gating_enabled(.None)
+    assert !mem_wd_gating_enabled(.Some("1"))
+    assert mem_wd_gating_enabled(.Some("0"))
+    assert !mem_wd_read_storm_kill_switch(.None)
+    assert mem_wd_read_storm_kill_switch(.Some("0"))
+    assert !mem_wd_read_storm_kill_switch(.Some("1"))
+}
+
+test "memory quota step scales with excess under pressure" {
+    let mib: u64 = 1 << 20
+    assert mem_quota_step(100 * mib, true) == 256 * mib
+    assert mem_quota_step(2 * 1024 * mib, true) == 1024 * mib
+    assert mem_quota_step(8 * 1024 * mib, true) == 1024 * mib
+    assert mem_quota_step(8 * 1024 * mib, false) == 256 * mib
+}
+
+test "memory trim cooldown scales and caps" {
+    let mib: u64 = 1 << 20
+    let gib: u64 = 1 << 30
+    assert mem_trim_cooldown_secs(256 * mib, 0) == 2
+    assert mem_trim_cooldown_secs(gib, 0) == 3
+    assert mem_trim_cooldown_secs(gib, 3) == 9
+    assert mem_trim_cooldown_secs(8 * gib, 20) == 30
+    assert mem_trim_cooldown_secs(0, 13) == 28
+    assert mem_trim_cooldown_secs(0, 14) == 30
+    assert mem_trim_cooldown_secs(0, 15) == 30
+    assert mem_trim_cooldown_secs(gib, 1) > mem_trim_cooldown_secs(gib, 0)
+    assert mem_trim_cooldown_secs(2 * gib, 0) > mem_trim_cooldown_secs(gib, 0)
+}
+
+test "memory anon safe governor bounds never shed dirty anon" {
+    let gib: u64 = 1 << 30
+    let mib: u64 = 1 << 20
+    let room: u64 = 512 * mib
+    let private_commit: u64 = 12 * gib
+    assert mem_anon_safe_target(10 * gib, private_commit, room) == private_commit + room
+    assert mem_anon_safe_target(14 * gib, private_commit, room) == 14 * gib
+    assert mem_anon_safe_target(std.u64.MAX, std.u64.MAX, room) == std.u64.MAX
+    let ws = private_commit + room + MEM_HARD_CLEAN_EXCESS_MIN
+    assert !mem_anon_safe_shed_ok(ws, private_commit, room, 0)
+    assert mem_anon_safe_shed_ok(ws + 1, private_commit, room, 0)
+    assert !mem_anon_safe_shed_ok(ws + gib, private_commit, room, MEM_ANON_THRASH_REBOUND_LIMIT)
+    assert mem_anon_safe_shed_ok(ws + gib, private_commit, room, MEM_ANON_THRASH_REBOUND_LIMIT - 1)
+    assert !mem_anon_safe_shed_ok(20 * gib, 19 * gib, room, 0)
+}
+
+test "memory sustainable cap clamps to measured headroom" {
+    let mib: u64 = 1 << 20
+    let gib: u64 = 1 << 30
+    let floor: u64 = 2048 * mib
+    assert mem_sustainable_target_cap(12 * gib, 8 * gib, .Some(floor + 2 * gib), floor, 5 * gib) == 8 * gib + 7 * gib / 4
+    assert mem_sustainable_target_cap(12 * gib, 8 * gib, .Some(floor + gib), floor, 5 * gib) == 8 * gib + 3 * gib / 4
+    assert mem_sustainable_target_cap(12 * gib, 8 * gib, .Some(floor + 4 * gib), floor, 5 * gib) == 12 * gib
+    assert mem_sustainable_target_cap(12 * gib, 8 * gib, .Some(floor + 5 * gib), floor, 5 * gib) == 12 * gib
+    assert mem_sustainable_target_cap(12 * gib, 8 * gib, .None, floor, 5 * gib) == 12 * gib
+    assert mem_sustainable_target_cap(12 * gib, 8 * gib, .Some(floor), floor, 10 * gib) == 10 * gib
+    assert mem_sustainable_target_cap(7 * gib, 8 * gib, .Some(floor + 2 * gib), floor, 5 * gib) == 7 * gib
+}
+
+test "memory gov file room legacy and clamps" {
+    let gib: u64 = 1 << 30
+    let mib: u64 = 1 << 20
+    let floor: u64 = 2048 << 20
+    assert mem_gov_file_room(.None, floor) == 5 * gib
+    assert mem_gov_file_room(.Some(floor + 20 * gib), floor) == 5 * gib
+    let avail = floor + 10 * gib
+    assert mem_gov_file_room(.Some(avail), floor) == avail / 3
+    assert mem_gov_file_room(.Some(floor + gib), floor) == gib - 512 * mib
+    assert mem_gov_file_room(.Some(floor + (256 << 20)), floor) == 0
+    assert mem_gov_file_room(.Some(floor + 3 * gib), floor) == 2 * gib
+    assert mem_gov_file_room(.Some(floor + (512 << 20)), floor) == 0
+    assert mem_gov_file_room(.Some(floor + (512 << 20) + mib), floor) == mib
+    assert mem_gov_file_room(.Some(floor + (512 << 20) + 2 * mib), floor) == 2 * mib
+}
+
+test "memory gov target env cap and floors" {
+    let gib: u64 = 1 << 30
+    let mib: u64 = 1 << 20
+    let floor: u64 = 2048 * mib
+    let private: u64 = 4 * gib
+    let avail = floor + 10 * gib
+    // No env cap: private + room (room = avail/3 here).
+    let (t0, d0) = mem_gov_target(8 * gib, private, .Some(avail), floor, 0)
+    assert t0 == private + mem_gov_file_room(.Some(avail), floor)
+    assert !d0
+    // A 1 GiB env cap tightens only to private+2 GiB, never below.
+    let (t, d) = mem_gov_target(8 * gib, private, .Some(avail), floor, 1024)
+    assert t == private + 2 * gib
+    assert !d
+    // Tightening at the floor is floored at private+2 GiB.
+    let (t2, d2) = mem_gov_target(8 * gib, private, .Some(floor), floor, 0)
+    assert t2 == private + 2 * gib
+    assert !d2
+    // Never below private+512 MiB; equality at the floor with a
+    // small working set (sustainable cap binds, degraded set).
+    let (t3, d3) = mem_gov_target(gib, private, .Some(floor), floor, 0)
+    assert t3 == private + 512 * mib
+    assert d3
+    // Degraded: ws 3 GiB at floor+2 GiB clamps to ws + 1.75 GiB.
+    let (t4, d4) = mem_gov_target(3 * gib, private, .Some(floor + 2 * gib), floor, 0)
+    assert d4
+    assert t4 == 3 * gib + 7 * gib / 4
+    // Healthy avail: unchanged at private + file room.
+    let avail_h = floor + 4 * gib
+    let (t5, d5) = mem_gov_target(3 * gib, private, .Some(avail_h), floor, 0)
+    assert !d5
+    assert t5 == private + mem_gov_file_room(.Some(avail_h), floor)
+}
+
+test "memory gov target accounting counts private once" {
+    // The oracle's governor_accounting_equivalent cases in general
+    // form: healthy avail gives exactly private + file room, with no
+    // second stacked term.
+    let gib: u64 = 1 << 30
+    let mib: u64 = 1 << 20
+    let floor: u64 = 2048 * mib
+    let (t, d) = mem_gov_target(8 * gib, gib, .None, floor, 0)
+    assert t == 6 * gib
+    assert !d
+    let (t2, _) = mem_gov_target(8 * gib, 4 * gib, .None, floor, 0)
+    assert t2 == 9 * gib
+    let (t3, _) = mem_gov_target(8 * gib, 9 * gib, .None, floor, 0)
+    assert t3 == 14 * gib
+    let (t4, _) = mem_gov_target(8 * gib, 0, .None, floor, 0)
+    assert t4 == 5 * gib
+    let (t5, d5) = mem_gov_target(8 * gib, gib, .None, floor, 512)
+    assert t5 == gib + 2 * gib
+    assert !d5
+    // Room collapses at the floor: sustainable floors at private
+    // (degraded), anon-safe holds private+512 MiB.
+    let (t6, d6) = mem_gov_target(gib, 9 * gib, .Some(floor), floor, 0)
+    assert t6 == 9 * gib + 512 * mib
+    assert d6
+}
+
+test "memory decode pin remainder and genuine untrimmable" {
+    // The oracle's decode_pin_remainder_charged_once_general and
+    // genuine_untrimmable_equivalent cases: the pin remainder is
+    // pre-summed into `private` (the general governor has no pin
+    // parameter), and the untrimmable floor is exactly the measured
+    // private commit with no second term.
+    let gib: u64 = 1 << 30
+    let mib: u64 = 1 << 20
+    let floor: u64 = 2048 * mib
+    let private: u64 = gib + 3 * gib + gib / 4
+    let (t, d) = mem_gov_target(8 * gib, private, .None, floor, 0)
+    assert t == private + 5 * gib
+    assert !d
+    let (t2, d2) = mem_gov_target(gib, private, .Some(floor), floor, 0)
+    assert t2 == private + 512 * mib
+    assert d2
+    assert mem_sustainable_target_cap(12 * gib, gib, .Some(floor), floor, private) == private
+    assert mem_anon_safe_target(private, private, 512 * mib) == private + 512 * mib
+    // Genuine-untrimmable shape at private = 10 GiB.
+    let p10: u64 = 10 * gib
+    let room: u64 = 512 * mib
+    assert mem_anon_safe_target(gib, p10, room) == p10 + room
+    let ws = p10 + room + MEM_HARD_CLEAN_EXCESS_MIN
+    assert !mem_anon_safe_shed_ok(ws, p10, room, 0)
+    assert mem_anon_safe_shed_ok(ws + 1, p10, room, 0)
+    assert !mem_anon_safe_shed_ok(ws + gib, p10, room, MEM_ANON_THRASH_REBOUND_LIMIT)
+    assert mem_anon_safe_shed_ok(ws + gib, p10, room, MEM_ANON_THRASH_REBOUND_LIMIT - 1)
+    let (t3, d3) = mem_gov_target(gib, p10, .Some(floor), floor, 0)
+    assert t3 == p10 + 512 * mib
+    assert d3
+}

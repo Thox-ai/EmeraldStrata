@@ -1,0 +1,267 @@
+// EmeraldStrata — emerald/src/expert_cache_indirect.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/expert_cache/indirect.rs (1,770 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 7): the module's PURE SLOT AND SEGMENT LOGIC is
+// ported — the segment target rule (indirect_segment_bytes with the
+// env value as a parameter), the segment plan the module builds on
+// (gpu_arena::segmented::SegmentPlan, ported here in its indirect
+// form; the canonical gpu_arena port will own it when that group
+// lands), the initial slot-location assignment of Pool::indirect
+// (segment by segment, in order), the logical-slot allocation rule
+// (alloc_logical_slot: first empty slot, else grow below capacity),
+// the vacant-physical-slot enumeration (vacant_physical_slots), and
+// the address-table byte accounting of the sync functions
+// (sync_addr_table_at / sync_addr_entry / sync_table_entry as the
+// metadata byte counts they add, the copies themselves being Backend
+// work). Pool state is carried in plain values (segment slot counts,
+// slot locations as flat (segment, offset) pairs with an occupied
+// flag, owner codes as in expert_cache.emerald).
+//
+// NOT PORTED (declared, grouped):
+// - GPU / Backend: Pool::indirect's allocations, every sync copy,
+//   copy_slot, alloc_and_push_segment, relocate / invalidate /
+//   retire (device copies and frees), and the whole transactional
+//   resize (resize_indirect_inner: admit/evict/shrink/grow against a
+//   live backend and ledger) — its pure inputs (the segment plan,
+//   slot allocation, vacancy) are ported; the resize itself is
+//   Backend work. quarantine / rollback / poison are error-path
+//   Backend state and stay with it.
+// - Env reads: STRATA_EXPERT_SEGMENT_MB arrives as a parameter.
+// - The oracle's tests for this module are Backend/Model-bound
+//   (fault-injection backends, synthetic GGUF models, subprocess
+//   children) and stay unported with that half; the ported tests
+//   below cover the plan (the gpu_arena SegmentPlan oracle test),
+//   the addressing parse case (in expert_cache.emerald), the slot
+//   assignment, allocation and vacancy rules directly.
+//
+// Declared substitutions: usize becomes u64; slot locations are a
+// flat list of (segment, offset) pairs plus a present flag (the
+// oracle's Vec<Option<(usize, usize)>>).
+
+namespace emeraldstrata
+
+// Default segment size for independently allocated segmented expert
+// caches (64 MiB; the oracle's gpu_arena::segmented DEFAULT_SEGMENT).
+pub const ECI_DEFAULT_SEGMENT: u64 = 64 << 20
+
+// Target segment size in bytes for indirect expert addressing, from
+// a STRATA_EXPERT_SEGMENT_MB value (the oracle's
+// indirect_segment_bytes): a parsed value above zero wins, clamped
+// to [1, 512] MiB; anything else is the 64 MiB default. The env read
+// is NOT PORTED (see header); the value arrives as a parameter.
+pub fn eci_segment_bytes(env_value: Option<str>) -> u64 {
+    let mb: u64 = match env_value {
+        .Some(s) => match eci_parse_u64_trimmed(s) {
+            .Some(v) => if v > 0 { v } else { ECI_DEFAULT_SEGMENT >> 20 },
+            .None => ECI_DEFAULT_SEGMENT >> 20,
+        },
+        .None => ECI_DEFAULT_SEGMENT >> 20,
+    }
+    let clamped = if mb < 1 { 1 } else if mb > 512 { 512 } else { mb }
+    clamped << 20
+}
+
+// The oracle's `v.trim().parse::<usize>()` for the env rule: ASCII
+// whitespace-trimmed, digits only.
+priv fn eci_parse_u64_trimmed(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    let lo: u64 = 0
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo = lo + 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi = hi - 1 }
+    if lo >= hi { return .None }
+    let n: u64 = 0
+    for i in lo..hi {
+        let c = b[i]
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+// Pure sizing plan for partitioning `slots` of `slot_bytes` across
+// independent GPU segments (the oracle's gpu_arena SegmentPlan; see
+// header).
+pub struct EciSegmentPlan {
+    pub slot_bytes: u64,
+    pub slots_per_segment: u64,
+    pub segment_slots: Vec<u64>,
+    pub address_table_bytes: u64,
+}
+
+// Plan initial segments for `slots` resident experts out of
+// `capacity` logical slots, matching the oracle's split rule (at
+// least 2 segments when slots >= 2 so shrink can retire tails).
+pub fn eci_segment_plan_build(slot_bytes: u64, capacity: u64, slots: u64, seg_target: u64) -> EciSegmentPlan {
+    let per_seg0 = seg_target / (if slot_bytes > 1 { slot_bytes } else { 1 })
+    let per_seg = if per_seg0 > 1 { per_seg0 } else { 1 }
+    let per_seg = if slots >= 2 && per_seg >= slots { let h = slots / 2; if h > 1 { h } else { 1 } } else { per_seg }
+    let segment_slots: Vec<u64> = Vec.new()
+    let left = slots
+    while left > 0 {
+        let take = if left < per_seg { left } else { per_seg }
+        segment_slots.push(take)
+        left = left - take
+    }
+    EciSegmentPlan {
+        slot_bytes: slot_bytes,
+        slots_per_segment: per_seg,
+        segment_slots: segment_slots,
+        address_table_bytes: (if capacity > slots { capacity } else { slots }) * 8,
+    }
+}
+
+pub fn eci_segment_plan_total_slot_bytes(plan: EciSegmentPlan) -> u64 {
+    let t: u64 = 0
+    for n in plan.segment_slots { t = t + n * plan.slot_bytes }
+    t
+}
+
+// The initial slot locations of Pool::indirect for a plan: slot after
+// slot, segment by segment, at (segment index, slot index within the
+// segment * slot_bytes). Returns the flat present flags and the
+// (segment, offset) pairs in slot order, with `capacity` entries
+// (slots beyond the plan's segments are absent, as the oracle's
+// vec![None; max_slots]).
+pub fn eci_initial_slot_locs(plan: EciSegmentPlan) -> (Vec<bool>, Vec<(u64, u64)>) {
+    let capacity = plan.address_table_bytes / 8
+    let present: Vec<bool> = Vec.filled(capacity, false)
+    let locs: Vec<(u64, u64)> = Vec.filled(capacity, (0, 0))
+    let next_slot: u64 = 0
+    for si in 0..plan.segment_slots.len() {
+        for s in 0..plan.segment_slots[si] {
+            present[next_slot] = true
+            locs[next_slot] = (si, s * plan.slot_bytes)
+            next_slot = next_slot + 1
+        }
+    }
+    (present, locs)
+}
+
+// One logical-slot allocation (the oracle's Pool::
+// alloc_logical_slot): the first empty owner slot, reused (true);
+// else, below capacity, a fresh slot appended at the end (false);
+// else .None. Owner codes are expert_cache's encoding (0 = empty).
+// The owners list is updated in place.
+pub fn eci_alloc_logical_slot(mut owners: Vec<u64>, capacity: u64) -> Option<(u64, bool)> {
+    for s in 0..owners.len() {
+        if owners[s] == 0 { return .Some((s, true)) }
+    }
+    if owners.len() < capacity {
+        let s = owners.len()
+        owners.push(0)
+        return .Some((s, false))
+    }
+    .None
+}
+
+// The vacant physical slots among the first `max_seg_exclusive`
+// segments (the oracle's vacant_physical_slots): every (segment,
+// slot offset) of those segments not occupied by a present slot
+// location, in segment then slot order.
+pub fn eci_vacant_physical_slots(seg_slots: [u64], slot_bytes: u64, present: [bool], locs: [(u64, u64)], max_seg_exclusive: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let limit = if max_seg_exclusive < seg_slots.len() { max_seg_exclusive } else { seg_slots.len() }
+    for si in 0..limit {
+        for k in 0..seg_slots[si] {
+            let key = (si, k * slot_bytes)
+            let occupied: bool = false
+            for i in 0..present.len() {
+                if present[i] && locs[i] == key { occupied = true }
+            }
+            if !occupied { out.push(key) }
+        }
+    }
+    out
+}
+
+// The metadata byte accounting of the oracle's sync functions (the
+// copies are Backend work, NOT PORTED): sync_addr_table_at adds the
+// whole address table's bytes when the pool has one;
+// sync_addr_entry adds one u64; sync_table_entry adds one i32 when
+// the layer exists.
+pub fn eci_sync_addr_table_bytes(has_table: bool, n_addrs: u64) -> u64 {
+    if has_table { n_addrs * 8 } else { 0 }
+}
+
+pub fn eci_sync_addr_entry_bytes(has_table: bool) -> u64 {
+    if has_table { 8 } else { 0 }
+}
+
+pub fn eci_sync_table_entry_bytes(has_layer: bool) -> u64 {
+    if has_layer { 4 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the gpu_arena SegmentPlan oracle test (the plan this module
+// builds on), the segment target rule, and the slot assignment /
+// allocation / vacancy rules. The module's own oracle tests are
+// Backend/Model-bound and stay unported (see header).
+
+test "expert_cache_indirect segment plan splits and sizes the table" {
+    let p = eci_segment_plan_build(1 << 20, 12, 8, ECI_DEFAULT_SEGMENT)
+    assert p.segment_slots == [4, 4]
+    assert eci_segment_plan_total_slot_bytes(p) == 8 << 20
+    assert p.address_table_bytes == 12 * 8
+    let p2 = eci_segment_plan_build(16 << 20, 10, 10, 32 << 20)
+    assert p2.segment_slots == [2, 2, 2, 2, 2]
+    assert eci_segment_plan_total_slot_bytes(p2) == 160 << 20
+}
+
+test "expert_cache_indirect segment target rule" {
+    assert eci_segment_bytes(.None) == 64 << 20
+    assert eci_segment_bytes(.Some("128")) == 128 << 20
+    assert eci_segment_bytes(.Some(" 16 ")) == 16 << 20
+    assert eci_segment_bytes(.Some("0")) == 64 << 20
+    assert eci_segment_bytes(.Some("abc")) == 64 << 20
+    assert eci_segment_bytes(.Some("9999")) == 512 << 20
+    assert eci_segment_bytes(.Some("1")) == 1 << 20
+}
+
+test "expert_cache_indirect initial slot locations" {
+    let p = eci_segment_plan_build(100, 6, 5, 250)
+    // per_seg = 250/100 = 2; slots 5 -> segments [2, 2, 1].
+    assert p.segment_slots == [2, 2, 1]
+    let (present, locs) = eci_initial_slot_locs(p)
+    assert present.len() == 6
+    assert present == [true, true, true, true, true, false]
+    assert locs[0] == (0, 0) && locs[1] == (0, 100)
+    assert locs[2] == (1, 0) && locs[3] == (1, 100)
+    assert locs[4] == (2, 0)
+}
+
+test "expert_cache_indirect alloc logical slot" {
+    let owners: Vec<u64> = Vec.filled(3, 7)
+    owners[1] = 0
+    // First empty slot is reused.
+    assert eci_alloc_logical_slot(mut owners, 5) == .Some((1, true))
+    // Full below capacity: a fresh slot is appended.
+    let full: Vec<u64> = Vec.filled(3, 7)
+    assert eci_alloc_logical_slot(mut full, 5) == .Some((3, false))
+    assert full.len() == 4
+    // At capacity: none.
+    let capped: Vec<u64> = Vec.filled(3, 7)
+    assert eci_alloc_logical_slot(mut capped, 3) == .None
+}
+
+test "expert_cache_indirect vacant physical slots" {
+    // Two segments of 2 slots of 100 bytes; slot locations occupy
+    // (0,0), (0,100) and (1,0): (1,100) is vacant.
+    let present = [true, true, true, false]
+    let locs = [(0u64, 0u64), (0, 100), (1, 0), (0, 0)]
+    assert eci_vacant_physical_slots([2, 2], 100, present, locs, 2) == [(1, 100)]
+    // Only the first segment in range: nothing vacant there.
+    assert eci_vacant_physical_slots([2, 2], 100, present, locs, 1).len() == 0
+    // Sync accounting.
+    assert eci_sync_addr_table_bytes(true, 12) == 96
+    assert eci_sync_addr_table_bytes(false, 12) == 0
+    assert eci_sync_addr_entry_bytes(true) == 8
+    assert eci_sync_table_entry_bytes(true) == 4
+    assert eci_sync_table_entry_bytes(false) == 0
+}
