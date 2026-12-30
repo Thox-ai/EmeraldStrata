@@ -1,0 +1,187 @@
+// EmeraldStrata — emerald/src/nemochonk_mtp.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/nemochonk/forward/mtp.rs (291 lines, v1.9.1, upstream
+// HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio.
+// RustingStrata License 1.0.
+//
+// Port status (Phase 14): the module's PURE surface is
+// ported —
+//   - the policy defaults: STRATA_NEMO_MTP_MIN_CTX default 0
+//     and STRATA_NEMO_MTP_MIN_P default 0.7 (the env reads
+//     themselves are NOT PORTED, declared; the values arrive
+//     as parameters, the ports' standing pattern);
+//   - nemo_mtp_ready (the trunk has seen enough tokens);
+//   - attach_mtp's pure gates: the not-run precondition and
+//     its message, the eh_proj tensor's presence message, and
+//     the eh_proj shape check (cols == 2 * n_embd, rows ==
+//     n_embd) with the oracle's error text;
+//   - the draft gate COMPLETE over supplied logits: argmax,
+//     then the probability of the guess by the head's own
+//     logits, 1 / sum(exp(x - best)), kept when >= min_p;
+//   - head_back's truncation arithmetic (kv k/v cut to
+//     done * head_dim, idx to done * idx_dim, sparse
+//     cleared);
+//   - head_catch_up's batching arithmetic (pending rows run
+//     in runs of at most MIN_CHUNK, the last row waits);
+//   - verify's CHECK diagnostic relative error (f64
+//     accumulation, the oracle's formula);
+//   - the drafts counters' arithmetic (checked on verify,
+//     accepted on accept).
+//
+// NOT PORTED (declared, model runtime): attach_mtp's weight
+// loading, head_run (the head's attention and MoE over the
+// model), verify / verify_pair / rollback / cut_back bodies
+// (they drive the trunk's forward), head_take_rows /
+// head_state / head_undo as model state, and the
+// STRATA_NEMO_CHECK_MTP env read. The oracle file has no
+// Rust tests of its own; the tests below are the port's own
+// over the oracle's formulas and messages.
+
+namespace emeraldstrata
+
+pub const NEMO_MTP_MIN_CTX_ENV: str = "STRATA_NEMO_MTP_MIN_CTX"
+pub const NEMO_MTP_MIN_P_ENV: str = "STRATA_NEMO_MTP_MIN_P"
+pub const NEMO_MTP_MIN_CTX_DEFAULT: u64 = 0
+pub const NEMO_MTP_MIN_P_DEFAULT: f32 = 0.7
+
+// Whether the trunk has seen enough tokens for the head to
+// draft.
+pub fn nemo_mtp_ready(has_head: bool, toks: u64, min_ctx: u64) -> bool {
+    has_head && toks >= min_ctx
+}
+
+// attach_mtp's first gate: the model must not have run, and
+// the device buffers must be empty. The oracle's message.
+pub fn nemo_mtp_attach_gate(toks_empty: bool, gdev_empty: bool) fails { NemoError } {
+    if !(toks_empty && gdev_empty) {
+        fail NemoError.Msg { msg: "attach_mtp: the model has run already" }
+    }
+}
+
+priv fn nemo_u64_str(n: u64) -> str {
+    if n == 0 { return "0" }
+    let rev: Vec<u8> = Vec.new()
+    let m = n
+    while m > 0 { rev.push(48 + (m % 10).to_u8()); m = m / 10 }
+    let fwd: Vec<u8> = Vec.new()
+    let i = rev.len()
+    while i > 0 { i = i - 1; fwd.push(rev[i]) }
+    std.bytes.to_str(fwd.view_of()) ?? "?"
+}
+
+// The head's block tensor name in the file.
+pub fn nemo_mtp_eh_proj_name(il: u64) -> str {
+    let s = "blk.".clone()
+    s.push(nemo_u64_str(il))
+    s.push(".nextn.eh_proj.weight")
+    s
+}
+
+// The missing-head message (attach_mtp's ensure).
+pub fn nemo_mtp_missing_msg(il: u64) -> str {
+    let s = "no MTP head (blk.".clone()
+    s.push(nemo_u64_str(il))
+    s.push(".nextn.eh_proj) in the file")
+    s
+}
+
+// The eh_proj shape check: cols == 2 * n_embd and rows ==
+// n_embd, with the oracle's error text.
+pub fn nemo_mtp_eh_proj_check(rows: u64, cols: u64, n_embd: u64) fails { NemoError } {
+    if !(cols == 2 * n_embd && rows == n_embd) {
+        let s = "MTP eh_proj is ".clone()
+        s.push(nemo_u64_str(rows))
+        s.push("x")
+        s.push(nemo_u64_str(cols))
+        fail NemoError.Msg { msg: s }
+    }
+}
+
+// The draft gate over the head's logits: the greedy guess
+// and its probability by the head's own logits; the guess is
+// kept when the probability reaches min_p.
+pub fn nemo_mtp_draft(logits: [f32], min_p: f32) -> Option<u64> {
+    if logits.len() == 0 { return .None }
+    let best = argmax(logits)
+    let sum: f32 = 0.0
+    for x in logits { sum = sum + std.f32.exp(x - logits[best]) }
+    let p = 1.0 / sum
+    if p >= min_p { .Some(best) } else { .None }
+}
+
+// head_back's cache lengths at `done` rows: (k, v, idx).
+pub fn nemo_mtp_back_lens(done: u64, head_dim: u64, idx_dim: u64) -> (u64, u64, u64) {
+    (done * head_dim, done * head_dim, done * idx_dim)
+}
+
+// head_catch_up's run sizes over `pending` rows (the last
+// waits): runs of at most MIN_CHUNK.
+pub fn nemo_mtp_catch_up_runs(pending: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if pending == 0 { return out }
+    let left = pending - 1
+    let at: u64 = 0
+    while at < left {
+        let n = if left - at < NEMO_MIN_CHUNK { left - at } else { NEMO_MIN_CHUNK }
+        out.push(n)
+        at = at + n
+    }
+    out
+}
+
+// verify's CHECK relative error: sqrt(sum (p - q)^2 /
+// max(sum q^2, 1e-30)), accumulated in f64.
+pub fn nemo_mtp_rel_err(x: [f32], y: [f32]) -> f64 {
+    let n: f64 = 0.0
+    let d: f64 = 0.0
+    for i in 0..x.len() {
+        let p = x[i].to_f64()
+        let q = y[i].to_f64()
+        n = n + (p - q) * (p - q)
+        d = d + q * q
+    }
+    std.f64.sqrt(n / (if d > 1e-30 { d } else { 1e-30 }))
+}
+
+// The drafts counters: (checked, accepted).
+pub fn nemo_mtp_note_checked(drafts: (u64, u64)) -> (u64, u64) { (drafts.0 + 1, drafts.1) }
+pub fn nemo_mtp_note_accepted(drafts: (u64, u64)) -> (u64, u64) { (drafts.0, drafts.1 + 1) }
+
+// ---------------------------------------------------------------------------
+// Tests: the port's own, over the oracle's formulas,
+// defaults and messages (the oracle file has no Rust tests).
+// ---------------------------------------------------------------------------
+
+test "nemo mtp policy and gates" {
+    assert nemo_mtp_ready(true, 0, 0) && !nemo_mtp_ready(false, 9, 0) && !nemo_mtp_ready(true, 3, 4)
+    nemo_mtp_attach_gate(true, true)?
+    assert try { nemo_mtp_attach_gate(false, true)?; false } catch { emeraldstrata.NemoError.Msg { .. } => true }
+    assert nemo_mtp_eh_proj_name(36) == "blk.36.nextn.eh_proj.weight"
+    assert nemo_mtp_missing_msg(36) == "no MTP head (blk.36.nextn.eh_proj) in the file"
+    nemo_mtp_eh_proj_check(2048, 4096, 2048)?
+    let caught = "".clone()
+    try { nemo_mtp_eh_proj_check(1024, 4096, 2048)? } catch {
+        emeraldstrata.NemoError.Msg { msg: m } => { caught.push(m) },
+    }
+    assert caught == "MTP eh_proj is 1024x4096"
+}
+
+test "nemo mtp draft gate" {
+    // a certain head: one logit far above the rest
+    assert nemo_mtp_draft([0.0, 10.0, 0.0], 0.7) is .Some(1)
+    // a flat head: p = 1/3 < 0.7
+    assert nemo_mtp_draft([1.0, 1.0, 1.0], 0.7) is .None
+    assert nemo_mtp_draft([1.0, 1.0, 1.0], 0.3) is .Some(0)
+}
+
+test "nemo mtp back and catch up arithmetic" {
+    assert nemo_mtp_back_lens(5, 128, 64) == (640, 640, 320)
+    assert nemo_mtp_catch_up_runs(0).len() == 0
+    assert nemo_mtp_catch_up_runs(1).len() == 0
+    assert nemo_mtp_catch_up_runs(1025) == [1024]
+    assert nemo_mtp_catch_up_runs(3000) == [1024, 1024, 951]
+    assert std.f64.abs(nemo_mtp_rel_err([1.0, 2.0], [1.0, 2.0])) < 0.000000001
+    assert nemo_mtp_note_accepted(nemo_mtp_note_checked((0, 0))) == (1, 1)
+}
