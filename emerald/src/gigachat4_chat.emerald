@@ -1,0 +1,1143 @@
+// EmeraldStrata — emerald/src/gigachat4_chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gigachat4/chat.rs (475 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 19): the PURE SURFACE is ported
+// completely.
+//   - gigac_render complete: the fixed system turn
+//     (empty when no system message leads), the
+//     `function descriptions` turn over
+//     gigac_namespace, the assistant think split
+//     (rsplit on </think>, then the reasoning after
+//     the last <think>; the content's leading
+//     newlines stripped), the think block emptied
+//     when thinking is off, the GCML call block,
+//     a run of tool messages as one `function
+//     result` turn with the k-th result taking the
+//     k-th call's name, and the generation prompt
+//     opening an empty-closed think block when
+//     thinking is off;
+//   - gigac_invoke and gigac_namespace complete,
+//     with gigac_ts a full port of the template's
+//     json_schema_to_typescript ($ref expansion
+//     with a recursion chain, anyOf/oneOf/allOf,
+//     the type-array union, the object rendering
+//     with description/EXTRA/default comments and
+//     the required rule, string/number/boolean/
+//     null/array leaves);
+//   - gigac_parse_calls complete: the oracle's
+//     parse_calls delegates to crate::chat::
+//     markup_calls(text, "｜GCML｜", "tool_calls"),
+//     ported here with parse_after_think's exact
+//     control flow (both from src/chat.rs);
+//   - gigac_tool_def ported from src/chat.rs (the
+//     oracle test applies it to the client tools
+//     before rendering): the type check, the
+//     function unwrap, description/parameters
+//     defaulting. Its two anyhow bails become a
+//     .None here;
+//   - the serve/chat pure decisions: gigac_keep
+//     (the KV prefix-reuse rule), gigac_finish
+//     (the finish_reason choice), gigac_think (the
+//     think flag: request think, default true,
+//     unless reasoning_effort is "none").
+// Both of the oracle's tests are ported verbatim
+// (template, tools).
+//
+// The JSON value is the oracle's crate::chat::Json
+// (src/chat.rs): object key order is the client's
+// order (NOT sorted), dump() is Jinja's tojson
+// (", " and ": " separators, non-ASCII kept),
+// param() is Jinja's string filter (True/False/
+// None spellings), tool_args() is the reply form
+// (full-precision numbers). The reader/writer is
+// hand-rolled (declared limits): numbers are
+// carried as their source text; integer literals
+// render verbatim in dump/param/tool_args, float
+// literals render through Blood's Show (shortest
+// round-trip) where the oracle's dump uses C %g —
+// the values the pinned tests print are integers
+// and render exactly. Whitespace tests in the
+// trim helpers are ASCII (the oracle's are
+// Unicode).
+//
+// NOT PORTED (declared): decode and greedy_run
+// (model stepping and the grammar Constraint —
+// a declared surface everywhere in this rewrite),
+// the generate / chat / serve bodies (model,
+// tokenizer, stdin/stdout, the HTTP/SSE runtime),
+// and gpu_defaults (re-exported from
+// deepseek::chat in the oracle; its port surface
+// lives there).
+
+namespace emeraldstrata
+
+pub const GIGAC_SEP: str = "<|role_sep|>\n"
+pub const GIGAC_END: str = "<|message_sep|>\n\n"
+pub const GIGAC_THINK_END: str = "</think>"
+pub const GIGAC_CALL: str = "<｜GCML｜tool_calls>"
+
+// ---------------------------------------------------------------------------
+// The JSON value (crate::chat::Json).
+// ---------------------------------------------------------------------------
+
+pub enum GigacJson {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<GigacJson>),
+    Obj(Vec<(str, GigacJson)>),
+}
+
+// Field `k` of an object; Null when missing or
+// not an object (first match wins).
+pub fn gigac_json_get(v: GigacJson, k: str) -> GigacJson {
+    if v is .Obj(pairs) {
+        for (key, val) in pairs {
+            if key == k { return val.clone() }
+        }
+    }
+    .Null
+}
+
+pub fn gigac_json_as_str(v: GigacJson) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn gigac_json_as_f64(v: GigacJson) -> Option<f64> {
+    if v is .Num(text) {
+        let r = try { std.num.parse_f64(text.clone())? } catch { _ => return .None }
+        return .Some(r)
+    }
+    .None
+}
+
+pub fn gigac_truthy(v: GigacJson) -> bool {
+    if v is .Null { return false }
+    if v is .Bool(b) { return b }
+    if v is .Str(s) { return !s.is_empty() }
+    if v is .Arr(a) { return !a.is_empty() }
+    if v is .Obj(o) { return !o.is_empty() }
+    if v is .Num(_) {
+        let f = gigac_json_as_f64(v) ?? 0.0
+        return f != 0.0
+    }
+    false
+}
+
+priv fn gigac_is_float_text(text: str) -> bool {
+    for ch in std.bytes.of_str(text.clone()) {
+        if ch == 46 || ch == 101 || ch == 69 { return true }
+    }
+    false
+}
+
+// The number as dump prints it (C %g for floats;
+// see the header for the declared rendering).
+priv fn gigac_num_dump(text: str) -> str {
+    if !gigac_is_float_text(text.clone()) { return text.clone() }
+    let f = gigac_json_as_f64(.Num(text.clone())) ?? 0.0
+    std.text.show(f)
+}
+
+// The number at full precision (tool_args).
+priv fn gigac_num_full(text: str) -> str {
+    if !gigac_is_float_text(text.clone()) { return text.clone() }
+    let f = gigac_json_as_f64(.Num(text.clone())) ?? 0.0
+    std.text.show(f)
+}
+
+priv fn gigac_push_text(mut out: Vec<u8>, s: str) {
+    for ch in std.bytes.of_str(s.clone()) { out.push(ch) }
+}
+
+priv fn gigac_escape_into(mut out: Vec<u8>, s: str) {
+    out.push(34)
+    for ch in std.bytes.of_str(s.clone()) {
+        if ch == 34 { gigac_push_text(mut out, "\\\"") }
+        else if ch == 92 { gigac_push_text(mut out, "\\\\") }
+        else if ch == 10 { gigac_push_text(mut out, "\\n") }
+        else if ch == 13 { gigac_push_text(mut out, "\\r") }
+        else if ch == 9 { gigac_push_text(mut out, "\\t") }
+        else if ch == 8 { gigac_push_text(mut out, "\\b") }
+        else if ch == 12 { gigac_push_text(mut out, "\\f") }
+        else if ch < 32 {
+            gigac_push_text(mut out, "\\u00")
+            let digits = std.bytes.of_str("0123456789abcdef")
+            out.push(digits[(ch / 16).to_u64()])
+            out.push(digits[(ch % 16).to_u64()])
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push(34)
+}
+
+priv fn gigac_write(v: GigacJson, full: bool, mut out: Vec<u8>) {
+    if v is .Null { gigac_push_text(mut out, "null") }
+    else if v is .Bool(b) { gigac_push_text(mut out, if b { "true" } else { "false" }) }
+    else if v is .Num(text) { gigac_push_text(mut out, if full { gigac_num_full(text) } else { gigac_num_dump(text) }) }
+    else if v is .Str(s) { gigac_escape_into(mut out, s) }
+    else if v is .Arr(items) {
+        out.push(91)
+        let first = true
+        for it in items {
+            if !first { gigac_push_text(mut out, ", ") }
+            first = false
+            gigac_write(it.clone(), full, mut out)
+        }
+        out.push(93)
+    } else if v is .Obj(pairs) {
+        out.push(123)
+        let first = true
+        for (k, val) in pairs {
+            if !first { gigac_push_text(mut out, ", ") }
+            first = false
+            gigac_escape_into(mut out, k)
+            gigac_push_text(mut out, ": ")
+            gigac_write(val.clone(), full, mut out)
+        }
+        out.push(125)
+    }
+}
+
+// Jinja's tojson as llama.cpp prints it.
+pub fn GigacJson.dump(move v: GigacJson) -> str {
+    let out: Vec<u8> = Vec.new()
+    gigac_write(v, false, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+// Reply arguments at full precision.
+pub fn gigac_tool_args(v: GigacJson) -> str {
+    let out: Vec<u8> = Vec.new()
+    gigac_write(v, true, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+// Jinja's `string` filter.
+pub fn gigac_param(v: GigacJson) -> str {
+    if v is .Str(s) { return s.clone() }
+    if v is .Bool(b) { return if b { "True" } else { "False" } }
+    if v is .Null { return "None" }
+    if v is .Num(text) { return gigac_num_dump(text) }
+    v.clone().dump()
+}
+
+// ---------------------------------------------------------------------------
+// The hand-rolled JSON reader.
+// ---------------------------------------------------------------------------
+
+priv fn gigac_is_ws_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+priv fn gigac_json_ws(b: [u8], p: u64) -> u64 {
+    let q = p
+    while q < b.len() && gigac_is_ws_byte(b[q]) { q = q + 1 }
+    q
+}
+
+priv fn gigac_hex4(b: [u8], p: u64) -> Option<(u64, u64)> {
+    if p + 4 > b.len() { return .None }
+    let n = 0u64
+    for i in 0..4u64 {
+        let ch = b[p + i]
+        let d = if ch >= 48 && ch <= 57 { (ch - 48).to_u64() }
+            else if ch >= 97 && ch <= 102 { (ch - 87).to_u64() }
+            else if ch >= 65 && ch <= 70 { (ch - 55).to_u64() }
+            else { return .None }
+        n = n * 16 + d
+    }
+    .Some((n, p + 4))
+}
+
+priv fn gigac_push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192 + cp / 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else {
+        out.push((240 + cp / 262144).to_u8())
+        out.push((128 + (cp / 4096) % 64).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    }
+}
+
+priv fn gigac_json_string(b: [u8], p0: u64) -> Option<(str, u64)> {
+    let p = gigac_json_ws(b, p0)
+    if p >= b.len() || b[p] != 34 { return .None }
+    let q = p + 1
+    let out: Vec<u8> = Vec.new()
+    loop {
+        if q >= b.len() { return .None }
+        let ch = b[q]
+        if ch == 34 {
+            return .Some((std.text.from_utf8_lossy(out), q + 1))
+        }
+        if ch == 92 {
+            let e = if q + 1 < b.len() { b[q + 1] } else { return .None }
+            q = q + 2
+            if e == 34 { out.push(34) }
+            else if e == 92 { out.push(92) }
+            else if e == 47 { out.push(47) }
+            else if e == 98 { out.push(8) }
+            else if e == 102 { out.push(12) }
+            else if e == 110 { out.push(10) }
+            else if e == 114 { out.push(13) }
+            else if e == 116 { out.push(9) }
+            else if e == 117 {
+                let (cp, np) = gigac_hex4(b, q)?
+                q = np
+                let scalar = cp
+                if cp >= 55296 && cp <= 56319 {
+                    if q + 1 < b.len() && b[q] == 92 && b[q + 1] == 117 {
+                        let (lo, np2) = gigac_hex4(b, q + 2)?
+                        q = np2
+                        if lo < 56320 || lo > 57343 { return .None }
+                        scalar = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                    } else {
+                        return .None
+                    }
+                }
+                if scalar >= 55296 && scalar <= 57343 { return .None }
+                gigac_push_utf8(mut out, scalar)
+            } else {
+                return .None
+            }
+            continue
+        }
+        if ch < 32 { return .None }
+        out.push(ch)
+        q = q + 1
+    }
+}
+
+priv fn gigac_json_value(b: [u8], p0: u64) -> Option<(GigacJson, u64)> {
+    let p = gigac_json_ws(b, p0)
+    if p >= b.len() { return .None }
+    let ch = b[p]
+    if ch == 123 {
+        let q = gigac_json_ws(b, p + 1)
+        let pairs: Vec<(str, GigacJson)> = Vec.new()
+        if q < b.len() && b[q] == 125 {
+            return .Some((.Obj(pairs), q + 1))
+        }
+        let at = q
+        loop {
+            let (k, q1) = gigac_json_string(b, at)?
+            let q2 = gigac_json_ws(b, q1)
+            if q2 >= b.len() || b[q2] != 58 { return .None }
+            let (v, q3) = gigac_json_value(b, q2 + 1)?
+            pairs.push((k, v))
+            let q4 = gigac_json_ws(b, q3)
+            if q4 >= b.len() { return .None }
+            if b[q4] == 44 {
+                at = gigac_json_ws(b, q4 + 1)
+                continue
+            }
+            if b[q4] == 125 {
+                return .Some((.Obj(pairs), q4 + 1))
+            }
+            return .None
+        }
+    }
+    if ch == 91 {
+        let q = gigac_json_ws(b, p + 1)
+        let items: Vec<GigacJson> = Vec.new()
+        if q < b.len() && b[q] == 93 {
+            return .Some((.Arr(items), q + 1))
+        }
+        let at = q
+        loop {
+            let (v, q1) = gigac_json_value(b, at)?
+            items.push(v)
+            let q2 = gigac_json_ws(b, q1)
+            if q2 >= b.len() { return .None }
+            if b[q2] == 44 {
+                at = q2 + 1
+                continue
+            }
+            if b[q2] == 93 {
+                return .Some((.Arr(items), q2 + 1))
+            }
+            return .None
+        }
+    }
+    if ch == 34 {
+        let (text, q) = gigac_json_string(b, p)?
+        return .Some((.Str(text), q))
+    }
+    if ch == 116 {
+        if b.len() - p >= 4 && b[p..p + 4] == std.bytes.of_str("true") {
+            return .Some((.Bool(true), p + 4))
+        }
+        return .None
+    }
+    if ch == 102 {
+        if b.len() - p >= 5 && b[p..p + 5] == std.bytes.of_str("false") {
+            return .Some((.Bool(false), p + 5))
+        }
+        return .None
+    }
+    if ch == 110 {
+        if b.len() - p >= 4 && b[p..p + 4] == std.bytes.of_str("null") {
+            return .Some((.Null, p + 4))
+        }
+        return .None
+    }
+    let q = p
+    if ch == 45 { q = q + 1 }
+    let digits = 0u64
+    while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+        q = q + 1
+        digits = digits + 1
+    }
+    if digits == 0 { return .None }
+    if q < b.len() && b[q] == 46 {
+        q = q + 1
+        let frac = 0u64
+        while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+            q = q + 1
+            frac = frac + 1
+        }
+        if frac == 0 { return .None }
+    }
+    if q < b.len() && (b[q] == 101 || b[q] == 69) {
+        q = q + 1
+        if q < b.len() && (b[q] == 43 || b[q] == 45) { q = q + 1 }
+        let exp = 0u64
+        while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+            q = q + 1
+            exp = exp + 1
+        }
+        if exp == 0 { return .None }
+    }
+    .Some((.Num(std.text.from_utf8_lossy(b[p..q])), q))
+}
+
+// Parse a complete JSON text; trailing content
+// fails, as serde_json::from_str does.
+pub fn gigac_json_parse(s: str) -> Option<GigacJson> {
+    let b = std.bytes.of_str(s.clone())
+    let (v, q) = gigac_json_value(b, 0)?
+    if gigac_json_ws(b, q) != b.len() { return .None }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers.
+// ---------------------------------------------------------------------------
+
+priv fn gigac_cat(a: str, b: str) -> str { std.text.join([a.clone(), b.clone()], "") }
+
+priv fn gigac_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+priv fn gigac_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if gigac_find_from(s.clone(), needle.clone(), 0) is .Some(p) {
+        .Some((s[0..p].clone(), s[p + needle.len()..s.len()].clone()))
+    } else { .None }
+}
+
+priv fn gigac_rsplit_once(s: str, needle: str) -> Option<(str, str)> {
+    let last: Option<u64> = .None
+    let at = 0u64
+    loop {
+        if gigac_find_from(s.clone(), needle.clone(), at) is .Some(p) {
+            last = .Some(p)
+            at = p + 1
+        } else {
+            break
+        }
+    }
+    if last is .Some(p) {
+        .Some((s[0..p].clone(), s[p + needle.len()..s.len()].clone()))
+    } else { .None }
+}
+
+// The part after the last `needle`, or the whole
+// string (Rust's rsplit(sep).next()).
+priv fn gigac_after_last(s: str, needle: str) -> str {
+    if gigac_rsplit_once(s.clone(), needle) is .Some((_, after)) { after } else { s.clone() }
+}
+
+priv fn gigac_starts_with(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s[0..prefix.len()] == prefix
+}
+
+priv fn gigac_trim_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && gigac_is_ws_byte(b[i]) { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn gigac_trim_end(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = b.len()
+    while i > 0 && gigac_is_ws_byte(b[i - 1]) { i = i - 1 }
+    s[0..i].clone()
+}
+
+priv fn gigac_trim(s: str) -> str { gigac_trim_start(gigac_trim_end(s)) }
+
+// Rust's trim_start_matches('\n'): every leading
+// newline goes.
+priv fn gigac_trim_start_nl(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && b[i] == 10 { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn gigac_lines(s: str) -> Vec<str> {
+    // Rust's split('\n').
+    s.split("\n")
+}
+
+priv fn gigac_nonblank_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for l in gigac_lines(s) {
+        if !gigac_trim(l.clone()).is_empty() { out.push(l.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Messages and calls.
+// ---------------------------------------------------------------------------
+
+pub struct GigacCall {
+    pub name: str,
+    pub args: GigacJson,
+}
+
+pub struct GigacMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<GigacCall>,
+}
+
+pub fn gigac_msg_new(role: str, content: str) -> GigacMsg {
+    GigacMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new() }
+}
+
+// crate::chat::tool_def: a client tool becomes
+// {type: "function", function: {name, description
+// ("" default), parameters ({} default)}}. .None
+// on the oracle's two bails (a non-function type,
+// a missing function name).
+pub fn gigac_tool_def(t: GigacJson) -> Option<GigacJson> {
+    let ty = gigac_json_get(t.clone(), "type")
+    if !(ty is .Null) && gigac_json_as_str(ty) != .Some("function") { return .None }
+    let f = gigac_json_get(t.clone(), "function")
+    let name = gigac_json_as_str(gigac_json_get(f.clone(), "name"))?
+    let desc = gigac_json_get(f.clone(), "description")
+    let params = gigac_json_get(f.clone(), "parameters")
+    .Some(.Obj([
+        ("type", .Str("function")),
+        ("function", .Obj([
+            ("name", .Str(name)),
+            ("description", if desc is .Null { .Str("") } else { desc }),
+            ("parameters", if params is .Null { .Obj([]) } else { params }),
+        ])),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// json_schema_to_typescript.
+// ---------------------------------------------------------------------------
+
+priv fn gigac_extra(k: str) -> bool {
+    let xs = ["format", "maxItems", "maximum", "minItems", "minimum", "pattern", "minLength", "maxLength", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "uniqueItems", "minProperties", "maxProperties"]
+    for x in xs { if x == k { return true } }
+    false
+}
+
+priv fn gigac_lit(c: GigacJson) -> str {
+    if c is .Str(x) {
+        let out: Vec<u8> = Vec.new()
+        gigac_escape_into(mut out, x)
+        return std.text.from_utf8_lossy(out)
+    }
+    if c is .Bool(b) { return if b { "true" } else { "false" } }
+    if c is .Num(_) { return gigac_param(c) }
+    if c is .Null { return "null" }
+    "any"
+}
+
+priv fn gigac_obj(move kv: Vec<(str, GigacJson)>) -> GigacJson { .Obj(kv) }
+
+priv fn gigac_pairs(s: GigacJson) -> Vec<(str, GigacJson)> {
+    if s.clone() is .Obj(o) { o } else { [] }
+}
+
+priv fn gigac_has(s: GigacJson, k: str) -> bool {
+    for (x, _) in gigac_pairs(s.clone()) { if x == k { return true } }
+    false
+}
+
+pub fn gigac_ts(s: GigacJson, indent: str, root: GigacJson, chain: Vec<str>) -> str {
+    let pairs: Vec<(str, GigacJson)> = if s.clone() is .Obj(o) { o } else { return "any" }
+    // $ref expansion.
+    if gigac_json_as_str(gigac_json_get(s.clone(), "$$ref")) is .Some(r) {
+        for c in chain { if c == r { return "any" } }
+        if !gigac_starts_with(r.clone(), "#/") { return "any" }
+        let path = r[2..r.len()].clone()
+        let n = root.clone()
+        for seg0 in path.split("/") {
+            let seg = seg0.replace("~1", "/").replace("~0", "~")
+            if n is .Obj(_) {
+                n = gigac_json_get(n.clone(), seg.clone())
+            } else if n is .Arr(a) {
+                let idx = try { std.num.parse_u64(seg.clone())? } catch { _ => a.len() }
+                n = if idx < a.len() { a[idx].clone() } else { .Null }
+            } else {
+                n = .Null
+            }
+        }
+        if !(n is .Obj(_)) { return "any" }
+        let chain2 = chain.clone()
+        chain2.push(r.clone())
+        return gigac_ts(n, indent.clone(), root.clone(), chain2)
+    }
+    // anyOf / oneOf / allOf.
+    if gigac_ts_combiner(s.clone(), "anyOf", indent.clone(), root.clone(), chain.clone()) is .Some(r) { return r }
+    if gigac_ts_combiner(s.clone(), "oneOf", indent.clone(), root.clone(), chain.clone()) is .Some(r) { return r }
+    if gigac_ts_combiner(s.clone(), "allOf", indent.clone(), root.clone(), chain.clone()) is .Some(r) { return r }
+    let ty = gigac_json_get(s.clone(), "type")
+    if ty is .Arr(types) {
+        let bits: Vec<str> = Vec.new()
+        for t in types {
+            let tn = gigac_json_as_str(t.clone()) ?? ""
+            let f = gigac_ts_typed(s.clone(), tn, indent.clone(), root.clone(), chain.clone())
+            bits.push(gigac_cat(gigac_cat("(", f), ")"))
+        }
+        return std.text.join(bits, " | ")
+    }
+    gigac_ts_single(s.clone(), pairs, ty, indent.clone(), root.clone(), chain.clone())
+}
+
+priv fn gigac_ts_combiner(s: GigacJson, k: str, indent: str, root: GigacJson, chain: Vec<str>) -> Option<str> {
+    if gigac_json_get(s.clone(), k) is .Arr(items) {
+        let sep = if k == "allOf" { " & " } else { " | " }
+        let bits: Vec<str> = Vec.new()
+        for b in items {
+            bits.push(gigac_cat(gigac_cat("(", gigac_ts(b.clone(), indent.clone(), root.clone(), chain.clone())), ")"))
+        }
+        return .Some(std.text.join(bits, sep))
+    }
+    .None
+}
+
+// One member of a `type` array, through the
+// oracle's reconstruction of a single-type schema.
+priv fn gigac_ts_typed(s: GigacJson, tn: str, indent: str, root: GigacJson, chain: Vec<str>) -> str {
+    if tn == "null" { return "null" }
+    if tn == "string" {
+        if gigac_has(s.clone(), "const") {
+            return gigac_ts(gigac_obj([("type", .Str("string")), ("const", gigac_json_get(s.clone(), "const"))]), indent, root, chain)
+        }
+        if gigac_truthy(gigac_json_get(s.clone(), "enum")) {
+            return gigac_ts(gigac_obj([("type", .Str("string")), ("enum", gigac_json_get(s.clone(), "enum"))]), indent, root, chain)
+        }
+        let fmt = gigac_json_as_str(gigac_json_get(s.clone(), "format")) ?? ""
+        if fmt == "date-time" || fmt == "date" { return "Date" }
+        return "string"
+    }
+    if tn == "number" || tn == "integer" || tn == "int" || tn == "float" {
+        if gigac_has(s.clone(), "const") {
+            return gigac_ts(gigac_obj([("type", .Str(tn.clone())), ("const", gigac_json_get(s.clone(), "const"))]), indent, root, chain)
+        }
+        return gigac_ts(gigac_obj([("type", .Str(tn.clone())), ("enum", gigac_json_get(s.clone(), "enum"))]), indent, root, chain)
+    }
+    if tn == "boolean" {
+        if gigac_has(s.clone(), "const") {
+            return gigac_ts(gigac_obj([("type", .Str("boolean")), ("const", gigac_json_get(s.clone(), "const"))]), indent, root, chain)
+        }
+        return "boolean"
+    }
+    if tn == "object" || tn == "dict" {
+        let props = gigac_json_get(s.clone(), "properties")
+        let req = gigac_json_get(s.clone(), "required")
+        let kv: Vec<(str, GigacJson)> = Vec.new()
+        kv.push(("type", .Str("object")))
+        kv.push(("properties", if gigac_truthy(props.clone()) { props } else { .Obj([]) }))
+        kv.push(("required", if gigac_truthy(req.clone()) { req } else { .Arr([]) }))
+        if gigac_has(s.clone(), "additionalProperties") { kv.push(("additionalProperties", gigac_json_get(s.clone(), "additionalProperties"))) }
+        return gigac_ts(gigac_obj(kv), indent, root, chain)
+    }
+    if tn == "array" {
+        let kv: Vec<(str, GigacJson)> = Vec.new()
+        kv.push(("type", .Str("array")))
+        if gigac_json_get(s.clone(), "prefixItems") is .Arr(_) {
+            kv.push(("prefixItems", gigac_json_get(s.clone(), "prefixItems")))
+        } else if gigac_has(s.clone(), "items") {
+            kv.push(("items", gigac_json_get(s.clone(), "items")))
+        }
+        return gigac_ts(gigac_obj(kv), indent, root, chain)
+    }
+    "any"
+}
+
+// The single-type body of ts (everything after
+// the $ref / combinator / type-array handling).
+priv fn gigac_ts_single(s: GigacJson, pairs: Vec<(str, GigacJson)>, ty: GigacJson, indent: str, root: GigacJson, chain: Vec<str>) -> str {
+    let ty_str0 = gigac_json_as_str(ty.clone())
+    let ty_str: Option<str> = if ty_str0 is .Some(t) && t == "dict" { .Some("object") } else { ty_str0 }
+    let props_map = gigac_json_get(s.clone(), "properties") is .Obj(_)
+    if gigac_has(s.clone(), "const") && ty_str is .None && !props_map {
+        return gigac_lit(gigac_json_get(s.clone(), "const"))
+    }
+    if gigac_truthy(gigac_json_get(s.clone(), "enum")) && ty_str is .None && !props_map {
+        if gigac_json_get(s.clone(), "enum") is .Arr(e) {
+            let bits: Vec<str> = Vec.new()
+            for x in e {
+                if x is .Str(v) {
+                    let out: Vec<u8> = Vec.new()
+                    gigac_escape_into(mut out, v)
+                    bits.push(std.text.from_utf8_lossy(out))
+                } else {
+                    bits.push(gigac_param(x.clone()))
+                }
+            }
+            return std.text.join(bits, " | ")
+        }
+        return "any"
+    }
+    if (ty_str is .Some(t) && t == "object") || (ty_str is .None && props_map) {
+        let parts: Vec<str> = Vec.new()
+        parts.push("{\n")
+        let props: Vec<(str, GigacJson)> = if gigac_json_get(s.clone(), "properties") is .Obj(p) { p } else { [] }
+        if gigac_json_get(s.clone(), "additionalProperties") is .Bool(true) {
+            props.push(("[key: string]", gigac_obj([("type", .Str("any"))])))
+        } else if gigac_json_get(s.clone(), "additionalProperties") is .Obj(_) {
+            props.push(("[key: string]", gigac_json_get(s.clone(), "additionalProperties")))
+        }
+        let required: Vec<str> = Vec.new()
+        if gigac_json_get(s.clone(), "required") is .Arr(r) {
+            for x in r {
+                if gigac_json_as_str(x.clone()) is .Some(v) { required.push(v) }
+            }
+        }
+        for (key, val) in props {
+            if gigac_json_as_str(gigac_json_get(val.clone(), "description")) is .Some(d) {
+                for l in gigac_nonblank_lines(d) {
+                    parts.push(indent.clone())
+                    parts.push("// ")
+                    parts.push(l.clone())
+                    parts.push("\n")
+                }
+            }
+            if val is .Obj(vo) {
+                for (k, v) in vo {
+                    if gigac_extra(k.clone()) && !(v is .Null) {
+                        parts.push(indent.clone())
+                        parts.push("// ")
+                        parts.push(k.clone())
+                        parts.push(": ")
+                        if v is .Str(x) {
+                            let out: Vec<u8> = Vec.new()
+                            gigac_escape_into(mut out, x)
+                            parts.push(std.text.from_utf8_lossy(out))
+                        } else {
+                            parts.push(gigac_param(v.clone()))
+                        }
+                        parts.push("\n")
+                    }
+                }
+            }
+            let t = gigac_ts(val.clone(), gigac_cat(indent.clone(), "  "), root.clone(), chain.clone())
+            parts.push(indent.clone())
+            parts.push(key.clone())
+            if !(key == "[key: string]" || required.contains(key.clone())) { parts.push("?") }
+            parts.push(": ")
+            parts.push(t)
+            parts.push(",")
+            if val is .Obj(vo2) {
+                let dflt: Option<GigacJson> = .None
+                for (k, v) in vo2 {
+                    if k == "default" && dflt is .None { dflt = .Some(v.clone()) }
+                }
+                if dflt is .None {
+                    for (k, v) in vo2 {
+                        if k == "defalut_value" { dflt = .Some(v.clone()) }
+                    }
+                }
+                if dflt is .Some(d) {
+                    parts.push(" // default: ")
+                    if d is .Str(x) {
+                        let out: Vec<u8> = Vec.new()
+                        gigac_escape_into(mut out, x)
+                        parts.push(std.text.from_utf8_lossy(out))
+                    } else {
+                        parts.push(gigac_param(d.clone()))
+                    }
+                }
+            }
+            parts.push("\n")
+        }
+        parts.push(indent[0..indent.len() - 2].clone())
+        parts.push("}")
+        return std.text.join(parts, "")
+    }
+    if ty_str is .Some(t) && t == "string" {
+        if gigac_has(s.clone(), "const") { return gigac_lit(gigac_json_get(s.clone(), "const")) }
+        if gigac_json_get(s.clone(), "enum") is .Arr(e) && !e.is_empty() {
+            let bits: Vec<str> = Vec.new()
+            for x in e {
+                if gigac_json_as_str(x.clone()) is .Some(v) {
+                    let out: Vec<u8> = Vec.new()
+                    gigac_escape_into(mut out, v)
+                    bits.push(std.text.from_utf8_lossy(out))
+                }
+            }
+            return std.text.join(bits, " | ")
+        }
+        let fmt = gigac_json_as_str(gigac_json_get(s.clone(), "format")) ?? ""
+        if fmt == "date-time" || fmt == "date" { return "Date" }
+        return "string"
+    }
+    if ty_str is .Some(t) && (t == "number" || t == "integer" || t == "int" || t == "float") {
+        if gigac_has(s.clone(), "const") { return gigac_lit(gigac_json_get(s.clone(), "const")) }
+        if gigac_json_get(s.clone(), "enum") is .Arr(e) && !e.is_empty() {
+            let bits: Vec<str> = Vec.new()
+            for x in e { bits.push(gigac_param(x.clone())) }
+            return std.text.join(bits, " | ")
+        }
+        if t == "integer" || t == "int" { return "integer" }
+        return "number"
+    }
+    if ty_str is .Some(t) && t == "boolean" {
+        if gigac_json_get(s.clone(), "const") is .Bool(b) { return if b { "true" } else { "false" } }
+        return "boolean"
+    }
+    if ty_str is .Some(t) && t == "null" { return "null" }
+    if ty_str is .Some(t) && t == "array" {
+        let prefix = gigac_json_get(s.clone(), "prefixItems")
+        let items = gigac_json_get(s.clone(), "items")
+        let arr: Option<Vec<GigacJson>> = if prefix.clone() is .Arr(a) { .Some(a) } else if items.clone() is .Arr(b) { .Some(b) } else { .None }
+        if arr is .Some(a2) {
+            let bits: Vec<str> = Vec.new()
+            for x in a2 { bits.push(gigac_ts(x.clone(), indent.clone(), root.clone(), chain.clone())) }
+            return gigac_cat(gigac_cat("[", std.text.join(bits, ", ")), "]")
+        }
+        if items is .Obj(_) {
+            return gigac_cat(gigac_cat("(", gigac_ts(items, indent.clone(), root.clone(), chain.clone())), ")[]")
+        }
+        return "Array<any>"
+    }
+    if gigac_json_get(s.clone(), "not") is .Obj(_) { return "unknown" }
+    "any"
+}
+
+// ---------------------------------------------------------------------------
+// namespace / invoke / render.
+// ---------------------------------------------------------------------------
+
+// The template's render_tool_namespace.
+pub fn gigac_namespace(tools: [GigacJson]) -> str {
+    let sections: Vec<str> = Vec.new()
+    sections.push("namespace functions {")
+    for t in tools {
+        let f = if gigac_json_get(t.clone(), "function") is .Null { t.clone() } else { gigac_json_get(t.clone(), "function") }
+        let lines: Vec<str> = Vec.new()
+        let desc = gigac_json_as_str(gigac_json_get(f.clone(), "description")) ?? ""
+        for l in gigac_nonblank_lines(desc) {
+            lines.push(gigac_cat("// ", l))
+        }
+        let name = gigac_json_as_str(gigac_json_get(f.clone(), "name")) ?? ""
+        let p = gigac_json_get(f.clone(), "parameters")
+        let args = if gigac_truthy(gigac_json_get(p.clone(), "properties")) {
+            gigac_cat("_: ", gigac_ts(p.clone(), "  ", p.clone(), []))
+        } else { "" }
+        lines.push(gigac_cat(gigac_cat(gigac_cat(gigac_cat("type ", name.clone()), " = ("), args), ") => any;\n"))
+        sections.push(std.text.join(lines, "\n"))
+    }
+    sections.push("} // namespace functions")
+    std.text.join(sections, "\n")
+}
+
+// One call of a tool_calls block: strings as they
+// are, other values as JSON.
+pub fn gigac_invoke(name: str, args: GigacJson) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("<｜GCML｜invoke name=\"")
+    parts.push(name.clone())
+    parts.push("\">\n")
+    if args is .Obj(o) && !o.is_empty() {
+        let ps: Vec<str> = Vec.new()
+        for (k, v) in o {
+            if v is .Str(x) {
+                ps.push(gigac_cat(gigac_cat(gigac_cat(gigac_cat("<｜GCML｜parameter name=\"", k.clone()), "\" string=\"true\">"), x.clone()), "</｜GCML｜parameter>"))
+            } else {
+                ps.push(gigac_cat(gigac_cat(gigac_cat(gigac_cat("<｜GCML｜parameter name=\"", k.clone()), "\" string=\"false\">"), v.clone().dump()), "</｜GCML｜parameter>"))
+            }
+        }
+        parts.push(std.text.join(ps, "\n"))
+        parts.push("\n")
+    }
+    parts.push("</｜GCML｜invoke>")
+    std.text.join(parts, "")
+}
+
+pub fn gigac_render(msgs: [GigacMsg], tools: [GigacJson], think: bool) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("<s>")
+    let has_sys = !msgs.is_empty() && msgs[0].role == "system"
+    parts.push("system")
+    parts.push(GIGAC_SEP.clone())
+    if has_sys { parts.push(msgs[0].content.clone()) }
+    parts.push(GIGAC_END.clone())
+    if !tools.is_empty() {
+        parts.push("function descriptions")
+        parts.push(GIGAC_SEP.clone())
+        parts.push(gigac_namespace(tools))
+        parts.push("\n\n")
+        parts.push(GIGAC_END.clone())
+    }
+    let start = if has_sys { 1u64 } else { 0u64 }
+    let names: Vec<str> = Vec.new()
+    let i = start
+    while i < msgs.len() {
+        let m = msgs[i]
+        if m.role == "assistant" {
+            let content = m.content.clone()
+            let reasoning = if m.reasoning is .Some(r) { r.clone() } else { "" }
+            let ctext = content.clone()
+            if gigac_rsplit_once(content.clone(), GIGAC_THINK_END.clone()) is .Some((r, c)) {
+                reasoning = gigac_after_last(r, "<think>")
+                ctext = gigac_trim_start_nl(c)
+            }
+            let blocks: Vec<str> = Vec.new()
+            blocks.push(gigac_cat(gigac_cat("<think>", if think { reasoning.clone() } else { "" }), "</think>"))
+            if !ctext.is_empty() { blocks.push(ctext.clone()) }
+            if !m.calls.is_empty() {
+                let inv: Vec<str> = Vec.new()
+                for c in m.calls { inv.push(gigac_invoke(c.name.clone(), c.args.clone())) }
+                blocks.push(gigac_cat(gigac_cat(gigac_cat(GIGAC_CALL.clone(), "\n"), std.text.join(inv, "\n")), "\n</｜GCML｜tool_calls>"))
+                names = Vec.new()
+                for c in m.calls { names.push(c.name.clone()) }
+            }
+            parts.push("assistant")
+            parts.push(GIGAC_SEP.clone())
+            parts.push(std.text.join(blocks, "\n\n"))
+            parts.push(GIGAC_END.clone())
+        } else if m.role == "tool" {
+            let k = 0u64
+            let j = i
+            while j > start && msgs[j - 1].role == "tool" {
+                k = k + 1
+                j = j - 1
+            }
+            if k == 0 {
+                parts.push("function result")
+                parts.push(GIGAC_SEP.clone())
+            } else {
+                parts.push("\n")
+            }
+            let name = if k < names.len() { names[k].clone() } else if !names.is_empty() { names[names.len() - 1].clone() } else { "" }
+            parts.push("<function_response name=\"")
+            parts.push(name)
+            parts.push("\">")
+            parts.push(m.content.clone())
+            parts.push("</function_response>")
+            if i + 1 >= msgs.len() || msgs[i + 1].role != "tool" {
+                parts.push(GIGAC_END.clone())
+            }
+        } else {
+            parts.push(m.role.clone())
+            parts.push(GIGAC_SEP.clone())
+            parts.push(m.content.clone())
+            parts.push(GIGAC_END.clone())
+        }
+        i = i + 1
+    }
+    parts.push("assistant")
+    parts.push(GIGAC_SEP.clone())
+    parts.push("<think>")
+    if !think { parts.push("</think>\n\n") }
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// parse_calls (crate::chat::markup_calls +
+// parse_after_think, from src/chat.rs).
+// ---------------------------------------------------------------------------
+
+// The block scan of markup_calls from a start
+// offset: (block start, block end, (text before
+// the block trimmed at the end, calls)).
+priv fn gigac_parse_block(text: str, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let open = "<｜GCML｜tool_calls>"
+    let close = "</｜GCML｜tool_calls>"
+    let inv = "<｜GCML｜invoke name=\""
+    let inv_end = "</｜GCML｜invoke>"
+    let par = "<｜GCML｜parameter name=\""
+    let par_end = "</｜GCML｜parameter>"
+    let rel = gigac_find_from(text.clone(), open.clone(), from)?
+    let start = rel
+    let rest = text[start + open.len()..text.len()].clone()
+    let calls: Vec<(str, str)> = Vec.new()
+    let end = 0u64
+    loop {
+        rest = gigac_trim_start(rest.clone())
+        if gigac_starts_with(rest.clone(), close.clone()) {
+            let x = rest[close.len()..rest.len()].clone()
+            if !gigac_trim(x.clone()).is_empty() || calls.is_empty() { return .None }
+            end = text.len() - x.len()
+            break
+        }
+        if !gigac_starts_with(rest.clone(), inv.clone()) { return .None }
+        let stripped = rest[inv.len()..rest.len()].clone()
+        let (name, r0) = gigac_split_once(stripped, "\">")?
+        if gigac_trim(name.clone()).is_empty() { return .None }
+        let args: Vec<(str, GigacJson)> = Vec.new()
+        let r = r0
+        loop {
+            r = gigac_trim_start(r.clone())
+            if gigac_starts_with(r.clone(), inv_end.clone()) {
+                rest = r[inv_end.len()..r.len()].clone()
+                break
+            }
+            if !gigac_starts_with(r.clone(), par.clone()) { return .None }
+            let s1 = r[par.len()..r.len()].clone()
+            let (head, x) = gigac_split_once(s1, "\">")?
+            let (k, string) = gigac_split_once(head, "\" string=\"")?
+            let (v, x2) = gigac_split_once(x, par_end.clone())?
+            r = x2
+            args.push((k, if string == "true" { .Str(v.clone()) } else { gigac_json_parse(v.clone()) ?? .Str(v) }))
+        }
+        calls.push((name.clone(), gigac_tool_args(.Obj(args))))
+    }
+    .Some((start, end, (gigac_trim_end(text[0..start].clone()), calls)))
+}
+
+// parse_after_think's control flow with
+// gigac_parse_block as the parse step.
+pub fn gigac_parse_calls(text: str) -> Option<(str, Vec<(str, str)>)> {
+    let open = "<think>"
+    let close = "</think>"
+    let open_match: Option<u64> = if gigac_starts_with(text.clone(), open.clone()) {
+        .Some(open.len())
+    } else {
+        let trimmed = gigac_trim_start(text.clone())
+        if gigac_starts_with(trimmed.clone(), open.clone()) {
+            .Some(text.len() - trimmed.len() + open.len())
+        } else {
+            .None
+        }
+    }
+    if open_match is .Some(after_open) {
+        let close_rel = gigac_find_from(text.clone(), close.clone(), after_open)?
+        let from = close_rel + close.len()
+        let (_, _, v) = gigac_parse_block(text.clone(), from)?
+        return .Some(v)
+    }
+    if gigac_find_from(text.clone(), close.clone(), 0) is .Some(close_pos) {
+        if gigac_parse_block(text.clone(), 0) is .Some((s, e, v)) {
+            if s < close_pos && close_pos + close.len() <= e { return .Some(v) }
+        }
+        let from = close_pos + close.len()
+        let (_, _, v) = gigac_parse_block(text.clone(), from)?
+        return .Some(v)
+    }
+    let (_, _, v) = gigac_parse_block(text.clone(), 0)?
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// The serve/chat pure decisions.
+// ---------------------------------------------------------------------------
+
+// serve's keep: the cached prefix length when the
+// new prompt extends the cached sequence, else 0
+// (after a reset).
+pub fn gigac_keep(toks: [u32], ids: [u32]) -> u64 {
+    if toks.len() < ids.len() {
+        let extends = true
+        for i in 0..toks.len() {
+            if ids[i] != toks[i] { extends = false }
+        }
+        if extends { return toks.len() }
+    }
+    0
+}
+
+// The finish_reason of a served reply.
+pub fn gigac_finish(has_calls: bool, stopped: bool, hold_stopped: bool) -> str {
+    if has_calls { "tool_calls" } else if stopped || hold_stopped { "stop" } else { "length" }
+}
+
+// serve's think flag.
+pub fn gigac_think(req_think: Option<bool>, effort: Option<str>) -> bool {
+    (req_think ?? true) && effort != .Some("none")
+}
+
+test "gigac template" {
+    // the strings from the GGUF's jinja template (rendered with jinja2)
+    let user = [gigac_msg_new("user", "hi")]
+    assert gigac_render(user, [], true) == "<s>system<|role_sep|>\n<|message_sep|>\n\nuser<|role_sep|>\nhi<|message_sep|>\n\nassistant<|role_sep|>\n<think>"
+    assert gigac_render(user, [], false) == "<s>system<|role_sep|>\n<|message_sep|>\n\nuser<|role_sep|>\nhi<|message_sep|>\n\nassistant<|role_sep|>\n<think></think>\n\n"
+    let a = GigacMsg { role: "assistant", content: "ok", reasoning: .Some("plan"), calls: Vec.new() }
+    let msgs = [gigac_msg_new("user", "q"), a, gigac_msg_new("user", "q2")]
+    assert gigac_render(msgs, [], true) == "<s>system<|role_sep|>\n<|message_sep|>\n\nuser<|role_sep|>\nq<|message_sep|>\n\nassistant<|role_sep|>\n<think>plan</think>\n\nok<|message_sep|>\n\nuser<|role_sep|>\nq2<|message_sep|>\n\nassistant<|role_sep|>\n<think>"
+    let msgs2 = [gigac_msg_new("system", "S"), gigac_msg_new("user", "q"), gigac_msg_new("assistant", "<think>plan</think>\n\nok"), gigac_msg_new("user", "q2")]
+    assert gigac_render(msgs2, [], false) == "<s>system<|role_sep|>\nS<|message_sep|>\n\nuser<|role_sep|>\nq<|message_sep|>\n\nassistant<|role_sep|>\n<think></think>\n\nok<|message_sep|>\n\nuser<|role_sep|>\nq2<|message_sep|>\n\nassistant<|role_sep|>\n<think></think>\n\n"
+}
+
+test "gigac tools" {
+    // rendered with jinja2 from the GGUF's template
+    let raw = gigac_json_parse("[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather now.\\nUse for cities.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"], \"default\": \"c\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": [\"string\", \"null\"]}}, \"opts\": {\"type\": \"object\", \"properties\": {\"deep\": {\"type\": \"boolean\"}}, \"required\": [\"deep\"]}, \"when\": {\"anyOf\": [{\"type\": \"string\", \"format\": \"date\"}, {\"type\": \"number\"}]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}]") ?? .Null
+    let tools: Vec<GigacJson> = Vec.new()
+    if raw is .Arr(a) {
+        for t in a { tools.push(gigac_tool_def(t.clone()) ?? .Null) }
+    }
+    let acalls: Vec<GigacCall> = Vec.new()
+    acalls.push(GigacCall { name: "get_weather", args: gigac_json_parse("{\"city\": \"Kyiv\", \"days\": 3, \"opts\": {\"deep\": true}}") ?? .Null })
+    acalls.push(GigacCall { name: "ping", args: gigac_json_parse("{}") ?? .Null })
+    let a = GigacMsg { role: "assistant", content: "", reasoning: .Some("plan"), calls: acalls }
+    let msgs = [gigac_msg_new("system", "S"), gigac_msg_new("user", "weather?"), a, gigac_msg_new("tool", "sun"), gigac_msg_new("tool", "{\"ok\": true}")]
+    assert gigac_render(msgs, tools, true) == "<s>system<|role_sep|>\nS<|message_sep|>\n\nfunction descriptions<|role_sep|>\nnamespace functions {\n// Weather now.\n// Use for cities.\ntype get_weather = (_: {\n  // City name\n  city: string,\n  unit?: \"c\" | \"f\", // default: \"c\"\n  // minimum: 1\n  // maximum: 7\n  days?: integer,\n  tags?: ((string) | (null))[],\n  opts?: {\n    deep: boolean,\n  },\n  when?: (Date) | (number),\n}) => any;\n\ntype ping = () => any;\n\n} // namespace functions\n\n<|message_sep|>\n\nuser<|role_sep|>\nweather?<|message_sep|>\n\nassistant<|role_sep|>\n<think>plan</think>\n\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"get_weather\">\n<｜GCML｜parameter name=\"city\" string=\"true\">Kyiv</｜GCML｜parameter>\n<｜GCML｜parameter name=\"days\" string=\"false\">3</｜GCML｜parameter>\n<｜GCML｜parameter name=\"opts\" string=\"false\">{\"deep\": true}</｜GCML｜parameter>\n</｜GCML｜invoke>\n<｜GCML｜invoke name=\"ping\">\n</｜GCML｜invoke>\n</｜GCML｜tool_calls><|message_sep|>\n\nfunction result<|role_sep|>\n<function_response name=\"get_weather\">sun</function_response>\n<function_response name=\"ping\">{\"ok\": true}</function_response><|message_sep|>\n\nassistant<|role_sep|>\n<think>"
+    // the model's reply parses back into the calls
+    let reply = "plan</think>\n\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"get_weather\">\n<｜GCML｜parameter name=\"city\" string=\"true\">Kyiv</｜GCML｜parameter>\n<｜GCML｜parameter name=\"days\" string=\"false\">3</｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>"
+    let parsed = gigac_parse_calls(reply)
+    if parsed is .Some((text, calls)) {
+        assert text == "plan</think>"
+        assert calls.len() == 1
+        assert calls[0].0 == "get_weather"
+        assert calls[0].1 == "{\"city\": \"Kyiv\", \"days\": 3}"
+    } else {
+        assert false
+    }
+    assert gigac_parse_calls("<think>x <｜GCML｜tool_calls></think>\n\nno call") is .None
+}
+
+test "gigac serve decisions" {
+    assert gigac_keep([1, 2], [1, 2, 3]) == 2
+    assert gigac_keep([1, 2], [1, 9, 3]) == 0
+    assert gigac_keep([1, 2], [1, 2]) == 0
+    assert gigac_finish(true, false, false) == "tool_calls"
+    assert gigac_finish(false, true, false) == "stop"
+    assert gigac_finish(false, false, true) == "stop"
+    assert gigac_finish(false, false, false) == "length"
+    assert gigac_think(.None, .None)
+    assert !gigac_think(.None, .Some("none"))
+    assert !gigac_think(.Some(false), .None)
+}
