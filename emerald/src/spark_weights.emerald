@@ -1,0 +1,263 @@
+// EmeraldStrata — emerald/src/spark_weights.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/spark/weights.rs (283 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 20): HOST surface complete.
+//   - SparkTensor (the oracle's Tensor): read (dequant_row
+//     over the row's bytes, then the per-tensor scale) and
+//     lookup (the packed-block path: a 256-wide block holds
+//     16 rows of 16; the plain path reads the row), over
+//     supplied bytes — the quant port's dequant_row does
+//     the decoding, exactly as the oracle calls it;
+//   - check_context complete with the oracle's messages
+//     (the limit is 2048 or SPARK_MAX_CTX; ctx in 1..=limit);
+//   - the Loader's pure decisions as data/functions: the
+//     encoding selection (layout 1 is F32; layout 2 names
+//     F8_E4M3FN / Q4_K / Q6_K; anything else fails with the
+//     oracle's strings), the variant check (chat | base),
+//     the per-tensor type rule (small tensors are F32; a
+//     packed encoding with cols not a multiple of 256 is
+//     F16; else the file encoding), the FP8 storage rules
+//     (I8 storage ty 24, a positive finite scale, no byte
+//     with magnitude bits 127), the memory-table shape
+//     (packed: 256 x ceil(prime / 16); else 16 x prime),
+//     the scalar validations of Loader::new (depth
+//     thresholds in 0..=1, primes in 131072..262144, the
+//     MoR gate/exited/alpha rule, v11's direct_first loop
+//     policy, the loader dim 512 / 256), and the matrix /
+//     vector materialisation over a supplied SparkTensor
+//     (one read of cols*rows values + the finiteness check
+//     with the oracle's message);
+//   - all 3 oracle tests ported verbatim (context limits,
+//     the packed Q4_K block boundary, the FP8 scale).
+//
+// NOT PORTED (declared, exact stopping point):
+// Loader::new's GGUF/JSON validation body — it parses the
+// model_json / ngram_json metadata strings with serde_json
+// and compares the whole expected-config object (the v1
+// table and the v11 overrides) field by field. Blood
+// 0.0.26 has no serde_json equivalent (the established
+// hand-rolled JSON limits are declared in the chat ports);
+// the scalar checks that body performs after parsing ARE
+// ported above. Loader::tensor's GGUF lookup itself (the
+// missing-tensor / dims / type error assembly over a live
+// Gguf) binds to the file's tensor table and raw_bytes
+// slicing; its pure type/scale/shape rules are the
+// functions above. No file is opened here.
+
+namespace emeraldstrata
+
+pub enum SparkWError {
+    Msg { msg: str },
+    NotPorted { what: str },
+}
+
+// ---------------------------------------------------------------------------
+// Tensor over supplied bytes.
+// ---------------------------------------------------------------------------
+
+pub struct SparkTensor {
+    pub ty: GgmlType,
+    pub data: Vec<u8>,
+    pub scale: f32,
+    pub stride: u64,
+}
+
+// The oracle's Tensor::read: dequantize `n` values of the
+// row starting at row * stride, then apply the scale.
+pub fn sparkw_read(t: SparkTensor, row: u64, n: u64) -> Vec<f32> {
+    let start = row * t.stride
+    let rb = ggml_row_bytes(t.ty, n)
+    let out = dequant_row(t.ty, t.data.slice(start, start + rb), n)
+    if t.scale != 1.0 {
+        for i in 0..out.len() { out[i] = out[i] * t.scale }
+    }
+    out
+}
+
+// The oracle's Tensor::lookup for a 16-wide output row:
+// a 256-block type packs 16 rows into one block row.
+pub fn sparkw_lookup(t: SparkTensor, row: u64) -> Vec<f32> {
+    if ggml_block_elems(t.ty) == 256 {
+        let block = sparkw_read(t, row / 16, 256)
+        let start = (row % 16) * 16
+        block.slice(start, start + 16)
+    } else {
+        sparkw_read(t, row, 16)
+    }
+}
+
+// Loader::matrix's materialisation: one read of the whole
+// cols x rows body, then the finiteness check.
+pub fn sparkw_matrix(t: SparkTensor, cols: u64, rows: u64) -> SparkMatrix fails { SparkWError } {
+    let data = sparkw_read(t, 0, cols * rows)
+    for x in data {
+        if !std.f32.is_finite(x) { fail .Msg { msg: "nonfinite weight" } }
+    }
+    SparkMatrix { cols: cols, data: data }
+}
+
+pub fn sparkw_all_finite(data: [f32]) -> bool {
+    for x in data { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// check_context (Loader::new's context gate).
+// ---------------------------------------------------------------------------
+
+pub fn sparkw_check_context(limit: u64, ctx: u64) -> Option<str> {
+    if limit != 2048 && limit != SPARK_MAX_CTX {
+        return .Some("unsupported Spark context length ${std.text.show(limit)}")
+    }
+    if ctx < 1 || ctx > limit {
+        return .Some("Spark context must be 1..=${std.text.show(limit)}")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The Loader's pure decisions.
+// ---------------------------------------------------------------------------
+
+// The file encoding: layout 1 is F32; layout 2 reads the
+// encoding name. .None + the oracle's message otherwise.
+pub fn sparkw_encoding(layout: u64, name: str) -> Option<GgmlType> {
+    if layout == 1 { return .Some(.F32) }
+    if layout == 2 {
+        if name == "F8_E4M3FN" { return .Some(.F8E4M3) }
+        if name == "Q4_K" { return .Some(.Q4K) }
+        if name == "Q6_K" { return .Some(.Q6K) }
+        return .None
+    }
+    .None
+}
+
+pub fn sparkw_encoding_error(layout: u64, name: str) -> str {
+    if layout == 2 { "unsupported Spark encoding ${name}" } else { "unsupported Spark layout" }
+}
+
+pub fn sparkw_variant_ok(variant: str) -> bool {
+    variant == "chat" || variant == "base"
+}
+
+// The per-tensor type rule of Loader::tensor.
+pub fn sparkw_tensor_type(cols: u64, rows: u64, encoding: GgmlType) -> GgmlType {
+    if cols * rows < 4096 { return .F32 }
+    let packed = encoding == .Q4K || encoding == .Q6K
+    if packed && cols % 256 != 0 { return .F16 }
+    encoding
+}
+
+// FP8 storage: the GGUF type must be I8 (24) and every
+// byte's magnitude bits must not be 127 (a NaN pattern).
+pub fn sparkw_fp8_storage_ok(ty: u64) -> bool { ty == 24 }
+
+pub fn sparkw_fp8_scale_ok(s: f32) -> bool { s > 0.0 && std.f32.is_finite(s) }
+
+pub fn sparkw_fp8_data_ok(data: [u8]) -> bool {
+    for x in data { if x & 127 == 127 { return false } }
+    true
+}
+
+// The ngram table shape of Loader::table: (cols, rows).
+pub fn sparkw_table_shape(packed: bool, prime: u64) -> (u64, u64) {
+    if packed { (256, (prime + 15) / 16) } else { (16, prime) }
+}
+
+// Loader::new's scalar validations, in oracle order.
+pub fn sparkw_thresholds_ok(thresholds: [f32]) -> bool {
+    for t in thresholds { if t < 0.0 || t > 1.0 { return false } }
+    true
+}
+
+pub fn sparkw_primes_ok(primes: [u64]) -> bool {
+    for n in primes { if n < 131072 || n >= 262144 { return false } }
+    true
+}
+
+// The MoR depth-routing rule: gate Plain, exited
+// Visible, alpha 0.1 on v11 else 1.0.
+pub fn sparkw_mor_ok(gate: str, exited: str, alpha: f64, v11: bool) -> bool {
+    gate == "Plain" && exited == "Visible" && alpha == (if v11 { 0.1 } else { 1.0 })
+}
+
+pub fn sparkw_loop_policy_ok(policy: str) -> bool { policy == "direct_first" }
+
+pub fn sparkw_dim(v11: bool) -> u64 { if v11 { 512 } else { 256 } }
+
+// NOT PORTED: Loader::new's expected-config comparison
+// over the parsed model_json / ngram_json (serde_json has
+// no Blood equivalent; see the header).
+pub fn sparkw_loader_new() -> () fails { SparkWError } {
+    fail .NotPorted { what: "spark Loader::new (GGUF metadata JSON validation; serde_json)" }
+}
+
+test "spark weights checkpoint context limits" {
+    // The oracle's checkpoint_context_limits, verbatim.
+    for limit in [2048u64, 32768] {
+        assert sparkw_check_context(limit, 0) is .Some(_)
+        assert sparkw_check_context(limit, limit) is .None
+        assert sparkw_check_context(limit, limit + 1) is .Some(_)
+    }
+    assert sparkw_check_context(32768, 32000) is .None
+    assert sparkw_check_context(2048, 32000) is .Some(_)
+    assert sparkw_check_context(4096, 100) is .Some(_)
+}
+
+test "spark weights packed memory crosses block boundary" {
+    // The oracle's packed_memory_crosses_block_boundary,
+    // verbatim: two Q4_K blocks of 144 bytes, unit F16
+    // scales, nibble patterns 1 / 0xa3 / 0x04.
+    let data: Vec<u8> = Vec.filled(288, 0)
+    for b in 0..2u64 {
+        data[b * 144 + 1] = 0x3c
+        for i in 4..8u64 { data[b * 144 + i] = 1 }
+        for i in 12..16u64 { data[b * 144 + i] = 1 }
+    }
+    for i in 128..144u64 { data[i] = 0xa3 }
+    for i in 160..176u64 { data[i] = 0x04 }
+    let table = SparkTensor { ty: .Q4K, data: data, scale: 1.0, stride: 144 }
+    assert sparkw_lookup(table, 15) == Vec.filled(16, 10.0)
+    assert sparkw_lookup(table, 16) == Vec.filled(16, 4.0)
+}
+
+test "spark weights fp8 memory scales raw bits" {
+    // The oracle's fp8_memory_scales_raw_bits, verbatim.
+    let table = SparkTensor { ty: .F8E4M3, data: Vec.filled(16, 0xb8), scale: 0.25, stride: 16 }
+    assert sparkw_lookup(table, 0) == Vec.filled(16, -0.25)
+}
+
+test "spark weights loader decisions" {
+    assert sparkw_encoding(1, "") == .Some(.F32)
+    assert sparkw_encoding(2, "F8_E4M3FN") == .Some(.F8E4M3)
+    assert sparkw_encoding(2, "Q4_K") == .Some(.Q4K)
+    assert sparkw_encoding(2, "Q6_K") == .Some(.Q6K)
+    assert sparkw_encoding(2, "Q8_0") is .None
+    assert sparkw_encoding_error(2, "Q8_0") == "unsupported Spark encoding Q8_0"
+    assert sparkw_encoding_error(3, "") == "unsupported Spark layout"
+    assert sparkw_variant_ok("chat") && sparkw_variant_ok("base") && !sparkw_variant_ok("x")
+    // The per-tensor type rule.
+    assert sparkw_tensor_type(64, 32, .Q4K) == .F32
+    assert sparkw_tensor_type(128, 256, .Q4K) == .F16
+    assert sparkw_tensor_type(256, 256, .Q4K) == .Q4K
+    assert sparkw_tensor_type(256, 256, .F8E4M3) == .F8E4M3
+    // Table shapes: packed rounds the prime up to blocks.
+    let (c1, r1) = sparkw_table_shape(true, 131101)
+    assert c1 == 256 && r1 == 8194
+    let (c2, r2) = sparkw_table_shape(false, 131101)
+    assert c2 == 16 && r2 == 131101
+    // Scalar validations.
+    assert sparkw_thresholds_ok([0.0, 1.0]) && !sparkw_thresholds_ok([1.5])
+    assert sparkw_primes_ok([131072, 262143]) && !sparkw_primes_ok([262144]) && !sparkw_primes_ok([100])
+    assert sparkw_mor_ok("Plain", "Visible", 0.1, true) && sparkw_mor_ok("Plain", "Visible", 1.0, false)
+    assert !sparkw_mor_ok("Plain", "Visible", 1.0, true)
+    assert sparkw_loop_policy_ok("direct_first") && !sparkw_loop_policy_ok("x")
+    assert sparkw_dim(true) == 512 && sparkw_dim(false) == 256
+    assert sparkw_fp8_storage_ok(24) && !sparkw_fp8_storage_ok(0)
+    assert sparkw_fp8_data_ok([0xb8, 0x01]) && !sparkw_fp8_data_ok([0x7f])
+    assert sparkw_fp8_scale_ok(0.25) && !sparkw_fp8_scale_ok(0.0)
+}

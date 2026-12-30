@@ -1,0 +1,205 @@
+// EmeraldStrata — emerald/src/spark_gpu.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/spark/gpu.rs (440 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 20): the CAPABILITY / DISPATCH
+// surface is ported as data + pure functions, per the
+// established GPU pattern (gemma4_forward_gpu); the
+// device bodies are declared at their exact stopping
+// point.
+//   - BATCH (512) and the 14 kernel names Gpu::new
+//     loads, in oracle order;
+//   - Gpu::new's buffer geometry: the scratch set
+//     (input BATCH * 640, logits 16384, saved / tmp / c
+//     / d at BATCH * 512, gate BATCH, a / b at
+//     BATCH * 2208), the per-layer cache sizes by
+//     mixer kind (Delta 512 * 64 + 1024 * (BATCH + 3),
+//     Mla ctx * (256 + 512 + 64), Window ctx * 256),
+//     and the per-kind layer upload plan (the Delta
+//     qkv stack and the shared uploads);
+//   - Gpu::linear's dispatch: mv when n < 8 or m < 32
+//     (grid ((m + 3) / 4, n), 128 threads), else mm
+//     (grid (m / 32, (n + 31) / 32), 64 threads);
+//   - block's pure decisions: the residual mode
+//     (blocks 7..11), the attend split (heads 4 for
+//     MLA else 8; parts 64 / 16 / 1 by the n == 1 and
+//     pos thresholds; the merge when parts > 1), and
+//     the cache pointer offsets of the Delta and MLA
+//     branches, in the oracle's own arithmetic;
+//   - forward's pure surface: the batch validation
+//     ("invalid Spark batch": the input is 640 * n,
+//     1 <= n <= BATCH, pos + n <= ctx), the 14-step
+//     schedule over SCHEDULE11, the Delta cache reset
+//     at pos == 0 (size (512 * 64 + 3 * 1024) * 4
+//     bytes), the route step at i == 7, the fusion
+//     steps at i in {1, 3, 7} with fusion index
+//     (i != 1), and the saved-stream swap at i == 10.
+//
+// NOT PORTED (declared, exact stopping point): every
+// cudarc call — CudaContext / module / kernel loading
+// (the kernels.cu PTX build), Storage's device
+// allocations and uploads, every run! launch, the
+// memset, and forward's host<->device copies and
+// synchronisation. They stay declared until a GPU
+// host and the Blood FFI story exist. No device
+// execution is claimed.
+
+namespace emeraldstrata
+
+pub const SPARK_GPU_BATCH: u64 = 512
+
+pub fn sparkg_kernel_names() -> Vec<str> {
+    ["mv", "mm", "spark_norm", "residual", "swiglu", "route", "fuse", "conv", "history", "delta", "delta_gate", "rope", "attention", "merge"]
+}
+
+// The scratch buffers of Gpu::new: (name, elements).
+pub fn sparkg_scratch() -> Vec<(str, u64)> {
+    [("input", SPARK_GPU_BATCH * 640), ("logits", 16384), ("saved", SPARK_GPU_BATCH * 512), ("gate", SPARK_GPU_BATCH), ("tmp", SPARK_GPU_BATCH * 512), ("a", SPARK_GPU_BATCH * 2208), ("b", SPARK_GPU_BATCH * 2208), ("c", SPARK_GPU_BATCH * 512), ("d", SPARK_GPU_BATCH * 512)]
+}
+
+// The cache elements of one scheduled layer, by kind.
+pub fn sparkg_cache_elems(kind: SparkMixKind, ctx: u64) -> u64 {
+    match kind {
+        .Delta => 512 * 64 + 1024 * (SPARK_GPU_BATCH + 3),
+        .Mla => ctx * (256 + 512 + 64),
+        .Attention => ctx * 256,
+    }
+}
+
+// The upload plan of Layer::new for a mixer kind: the
+// mixer buffers in oracle order (the Delta q/k/v are
+// one stack), then the shared output / norms / FFN.
+pub fn sparkg_layer_uploads(kind: SparkMixKind) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match kind {
+        .Delta => { for n in ["qkv_stack", "conv", "decay", "write", "bias", "scale", "down", "up", "norm"] { out.push(n.clone()) } },
+        .Mla => { for n in ["q", "kv", "norm", "rope", "kb", "vb"] { out.push(n.clone()) } },
+        .Attention => { for n in ["q", "k", "v"] { out.push(n.clone()) } },
+    }
+    for n in ["output", "attn_norm", "ffn_norm", "gate", "up", "down"] { out.push(n.clone()) }
+    out
+}
+
+// Gpu::linear's dispatch: (kernel, grid x, grid y,
+// threads).
+pub fn sparkg_linear(k: u64, m: u64, n: u64) -> (str, u64, u64, u64) {
+    if n < 8 || m < 32 {
+        ("mv", (m + 3) / 4, n, 128)
+    } else {
+        ("mm", m / 32, (n + 31) / 32, 64)
+    }
+}
+
+// block's residual mode: blocks 7..11 carry mode 1.
+pub fn sparkg_block_mode(i: u64) -> u64 {
+    if i >= 7 && i < 11 { 1 } else { 0 }
+}
+
+// The attend split of block: (heads, parts, merged).
+pub fn sparkg_attend(n: u64, pos: u64, mla: bool) -> (u64, u64, bool) {
+    let heads: u64 = if mla { 4 } else { 8 }
+    let parts: u64 = if n == 1 && pos >= 256 {
+        if mla && pos >= 2048 { 64 } else { 16 }
+    } else {
+        1
+    }
+    (heads, parts, parts > 1)
+}
+
+// The Delta branch's raw offset within the cache
+// (bytes, the oracle's pointer arithmetic) and the
+// qkv write offset past it.
+pub fn sparkg_delta_raw() -> u64 { 512 * 64 * 4 }
+
+pub fn sparkg_delta_qkv() -> u64 { sparkg_delta_raw() + 3 * 1024 * 4 }
+
+// The MLA branch's cache offsets (bytes): the value
+// cache past the key cache, the rotary cache past
+// that, and a position's row offsets within them.
+pub fn sparkg_mla_offsets(ctx: u64, pos: u64) -> (u64, u64, u64) {
+    let v = ctx * 256 * 4
+    let rot = v + ctx * 512 * 4
+    (v, rot, pos * 4)
+}
+
+// forward's batch validation: .Some(n) or .None for
+// the oracle's "invalid Spark batch".
+pub fn sparkg_forward_n(input_len: u64, pos: u64, ctx: u64) -> Option<u64> {
+    let n = input_len / 640
+    if input_len != 640 * n || n < 1 || n > SPARK_GPU_BATCH || pos + n > ctx { return .None }
+    .Some(n)
+}
+
+// forward's per-step decisions over the 14 scheduled
+// blocks: (resets a Delta cache, routes, fuses with
+// fusion index, swaps to the saved stream). The
+// fusion index is 0 at i == 1 and 1 otherwise (2
+// marks no fusion).
+pub fn sparkg_forward_step(i: u64, pos: u64, kind: SparkMixKind) -> (bool, bool, u64, bool) {
+    let reset: bool = pos == 0 && kind is .Delta
+    let route: bool = i == 7
+    let fuse: u64 = if i == 1 { 0 } else if i == 3 || i == 7 { 1 } else { 2 }
+    let swap: bool = i == 10
+    (reset, route, fuse, swap)
+}
+
+// The Delta cache reset size at pos == 0 (bytes).
+pub fn sparkg_delta_reset_bytes() -> u64 { (512 * 64 + 3 * 1024) * 4 }
+
+test "spark gpu dispatch surface" {
+    assert SPARK_GPU_BATCH == 512
+    assert sparkg_kernel_names().len() == 14 && sparkg_kernel_names()[0] == "mv" && sparkg_kernel_names()[13] == "merge"
+    let sc = sparkg_scratch()
+    assert sc[0] == ("input", 512 * 640) && sc[1] == ("logits", 16384) && sc[5] == ("a", 512 * 2208)
+    // Cache sizes.
+    assert sparkg_cache_elems(.Delta, 2048) == 512 * 64 + 1024 * 515
+    assert sparkg_cache_elems(.Mla, 2048) == 2048 * 832
+    assert sparkg_cache_elems(.Attention, 2048) == 2048 * 256
+    // Upload plans.
+    assert sparkg_layer_uploads(.Delta).len() == 15
+    assert sparkg_layer_uploads(.Mla).len() == 12
+    assert sparkg_layer_uploads(.Attention)[0] == "q"
+    // linear dispatch boundaries.
+    assert sparkg_linear(512, 4, 16) == ("mv", 1, 16, 128)
+    assert sparkg_linear(512, 512, 8) == ("mm", 16, 1, 64)
+    assert sparkg_linear(512, 512, 1) == ("mv", 128, 1, 128)
+    assert sparkg_linear(512, 31, 100) == ("mv", 8, 100, 128)
+    assert sparkg_linear(512, 32, 8) == ("mm", 1, 1, 64)
+    // Block decisions.
+    assert sparkg_block_mode(6) == 0 && sparkg_block_mode(7) == 1 && sparkg_block_mode(10) == 1 && sparkg_block_mode(11) == 0
+    let (h1, p1, m1) = sparkg_attend(1, 300, false)
+    assert h1 == 8 && p1 == 16 && m1
+    let (h2, p2, m2) = sparkg_attend(1, 4096, true)
+    assert h2 == 4 && p2 == 64 && m2
+    let (_, p3, m3) = sparkg_attend(4, 4096, true)
+    assert p3 == 1 && !m3
+    // Cache offsets.
+    assert sparkg_delta_raw() == 131072 && sparkg_delta_qkv() == 131072 + 12288
+    let (v, rot, poff) = sparkg_mla_offsets(2048, 5)
+    assert v == 2048 * 1024 && rot == v + 2048 * 2048 && poff == 20
+    assert sparkg_delta_reset_bytes() == 143360
+}
+
+test "spark gpu forward surface" {
+    assert sparkg_forward_n(640, 0, 2048) == .Some(1)
+    assert sparkg_forward_n(640 * 512, 0, 2048) == .Some(512)
+    assert sparkg_forward_n(640 * 513, 0, 4096) is .None
+    assert sparkg_forward_n(641, 0, 2048) is .None
+    assert sparkg_forward_n(640, 2048, 2048) is .None
+    assert sparkg_forward_n(0, 0, 2048) is .None
+    // Steps: route only at 7, fusion at 1 / 3 / 7,
+    // swap only at 10, reset only at pos 0 on Delta.
+    let (r0, rt0, f0, s0) = sparkg_forward_step(0, 0, .Delta)
+    assert r0 && !rt0 && f0 == 2 && !s0
+    let (_, rt7, f7, _) = sparkg_forward_step(7, 5, .Mla)
+    assert rt7 && f7 == 1
+    let (_, _, f1, _) = sparkg_forward_step(1, 5, .Attention)
+    assert f1 == 0
+    let (_, _, _, s10) = sparkg_forward_step(10, 5, .Attention)
+    assert s10
+    let (r5, _, _, _) = sparkg_forward_step(3, 5, .Delta)
+    assert !r5
+}

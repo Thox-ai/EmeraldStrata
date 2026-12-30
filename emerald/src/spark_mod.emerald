@@ -64,16 +64,17 @@
 //     SparkV1.1").
 //
 // NOT PORTED (declared, exact stopping point):
-// the Loader's weight decoding (weights.rs) and
-// every load() body that reads tensors (the plan
-// above names them all), Mixer::run and the GPU
-// forward (mixer.rs / gpu.rs — their own rows),
-// prefill_with's execution loop (the checks, the
-// pass plan and the gate rule above are its pure
-// decisions), and the two #[ignore]d oracle tests
-// (dialog27_reference, chat_reference), which
-// need the author's local Spark GGUF sets and
-// stay Rust-side.
+// the Loader's weight decoding and every load()
+// body that reads tensors (the plan above names
+// them all) — their host surfaces landed as their
+// own rows in Phase 20 (spark_weights, spark_mixer,
+// spark_gpu), with the GGUF/JSON and device bodies
+// declared there; prefill_with's execution loop
+// (the checks, the pass plan and the gate rule
+// above are its pure decisions), and the two
+// #[ignore]d oracle tests (dialog27_reference,
+// chat_reference), which need the author's local
+// Spark GGUF sets and stay Rust-side.
 
 namespace emeraldstrata
 

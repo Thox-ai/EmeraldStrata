@@ -1,0 +1,396 @@
+// EmeraldStrata — emerald/src/spark_mixer.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/spark/mixer.rs (289 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 20): the PURE / HOST math is complete.
+//   - the mixer kind selection of Mixer::load (the
+//     (v11, layer) match: Delta on v11 0/3/5/8 and v1
+//     0/2/4, Mla on v11 2/7/9 and v1 1/5, Attention
+//     otherwise) and its full load plan as data (every
+//     tensor name with its (cols, rows) at the loader
+//     dim: d = 512 / 256, k = d / 8, vdim = 128 / 96,
+//     kv = 128 / 256);
+//   - Mixer::cache's sizes (Delta: history of
+//     conv_len / 4 * 3, state of output_cols * (q_cols
+//     / 8); the others start empty);
+//   - rope complete (the half-split rotation at base
+//     500000, angle = pos * 500000^(-i / half));
+//   - Delta::run complete over supplied weights and
+//     cache vectors (the conv + SiLU over the 3-lag
+//     history, the history shift, the per-head Q/K
+//     normalize over the first 8 * kd, the decay /
+//     write gate with softplus, the recurrent state
+//     update with beta * (v - state . k), the gated
+//     output) — sequential scalar dots via the spark_mod
+//     core, in the oracle's term order; SIMD is never
+//     faked;
+//   - Attention::run complete (rope'd keys appended,
+//     the window start rule — WINDOW when group == 1,
+//     else 1024 — scores / 8, softmax, the value mix),
+//     with the oracle's test ported verbatim;
+//   - Mla::run complete (the rope'd key cache, the
+//     normalized latent cache, the absorbed query
+//     (kb rows over the content half), latent-space
+//     scores scaled by 1 / sqrt(rank), the vb assembly).
+//   Caches are passed and returned by value (the oracle
+//   mutates them through &mut; Blood has no &mut struct
+//   borrows across calls here — the established
+//   adaptation).
+//
+// NOT PORTED (declared, exact stopping point):
+// Mixer::load's tensor reads themselves (they run
+// through the Loader of spark_weights, whose GGUF body
+// is declared there; the plan above names every tensor
+// it reads) and the Mixer::run enum dispatch as a single
+// entry point (the three run bodies are the named
+// functions below). The GPU forward is spark_gpu's row.
+
+namespace emeraldstrata
+
+@derive(Copy)
+pub enum SparkMixKind { Delta, Mla, Attention }
+
+// The (v11, layer) match of Mixer::load.
+pub fn sparkm_kind(v11: bool, i: u64) -> SparkMixKind {
+    if v11 {
+        if i == 0 || i == 3 || i == 5 || i == 8 { return .Delta }
+        if i == 2 || i == 7 || i == 9 { return .Mla }
+    } else {
+        if i == 0 || i == 2 || i == 4 { return .Delta }
+        if i == 1 || i == 5 { return .Mla }
+    }
+    .Attention
+}
+
+// One load-plan entry: (tensor name, cols, rows); a
+// vector load has rows == 1.
+pub fn sparkm_load_plan(v11: bool, i: u64) -> Vec<(str, u64, u64)> {
+    let d = sparkw_dim(v11)
+    let k = d / 8
+    let vdim: u64 = if v11 { 128 } else { 96 }
+    let kv: u64 = if v11 { 128 } else { 256 }
+    let p = "blk.${std.text.show(i)}."
+    let out: Vec<(str, u64, u64)> = Vec.new()
+    match sparkm_kind(v11, i) {
+        .Delta => {
+            out.push(("${p}delta_q.weight", d, 4 * k))
+            out.push(("${p}delta_k.weight", d, 4 * k))
+            out.push(("${p}delta_v.weight", d, 4 * vdim))
+            out.push(("${p}delta_conv.weight", 4, 8 * k + 4 * vdim))
+            out.push(("${p}delta_decay.weight", d, 4))
+            out.push(("${p}delta_write.weight", d, 4))
+            out.push(("${p}delta_decay_bias.weight", 4, 1))
+            out.push(("${p}delta_decay_scale.weight", 4, 1))
+            out.push(("${p}delta_gate_down.weight", d, k / 2))
+            out.push(("${p}delta_gate_up.weight", k / 2, 4 * vdim))
+            out.push(("${p}delta_norm.weight", vdim, 1))
+            out.push(("${p}delta_output.weight", 4 * vdim, d))
+        },
+        .Mla => {
+            out.push(("${p}attn_q.weight", d, d))
+            out.push(("${p}attn_kv_a.weight", d, 2 * k))
+            out.push(("${p}attn_kv_a_norm.weight", 2 * k, 1))
+            out.push(("${p}attn_k_rope.weight", d, k))
+            out.push(("${p}attn_k_b.weight", 2 * k, 4 * k))
+            out.push(("${p}attn_v_b.weight", 2 * k, d))
+            out.push(("${p}attn_output.weight", d, d))
+        },
+        .Attention => {
+            out.push(("${p}attn_q.weight", d, d))
+            out.push(("${p}attn_k.weight", d, kv))
+            out.push(("${p}attn_v.weight", d, kv))
+            out.push(("${p}attn_output.weight", d, d))
+        },
+    }
+    out
+}
+
+// Mixer::cache's sizes: (history len, state len) for a
+// Delta (0, 0 and empty caches for the other kinds).
+pub fn sparkm_cache_sizes(conv_data_len: u64, output_cols: u64, q_cols: u64) -> (u64, u64) {
+    (conv_data_len / 4 * 3, output_cols * (q_cols / 8))
+}
+
+// ---------------------------------------------------------------------------
+// rope.
+// ---------------------------------------------------------------------------
+
+pub fn sparkm_rope(x: [f32], pos: u64) -> Vec<f32> {
+    let half = x.len() / 2
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v) }
+    for i in 0..half {
+        let angle = pos.to_f32() * std.f32.pow(500000.0, -(i.to_f32()) / half.to_f32())
+        let (s, c) = std.f32.sin_cos(angle)
+        let (a, b) = (x[i], x[i + half])
+        out[i] = a * c - b * s
+        out[i + half] = b * c + a * s
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Delta.
+// ---------------------------------------------------------------------------
+
+pub struct SparkDelta {
+    pub q: SparkMatrix,
+    pub k: SparkMatrix,
+    pub v: SparkMatrix,
+    pub conv: SparkMatrix,
+    pub decay: SparkMatrix,
+    pub write: SparkMatrix,
+    pub bias: Vec<f32>,
+    pub scale: Vec<f32>,
+    pub down: SparkMatrix,
+    pub up: SparkMatrix,
+    pub norm: Vec<f32>,
+    pub output: SparkMatrix,
+}
+
+// Delta::run. Returns (out, history, state); out is
+// empty when the pass is not active (the state and
+// history still advance, as in the oracle).
+pub fn sparkm_delta_run(d: SparkDelta, x: [f32], history: Vec<f32>, state: Vec<f32>, active: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let raw0 = spark_matrix_mv(d.q.clone(), x)
+    let raw1 = spark_matrix_mv(d.k.clone(), x)
+    let raw2 = spark_matrix_mv(d.v.clone(), x)
+    let raw: Vec<f32> = Vec.new()
+    for v in raw0 { raw.push(v) }
+    for v in raw1 { raw.push(v) }
+    for v in raw2 { raw.push(v) }
+    let n = raw.len()
+    let kd = x.len() / 8
+    let vd = d.norm.len()
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let w = spark_matrix_row(d.conv.clone(), i)
+        let s0 = raw[i] * w[0]
+        let s = s0 + history[0 * n + i] * w[1] + history[1 * n + i] * w[2] + history[2 * n + i] * w[3]
+        y[i] = s * spark_sigmoid(s)
+    }
+    // history.copy_within(..2n, n); history[..n] = raw.
+    let hist: Vec<f32> = Vec.filled(history.len(), 0.0)
+    for i in 0..history.len() { hist[i] = history[i] }
+    for i in 0..(2 * n) { hist[n + i] = history[i] }
+    for i in 0..n { hist[i] = raw[i] }
+    // Normalize the Q and K heads (the first 8 * kd).
+    for hstart in 0..8u64 {
+        let seg = y.slice(hstart * kd, hstart * kd + kd)
+        let len = std.f32.max(std.f32.sqrt(spark_squares(seg)), 1e-6)
+        for j in 0..kd { y[hstart * kd + j] = y[hstart * kd + j] / len }
+    }
+    let decay = spark_matrix_mv(d.decay.clone(), x)
+    let write = spark_matrix_mv(d.write.clone(), x)
+    let st: Vec<f32> = Vec.filled(state.len(), 0.0)
+    for i in 0..state.len() { st[i] = state[i] }
+    let out: Vec<f32> = Vec.filled(4 * vd, 0.0)
+    for h in 0..4u64 {
+        let z = decay[h] + d.bias[h]
+        let softplus = if z > 20.0 { z } else { std.f32.log1p(std.f32.exp(z)) }
+        let alpha = std.f32.exp(-std.f32.exp(d.scale[h]) * softplus)
+        let beta = spark_sigmoid(write[h])
+        let q = y.slice(h * kd, h * kd + kd)
+        let kk = y.slice(4 * kd + h * kd, 5 * kd + h * kd)
+        for j in (h * vd)..((h + 1) * vd) {
+            let row = st.slice(j * kd, j * kd + kd)
+            for t in 0..kd { row[t] = row[t] * alpha }
+            let delta = beta * (y[8 * kd + j] - spark_dot(row, kk))
+            for t in 0..kd { row[t] = row[t] + kk[t] * delta }
+            for t in 0..kd { st[j * kd + t] = row[t] }
+            if active { out[j] = spark_dot(row, q) }
+        }
+    }
+    if !active { return ([], hist, st) }
+    for hstart in 0..4u64 {
+        let seg = spark_normalize(out.slice(hstart * vd, hstart * vd + vd), d.norm.clone())
+        for j in 0..vd { out[hstart * vd + j] = seg[j] }
+    }
+    let gate = spark_matrix_mv(d.up.clone(), spark_matrix_mv(d.down.clone(), x))
+    for i in 0..out.len() { out[i] = out[i] * spark_sigmoid(gate[i]) }
+    (spark_matrix_mv(d.output.clone(), out), hist, st)
+}
+
+// ---------------------------------------------------------------------------
+// Attention.
+// ---------------------------------------------------------------------------
+
+pub struct SparkAttention {
+    pub q: SparkMatrix,
+    pub k: SparkMatrix,
+    pub v: SparkMatrix,
+    pub output: SparkMatrix,
+}
+
+// Attention::run. Returns (out, keys, values); out is
+// empty when not active (the caches still grow).
+pub fn sparkm_attention_run(a: SparkAttention, x: [f32], keys: Vec<f32>, values: Vec<f32>, pos: u64, active: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let ks: Vec<f32> = Vec.filled(keys.len(), 0.0)
+    for i in 0..keys.len() { ks[i] = keys[i] }
+    let vs: Vec<f32> = Vec.filled(values.len(), 0.0)
+    for i in 0..values.len() { vs[i] = values[i] }
+    let key0 = spark_matrix_mv(a.k.clone(), x)
+    let nch = key0.len() / 64
+    for c in 0..nch {
+        let seg = sparkm_rope(key0.slice(c * 64, c * 64 + 64), pos)
+        for j in 0..64u64 { ks.push(seg[j]) }
+    }
+    for v in spark_matrix_mv(a.v.clone(), x) { vs.push(v) }
+    if !active { return ([], ks, vs) }
+    let q0 = spark_matrix_mv(a.q.clone(), x)
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    let kv = a.k.data.len() / x.len()
+    let group = x.len() / kv
+    let window = if group == 1 { SPARK_WINDOW } else { 1024 }
+    let start = (if pos + 1 > window { pos + 1 - window } else { 0 }) * kv
+    let npos = (ks.len() - start) / kv
+    for h in 0..(q0.len() / 64) {
+        let query = sparkm_rope(q0.slice(h * 64, h * 64 + 64), pos)
+        let offset = h / group * 64
+        let scores0: Vec<f32> = Vec.new()
+        for p in 0..npos {
+            let kseg = ks.slice(start + p * kv + offset, start + p * kv + offset + 64)
+            scores0.push(spark_dot(query, kseg) / 8.0)
+        }
+        let scores = spark_softmax(scores0)
+        for p in 0..npos {
+            let vseg = vs.slice(start + p * kv + offset, start + p * kv + offset + 64)
+            for j in 0..64u64 { out[h * 64 + j] = out[h * 64 + j] + scores[p] * vseg[j] }
+        }
+    }
+    (spark_matrix_mv(a.output.clone(), out), ks, vs)
+}
+
+// ---------------------------------------------------------------------------
+// Mla.
+// ---------------------------------------------------------------------------
+
+pub struct SparkMla {
+    pub q: SparkMatrix,
+    pub kv: SparkMatrix,
+    pub norm: Vec<f32>,
+    pub rope: SparkMatrix,
+    pub kb: SparkMatrix,
+    pub vb: SparkMatrix,
+    pub output: SparkMatrix,
+}
+
+// Mla::run. Returns (out, keys, latents).
+pub fn sparkm_mla_run(m: SparkMla, x: [f32], keys: Vec<f32>, latents: Vec<f32>, pos: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let ks: Vec<f32> = Vec.filled(keys.len(), 0.0)
+    for i in 0..keys.len() { ks[i] = keys[i] }
+    let ls: Vec<f32> = Vec.filled(latents.len(), 0.0)
+    for i in 0..latents.len() { ls[i] = latents[i] }
+    let k0 = sparkm_rope(spark_matrix_mv(m.rope.clone(), x), pos)
+    for v in k0 { ks.push(v) }
+    let latent = spark_normalize(spark_matrix_mv(m.kv.clone(), x), m.norm.clone())
+    for v in latent { ls.push(v) }
+    let q0 = spark_matrix_mv(m.q.clone(), x)
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    let rank = x.len() / 4
+    let half = rank / 2
+    let npos = ks.len() / half
+    for h in 0..(q0.len() / rank) {
+        let query = q0.slice(h * rank, h * rank + rank)
+        let content = query.slice(0, half)
+        let rotary = sparkm_rope(query.slice(half, rank), pos)
+        let absorbed: Vec<f32> = Vec.filled(rank, 0.0)
+        for i in 0..half {
+            let row = spark_matrix_row(m.kb.clone(), h * half + i)
+            for j in 0..rank { absorbed[j] = absorbed[j] + content[i] * row[j] }
+        }
+        let scores0: Vec<f32> = Vec.new()
+        for p in 0..npos {
+            let kseg = ks.slice(p * half, p * half + half)
+            let lseg = ls.slice(p * rank, p * rank + rank)
+            scores0.push((spark_dot(absorbed, lseg) + spark_dot(rotary, kseg)) / std.f32.sqrt(rank.to_f32()))
+        }
+        let scores = spark_softmax(scores0)
+        let mixed: Vec<f32> = Vec.filled(rank, 0.0)
+        for p in 0..npos {
+            let lseg = ls.slice(p * rank, p * rank + rank)
+            for j in 0..rank { mixed[j] = mixed[j] + scores[p] * lseg[j] }
+        }
+        for i in (h * rank)..((h + 1) * rank) {
+            out[i] = spark_dot(spark_matrix_row(m.vb.clone(), i), mixed)
+        }
+    }
+    (spark_matrix_mv(m.output.clone(), out), ks, ls)
+}
+
+test "spark mixer load plan and kinds" {
+    assert sparkm_kind(true, 0) is .Delta && sparkm_kind(true, 9) is .Mla && sparkm_kind(true, 1) is .Attention
+    assert sparkm_kind(false, 4) is .Delta && sparkm_kind(false, 5) is .Mla && sparkm_kind(false, 3) is .Attention
+    // v11 Delta at d = 512, k = 64, vdim = 128.
+    let plan = sparkm_load_plan(true, 0)
+    assert plan.len() == 12
+    assert plan[0] == ("blk.0.delta_q.weight", 512, 256)
+    assert plan[3] == ("blk.0.delta_conv.weight", 4, 1024)
+    assert plan[11] == ("blk.0.delta_output.weight", 512, 512)
+    // v1 Mla at d = 256, k = 32.
+    let plan2 = sparkm_load_plan(false, 1)
+    assert plan2.len() == 7
+    assert plan2[1] == ("blk.1.attn_kv_a.weight", 256, 64)
+    assert plan2[4] == ("blk.1.attn_k_b.weight", 64, 128)
+    // v1 Attention: kv = 256.
+    let plan3 = sparkm_load_plan(false, 3)
+    assert plan3[1] == ("blk.3.attn_k.weight", 256, 256)
+    let (hl, sl) = sparkm_cache_sizes(4096, 512, 512)
+    assert hl == 3072 && sl == 32768
+    // rope at pos 0 is the identity.
+    assert sparkm_rope([1.0, 2.0, 3.0, 4.0], 0) == [1.0, 2.0, 3.0, 4.0]
+}
+
+test "spark mixer exited token is visible until it leaves the window" {
+    // The oracle's mixer test, verbatim: identity
+    // 256-wide attention, an exited first token, zeros
+    // after; the first token is visible at WINDOW - 1
+    // and gone at WINDOW.
+    let idata: Vec<f32> = Vec.filled(256 * 256, 0.0)
+    for i in 0..256u64 { idata[i * 257] = 1.0 }
+    let id = SparkMatrix { cols: 256, data: idata }
+    let a = SparkAttention { q: id.clone(), k: id.clone(), v: id.clone(), output: id }
+    let ks: Vec<f32> = Vec.new()
+    let vs: Vec<f32> = Vec.new()
+    let x1: Vec<f32> = Vec.filled(256, 1.0)
+    let x0: Vec<f32> = Vec.filled(256, 0.0)
+    let (o0, k1, v1) = sparkm_attention_run(a, x1, ks, vs, 0, false)
+    assert o0.is_empty()
+    let kk = k1
+    let vv = v1
+    for pos in 1..(SPARK_WINDOW - 1) {
+        let (_, k2, v2) = sparkm_attention_run(a, x0, kk, vv, pos, false)
+        kk = k2
+        vv = v2
+    }
+    let (last, k3, v3) = sparkm_attention_run(a, x0, kk, vv, SPARK_WINDOW - 1, true)
+    assert last == Vec.filled(256, 1.0 / SPARK_WINDOW.to_f32())
+    let (gone, _, _) = sparkm_attention_run(a, x0, k3, v3, SPARK_WINDOW, true)
+    assert gone == Vec.filled(256, 0.0)
+}
+
+test "spark mixer delta zero weights" {
+    // Zero weights at a consistent shape (x = 16,
+    // kd = 2, vd = 4): the state stays zero, the
+    // output is zero, the history keeps its length.
+    let d = SparkDelta {
+        q: SparkMatrix { cols: 16, data: Vec.filled(16 * 8, 0.0) },
+        k: SparkMatrix { cols: 16, data: Vec.filled(16 * 8, 0.0) },
+        v: SparkMatrix { cols: 16, data: Vec.filled(16 * 16, 0.0) },
+        conv: SparkMatrix { cols: 4, data: Vec.filled(4 * 32, 0.0) },
+        decay: SparkMatrix { cols: 16, data: Vec.filled(16 * 4, 0.0) },
+        write: SparkMatrix { cols: 16, data: Vec.filled(16 * 4, 0.0) },
+        bias: Vec.filled(4, 0.0),
+        scale: Vec.filled(4, 0.0),
+        down: SparkMatrix { cols: 16, data: Vec.filled(16 * 1, 0.0) },
+        up: SparkMatrix { cols: 1, data: Vec.filled(1 * 16, 0.0) },
+        norm: Vec.filled(4, 1.0),
+        output: SparkMatrix { cols: 16, data: Vec.filled(16 * 16, 0.0) },
+    }
+    let x16: Vec<f32> = Vec.filled(16, 1.0)
+    let (out, hist, st) = sparkm_delta_run(d, x16, Vec.filled(96, 0.0), Vec.filled(32, 0.0), true)
+    assert out == Vec.filled(16, 0.0) && hist.len() == 96 && st == Vec.filled(32, 0.0)
+}
