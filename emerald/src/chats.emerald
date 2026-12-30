@@ -1,0 +1,867 @@
+// EmeraldStrata — emerald/src/chats.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/chats.rs (235 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 25): the PURE SURFACE is ported over a
+// supplied in-memory store (ChatsStore: the entries of the
+// `chats` and `projects` folders as (name, is_file, text)
+// triples, text .None for an unreadable file). Ported:
+//   - chats_chat_ok and chats_query, transcribed from
+//     src/sandbox.rs (their canonical home; sandbox.rs
+//     itself is NOT PORTED yet — the mapping is recorded in
+//     docs/EMERALD_REWRITE_SPEC.md).
+//   - chats_file (the id gate and the path shape) and
+//     chats_tmp_name (write's temporary-file name:
+//     Path::with_extension("{pid}.{seq}.tmp")).
+//   - chats_all / chats_list / chats_projects over the
+//     supplied entries: the .json suffix and id gates, the
+//     is_file gate, the case-insensitive raw-text query
+//     filter, the object gate, the inserted `id`, the
+//     newest-first sort by "at" (f64 total order), and
+//     list's {id, title, at, project} projection.
+//   - chats_read / chats_write / chats_delete as store
+//     transitions with the oracle's exact Fail pairs
+//     (status, message); chats_delete_outcome is the
+//     delete match over a supplied io outcome.
+//   - chats_project_write's validation order and folder
+//     decision (the folder resolution itself is supplied
+//     as a ChatsFolder: sandbox::project_folder is NOT
+//     PORTED, below) and chats_project_delete's chat
+//     unlinking (the workspace removal is a supplied
+//     ChatsIo outcome).
+//   - chats_route and chats_answer: the route table, the
+//     body/id extraction, the dispatch and the error body
+//     shape ({error: {message, type}} with the 4xx type
+//     rule), over the supplied store.
+//   Values are the canonical chat.emerald ChatJson. The
+//   store's file text is chats_json_text: serde's compact
+//   dump with object keys sorted (serde_json::Value's Map
+//   order — the crate builds serde_json without
+//   preserve_order).
+//
+// NOT PORTED (declared): every filesystem operation —
+// read_dir / read_to_string / create_dir_all / the
+// temporary-file write and rename / remove_file /
+// remove_dir_all. The store transitions above are their
+// observable effects on the entry set; the tmp file's
+// atomic sequence (a process-static AtomicU64) and the
+// process id are supplied parameters of chats_tmp_name,
+// and the concurrent_writes oracle test (threads over a
+// real directory) stays Rust-side for exactly that
+// reason. sandbox::project_folder and sandbox::
+// real_folder (canonicalise, the home/system/store folder
+// refusals, the overlap scan) are NOT PORTED: a non-empty
+// project folder reaches chats_project_write as a
+// supplied ChatsFolder.Resolved / .Refused, and
+// .Unresolved fails with a 500 naming the stub.
+//
+// Declared differences:
+//   - The query filter lowercases ASCII only; the oracle's
+//     str::to_lowercase is Unicode (the expert_cache /
+//     muse_glimmer precedent).
+//   - chats_read's parse failure is "{id}: invalid JSON";
+//     serde's position text is not reproduced (the chat /
+//     serve precedent). Number spellings in file text keep
+//     their source form (the ChatJson rule); serde would
+//     normalise a float's spelling through ryu.
+//   - A directory entry named <id>.json follows the
+//     NotFound arm; the oracle's remove_file on it fails
+//     with a different io error (a 500).
+//   - The "at" sort is the oracle's stable sort; Blood's
+//     sort_by stability is not documented, so entries with
+//     equal "at" may order differently (the oracle's own
+//     read_dir order is unspecified as well).
+//
+// This supersedes the Phase 24 assessment, which deferred
+// chats.rs whole; the assessment's pure residue (route
+// matching, the answer routing shape, the `all` sort by
+// "at", the list projection, the chat_ok id check) is
+// exactly what is ported here, over supplied entries.
+
+namespace emeraldstrata
+
+// The oracle's Fail: an HTTP status line and a message.
+pub enum ChatsFail {
+    Fail { status: str, msg: str },
+}
+
+// One directory entry of a store folder: its file name,
+// whether it is a file, and its text (.None when the
+// read fails, as read_to_string's error skips it in
+// `all` and 404s it in `read`).
+pub struct ChatsEntry {
+    name: str,
+    is_file: bool,
+    text: Option<str>,
+}
+
+// The two store folders' entries, supplied.
+pub struct ChatsStore {
+    chats: Vec<ChatsEntry>,
+    projects: Vec<ChatsEntry>,
+}
+
+pub fn chats_store_new() -> ChatsStore {
+    ChatsStore { chats: Vec.new(), projects: Vec.new() }
+}
+
+pub fn chats_entry(move name: str, is_file: bool, move text: Option<str>) -> ChatsEntry {
+    ChatsEntry { name: name, is_file: is_file, text: text }
+}
+
+// A supplied io outcome for the operations whose effect
+// is a removal (delete's remove_file, project_delete's
+// remove_dir_all).
+pub enum ChatsIo {
+    Done,
+    NotFound,
+    Other(str),
+}
+
+// sandbox::project_folder's outcome, supplied: the
+// canonical path it returns, or its Fail pair.
+pub enum ChatsFolder {
+    Unresolved,
+    Resolved(str),
+    Refused(str, str),
+}
+
+// ---------------------------------------------------------------------------
+// sandbox.rs items (canonical home: src/sandbox.rs, NOT
+// PORTED yet; transcribed exactly).
+// ---------------------------------------------------------------------------
+
+// sandbox::chat_ok: 6 to 40 bytes, each a lowercase
+// ASCII letter or a digit.
+pub fn chats_chat_ok(id: str) -> bool {
+    let b = std.bytes.of_str(id.clone())
+    if b.len() < 6 || b.len() > 40 { return false }
+    for c in b {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+priv fn chats_hex_digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    .None
+}
+
+// u8::from_str_radix(slice, 16) over exactly two bytes:
+// a leading '+' is accepted, as Rust's from_str_radix
+// accepts it.
+priv fn chats_hex2(c1: u8, c2: u8) -> Option<u8> {
+    if c1 == 43 {
+        return chats_hex_digit(c2)
+    }
+    let hi = chats_hex_digit(c1)
+    let lo = chats_hex_digit(c2)
+    if hi is .Some(h) {
+        if lo is .Some(l) { return .Some(h * 16 + l) }
+    }
+    .None
+}
+
+// Percent-decodes bytes [from, to) of b (sandbox::
+// query's decoding loop): '%' + two hex digits, '+' a
+// space, anything else itself; a short or bad escape,
+// or invalid UTF-8 at the end, is .None.
+priv fn chats_percent_decode(b: [u8], from: u64, to: u64) -> Option<str> {
+    let out: Vec<u8> = Vec.new()
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == 37 {
+            if i + 2 >= to { return .None }
+            let v = chats_hex2(b[i + 1], b[i + 2])
+            if v is .Some(x) { out.push(x) } else { return .None }
+            i = i + 3
+        } else if c == 43 {
+            out.push(32)
+            i = i + 1
+        } else {
+            out.push(c)
+            i = i + 1
+        }
+    }
+    try { .Some(std.text.from_utf8(out)?) } catch { std.Malformed { .. } => .None }
+}
+
+// sandbox::query: the value of `key` in the query
+// string, percent-decoded. The first &-segment whose
+// name is exactly `key` (a prefix of a longer name does
+// not match: the '=' must follow the key) wins.
+pub fn chats_query(path: str, key: str) -> Option<str> {
+    let b = std.bytes.of_str(path.clone())
+    let kb = std.bytes.of_str(key.clone())
+    let qi = b.len()
+    for i in 0..b.len() {
+        if b[i] == 63 { qi = i; break }
+    }
+    if qi == b.len() { return .None }
+    let seg = qi + 1
+    let more = true
+    while more {
+        let end = seg
+        while end < b.len() && b[end] != 38 { end = end + 1 }
+        if end - seg > kb.len() {
+            let ok = true
+            for j in 0..kb.len() {
+                if b[seg + j] != kb[j] { ok = false }
+            }
+            if ok && b[seg + kb.len()] == 61 {
+                return chats_percent_decode(b.clone(), seg + kb.len() + 1, end)
+            }
+        }
+        if end >= b.len() { more = false } else { seg = end + 1 }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Paths and names.
+// ---------------------------------------------------------------------------
+
+// PathBuf::join over text: a trailing '/' in the left
+// part is not doubled.
+priv fn chats_join_path(root: str, part: str) -> str {
+    if root.is_empty() { return part.clone() }
+    if root.ends_with("/") { return std.text.join([root.clone(), part.clone()], "") }
+    std.text.join([root.clone(), part.clone()], "/")
+}
+
+// The file of `id` in folder `dir` (`chats` or
+// `projects`): the id gate with the oracle's message.
+pub fn chats_file(root: str, dir: str, id: str) -> str fails { ChatsFail } {
+    if !chats_chat_ok(id.clone()) {
+        let kind = if dir == "chats" { "chat" } else { "project" }
+        fail .Fail { status: "400 Bad Request", msg: std.text.join([kind, " id must be 6 to 40 letters a-z and digits"], "") }
+    }
+    chats_join_path(chats_join_path(root.clone(), dir.clone()), std.text.join([id.clone(), ".json"], ""))
+}
+
+// write's temporary file: `f.with_extension(
+// "{pid}.{seq}.tmp")` — the extension after the last
+// '.' of the file name is replaced (a leading '.' of
+// the file name is not an extension separator).
+pub fn chats_tmp_name(path: str, pid: u64, seq: u64) -> str {
+    let b = std.bytes.of_str(path.clone())
+    let slash = b.len()
+    let dot = b.len()
+    for i in 0..b.len() {
+        if b[i] == 47 { slash = i }
+        if b[i] == 46 { dot = i }
+    }
+    let stem = if dot < b.len() && slash < b.len() && dot > slash + 1 { dot } else { if dot < b.len() && slash == b.len() && dot > 0 { dot } else { b.len() } }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..stem { out.push(b[i]) }
+    let suffix = std.text.join([".", std.text.show(pid), ".", std.text.show(seq), ".tmp"], "")
+    for c in std.bytes.of_str(suffix) { out.push(c) }
+    std.text.from_utf8_lossy(out)
+}
+
+// dir without its last character ("chats" -> "chat"),
+// read's 404 wording.
+priv fn chats_dir_singular(dir: str) -> str {
+    let b = std.bytes.of_str(dir.clone())
+    let out: Vec<u8> = Vec.new()
+    if b.len() > 0 {
+        for i in 0..b.len() - 1 { out.push(b[i]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// serde_json::Value text over ChatJson: compact, object
+// keys sorted (serde's Map order).
+// ---------------------------------------------------------------------------
+
+pub fn chats_json_text(j: ChatJson) -> str {
+    if j is .Null { return "null" }
+    if j is .Bool(x) { return if x { "true" } else { "false" } }
+    if j is .Num(tx) { return tx.clone() }
+    if j is .Str(s) { return chat_json_escape(s.clone()) }
+    if j is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(chats_json_text(x.clone())) }
+        return std.text.join(["[", std.text.join(parts, ","), "]"], "")
+    }
+    if j is .Obj(pairs) {
+        let sorted = pairs.clone()
+        sorted.sort_by({ (a, b) -> Ordering => if a.0 < b.0 { .Less } else { if a.0 > b.0 { .Greater } else { .Equal } } })
+        let parts: Vec<str> = Vec.new()
+        for (k, v) in sorted {
+            parts.push(std.text.join([chat_json_escape(k.clone()), ":", chats_json_text(v.clone())], ""))
+        }
+        return std.text.join(["{", std.text.join(parts, ","), "}"], "")
+    }
+    ""
+}
+
+// Map insert over a ChatJson object: the value is
+// replaced where the key already stands, else appended
+// (serde's Map keeps one entry per key; the sorted
+// text above fixes its printed place).
+priv fn chats_json_set(j: ChatJson, k: str, v: ChatJson) -> ChatJson {
+    if j is .Obj(pairs) {
+        let out: Vec<(str, ChatJson)> = Vec.new()
+        let done = false
+        for (key, val) in pairs {
+            if key == k {
+                if !done { out.push((key.clone(), v.clone())); done = true }
+            } else {
+                out.push((key.clone(), val.clone()))
+            }
+        }
+        if !done { out.push((k.clone(), v.clone())) }
+        return .Obj(out)
+    }
+    j.clone()
+}
+
+priv fn chats_json_remove(j: ChatJson, k: str) -> ChatJson {
+    if j is .Obj(pairs) {
+        let out: Vec<(str, ChatJson)> = Vec.new()
+        for (key, val) in pairs {
+            if key != k { out.push((key.clone(), val.clone())) }
+        }
+        return .Obj(out)
+    }
+    j.clone()
+}
+
+// ---------------------------------------------------------------------------
+// The store.
+// ---------------------------------------------------------------------------
+
+priv fn chats_entries_put(entries: Vec<ChatsEntry>, entry: ChatsEntry) -> Vec<ChatsEntry> {
+    let out: Vec<ChatsEntry> = Vec.new()
+    let done = false
+    for e in entries {
+        if e.name == entry.name {
+            if !done { out.push(entry.clone()); done = true }
+        } else {
+            out.push(e.clone())
+        }
+    }
+    if !done { out.push(entry.clone()) }
+    out
+}
+
+// f64::total_cmp as a sort key (ops.emerald's f32
+// total_order_key, at f64 width).
+priv fn chats_f64_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if bits >= 9223372036854775808 { std.u64.MAX - bits } else { bits + 9223372036854775808 }
+}
+
+// "at" of a stored object, as f64 (0 when missing or
+// not a number: Value::as_f64's rule).
+priv fn chats_at_key(v: ChatJson) -> u64 {
+    let a = chat_json_get(v, "at")
+    if a is .Num(tx) {
+        let f = try { std.num.parse_f64(tx.clone())? } catch { std.Malformed { .. } => 0.0 }
+        return chats_f64_key(f)
+    }
+    chats_f64_key(0.0)
+}
+
+priv fn chats_at_cmp(a: ChatJson, b: ChatJson) -> Ordering {
+    let ka = chats_at_key(a)
+    let kb = chats_at_key(b)
+    if kb < ka { .Less } else { if kb > ka { .Greater } else { .Equal } }
+}
+
+priv fn chats_lower(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b { out.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+// Every object in `dir`, whole, with `id` from its file
+// name, newest first; with `q`, only files whose raw
+// text holds it (any case). Entries are the supplied
+// directory listing; a file that does not parse, is not
+// an object, or cannot be read is skipped, as are names
+// that are not `<valid id>.json` and non-files.
+pub fn chats_all(store: ChatsStore, dir: str, q: Option<str>) -> Vec<ChatJson> {
+    let entries = if dir == "chats" { store.chats.clone() } else { store.projects.clone() }
+    let ql: Option<str> = if q is .Some(s) {
+        let l = chats_lower(s.clone())
+        if l.is_empty() { .None } else { .Some(l) }
+    } else { .None }
+    let out: Vec<ChatJson> = Vec.new()
+    for e in entries {
+        if !e.is_file { continue }
+        if !e.name.ends_with(".json") { continue }
+        let nb = std.bytes.of_str(e.name.clone())
+        let idb: Vec<u8> = Vec.new()
+        for i in 0..nb.len() - 5 { idb.push(nb[i]) }
+        let id = std.text.from_utf8_lossy(idb)
+        if !chats_chat_ok(id.clone()) { continue }
+        if e.text is .None { continue }
+        let t = if e.text is .Some(x) { x } else { "" }
+        if ql is .Some(qq) {
+            if !chats_lower(t.clone()).contains(qq.clone()) { continue }
+        }
+        let parsed = chat_json_parse(t.clone())
+        if parsed is .Some(v) {
+            if v is .Obj(_) {
+                out.push(chats_json_set(v, "id", .Str(id.clone())))
+            }
+        }
+    }
+    out.sort_by({ (a, b) -> Ordering => chats_at_cmp(a, b) })
+    out
+}
+
+// `{id, title, at, project}` of each chat, newest
+// first; with `q`, only chats whose file holds it.
+pub fn chats_list(store: ChatsStore, q: Option<str>) -> Vec<ChatJson> {
+    let all = chats_all(store.clone(), "chats", q)
+    let out: Vec<ChatJson> = Vec.new()
+    for v in all {
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("id", chat_json_get(v.clone(), "id")))
+        pairs.push(("title", chat_json_get(v.clone(), "title")))
+        pairs.push(("at", chat_json_get(v.clone(), "at")))
+        pairs.push(("project", chat_json_get(v.clone(), "project")))
+        out.push(.Obj(pairs))
+    }
+    out
+}
+
+// Every project, whole, newest first.
+pub fn chats_projects(store: ChatsStore) -> Vec<ChatJson> {
+    chats_all(store.clone(), "projects", .None)
+}
+
+// One stored value by id: a missing or unreadable file
+// is the oracle's 404, an unparseable one its 500.
+pub fn chats_read(store: ChatsStore, root: str, dir: str, id: str) -> ChatJson fails { ChatsFail } {
+    let path = chats_file(root.clone(), dir.clone(), id.clone())?
+    let entries = if dir == "chats" { store.chats.clone() } else { store.projects.clone() }
+    let name = std.text.join([id.clone(), ".json"], "")
+    for e in entries {
+        if e.name == name && e.is_file {
+            if e.text is .Some(t) {
+                let v = chat_json_parse(t.clone())
+                if v is .Some(x) { return x }
+                fail .Fail { status: "500 Internal Server Error", msg: std.text.join([id.clone(), ": invalid JSON"], "") }
+            }
+        }
+    }
+    let kind = chats_dir_singular(dir.clone())
+    fail .Fail { status: "404 Not Found", msg: std.text.join(["no ", kind, " ", id.clone()], "") }
+}
+
+// Saves `v` (an object with a valid `id`) in `dir`:
+// the validation and the stored text (the tmp write
+// and rename are NOT PORTED; their effect on the entry
+// set is this replacement).
+pub fn chats_write(mut store: ChatsStore, root: str, dir: str, v: ChatJson) -> () fails { ChatsFail } {
+    if !(v is .Obj(_)) {
+        fail .Fail { status: "400 Bad Request", msg: "must be an object" }
+    }
+    let idv = chat_json_as_str(chat_json_get(v.clone(), "id"))
+    let id = if idv is .Some(s) { s } else { "" }
+    let path = chats_file(root.clone(), dir.clone(), id.clone())?
+    let text = chats_json_text(v.clone())
+    let name = std.text.join([id.clone(), ".json"], "")
+    let entry = ChatsEntry { name: name, is_file: true, text: .Some(text) }
+    if dir == "chats" {
+        store.chats = chats_entries_put(store.chats.clone(), entry)
+    } else {
+        store.projects = chats_entries_put(store.projects.clone(), entry)
+    }
+}
+
+// delete's match over a supplied remove outcome: a
+// missing chat is a 404, a missing project is fine,
+// any other io error is a 500 carrying its text.
+pub fn chats_delete_outcome(dir: str, outcome: ChatsIo) -> () fails { ChatsFail } {
+    if outcome is .Done { return }
+    if outcome is .NotFound {
+        if dir == "chats" {
+            fail .Fail { status: "404 Not Found", msg: "chat not found" }
+        }
+        return
+    }
+    if outcome is .Other(e) {
+        fail .Fail { status: "500 Internal Server Error", msg: e.clone() }
+    }
+}
+
+pub fn chats_delete(mut store: ChatsStore, root: str, dir: str, id: str) -> () fails { ChatsFail } {
+    let path = chats_file(root.clone(), dir.clone(), id.clone())?
+    let name = std.text.join([id.clone(), ".json"], "")
+    let entries = if dir == "chats" { store.chats.clone() } else { store.projects.clone() }
+    let found = false
+    let out: Vec<ChatsEntry> = Vec.new()
+    for e in entries {
+        if e.name == name && e.is_file { found = true } else { out.push(e.clone()) }
+    }
+    if found {
+        if dir == "chats" { store.chats = out } else { store.projects = out }
+        return chats_delete_outcome(dir.clone(), .Done)?
+    }
+    chats_delete_outcome(dir.clone(), .NotFound)?
+}
+
+// Saves a project. The id is validated before the
+// folder is looked at (the oracle's order, test-pinned
+// there). A `folder` that is neither null nor a string
+// is a 400; a non-empty string folder is kept as the
+// path sandbox::project_folder returns, supplied here
+// as `folder` (a .Refused carries its Fail pair;
+// .Unresolved names the unported call).
+pub fn chats_project_write(mut store: ChatsStore, root: str, p: ChatJson, folder: ChatsFolder) -> () fails { ChatsFail } {
+    if !(p is .Obj(_)) {
+        fail .Fail { status: "400 Bad Request", msg: "must be an object" }
+    }
+    let idv = chat_json_as_str(chat_json_get(p.clone(), "id"))
+    let id = if idv is .Some(s) { s } else { "" }
+    let path = chats_file(root.clone(), "projects", id.clone())?
+    let f = chat_json_get(p.clone(), "folder")
+    if f is .Null {
+        return chats_write(mut store, root.clone(), "projects", p.clone())?
+    }
+    if f is .Str(s) {
+        if s.is_empty() {
+            return chats_write(mut store, root.clone(), "projects", p.clone())?
+        }
+        if folder is .Resolved(rp) {
+            let p2 = chats_json_set(p.clone(), "folder", .Str(rp.clone()))
+            return chats_write(mut store, root.clone(), "projects", p2)?
+        }
+        if folder is .Refused(st, m) {
+            fail .Fail { status: st.clone(), msg: m.clone() }
+        }
+        fail .Fail { status: "500 Internal Server Error", msg: "sandbox::project_folder is not ported" }
+    }
+    fail .Fail { status: "400 Bad Request", msg: "folder must be a path" }
+}
+
+// Deletes a project and unlinks its chats (they stay,
+// without a project). The managed folder
+// workspaces/<id> removal is the supplied `ws`
+// outcome: missing is fine, any other error a 500.
+pub fn chats_project_delete(mut store: ChatsStore, root: str, id: str, ws: ChatsIo) -> () fails { ChatsFail } {
+    chats_delete(mut store, root.clone(), "projects", id.clone())?
+    let all = chats_all(store.clone(), "chats", .None)
+    for c in all {
+        let pv = chat_json_get(c.clone(), "project")
+        if pv is .Str(s) {
+            if s == id {
+                let c2 = chats_json_remove(c.clone(), "project")
+                chats_write(mut store, root.clone(), "chats", c2)?
+            }
+        }
+    }
+    if ws is .Other(e) {
+        fail .Fail { status: "500 Internal Server Error", msg: e.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes and answers.
+// ---------------------------------------------------------------------------
+
+// A route this module answers.
+pub fn chats_route(method: str, route: str) -> bool {
+    if method == "GET" {
+        return route == "/api/chats" || route == "/api/chat" || route == "/api/projects"
+    }
+    if method == "POST" {
+        return route == "/api/chat" || route == "/api/chat/delete" || route == "/api/project" || route == "/api/project/delete"
+    }
+    false
+}
+
+// The path before its '?'.
+priv fn chats_route_part(path: str) -> str {
+    let b = std.bytes.of_str(path.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b {
+        if c == 63 { break }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// The request body as a JSON value: anything
+// unparseable (or not UTF-8) is Null, as
+// serde_json::from_slice(..).unwrap_or_default() is.
+priv fn chats_body_json(body: [u8]) -> ChatJson {
+    let bytes: Vec<u8> = Vec.new()
+    for c in body { bytes.push(c) }
+    let t = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+    if t.is_empty() { return .Null }
+    let v = chat_json_parse(t.clone())
+    if v is .Some(x) { return x }
+    .Null
+}
+
+priv fn chats_ok_body() -> ChatJson {
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("ok", .Bool(true)))
+    .Obj(pairs)
+}
+
+priv fn chats_error_body(status: str, msg: str) -> ChatJson {
+    let ty = if status.starts_with("4") { "invalid_request_error" } else { "server_error" }
+    let inner: Vec<(str, ChatJson)> = Vec.new()
+    inner.push(("message", .Str(msg.clone())))
+    inner.push(("type", .Str(ty)))
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("error", .Obj(inner)))
+    .Obj(pairs)
+}
+
+priv fn chats_dispatch(mut store: ChatsStore, root: str, method: str, route: str, path: str, v: ChatJson, id: str, folder: ChatsFolder, ws: ChatsIo) -> ChatJson fails { ChatsFail } {
+    if method == "GET" && route == "/api/chats" {
+        let q = chats_query(path.clone(), "q")
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("chats", .Arr(chats_list(store.clone(), q))))
+        return .Obj(pairs)
+    }
+    if method == "GET" && route == "/api/chat" {
+        let qid = chats_query(path.clone(), "id")
+        let want = if qid is .Some(s) { s } else { "" }
+        return chats_read(store.clone(), root.clone(), "chats", want)?
+    }
+    if method == "POST" && route == "/api/chat" {
+        chats_write(mut store, root.clone(), "chats", v.clone())?
+        return chats_ok_body()
+    }
+    if method == "POST" && route == "/api/chat/delete" {
+        chats_delete(mut store, root.clone(), "chats", id.clone())?
+        return chats_ok_body()
+    }
+    if method == "GET" && route == "/api/projects" {
+        let pairs: Vec<(str, ChatJson)> = Vec.new()
+        pairs.push(("projects", .Arr(chats_projects(store.clone()))))
+        return .Obj(pairs)
+    }
+    if method == "POST" && route == "/api/project" {
+        chats_project_write(mut store, root.clone(), v.clone(), folder)?
+        return chats_ok_body()
+    }
+    if method == "POST" && route == "/api/project/delete" {
+        chats_project_delete(mut store, root.clone(), id.clone(), ws)?
+        return chats_ok_body()
+    }
+    fail .Fail { status: "404 Not Found", msg: "no such route" }
+}
+
+// Answers one request: status line and JSON body. The
+// folder resolution and the workspace outcome are
+// supplied (see chats_project_write /
+// chats_project_delete).
+pub fn chats_answer(mut store: ChatsStore, root: str, method: str, path: str, body: [u8], folder: ChatsFolder, ws: ChatsIo) -> (str, ChatJson) {
+    let route = chats_route_part(path.clone())
+    let v = chats_body_json(body)
+    let idv = chat_json_as_str(chat_json_get(v.clone(), "id"))
+    let id = if idv is .Some(s) { s } else { "" }
+    try {
+        let val = chats_dispatch(mut store, root.clone(), method.clone(), route.clone(), path.clone(), v.clone(), id.clone(), folder, ws)?
+        ("200 OK", val)
+    } catch {
+        ChatsFail.Fail { status, msg } => (status.clone(), chats_error_body(status.clone(), msg.clone()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The oracle's store_round_trip and
+// project_write_validates_object_and_id_before_folder
+// are ported over the in-memory store with identical
+// assertions; projects_round_trip_and_delete is ported
+// in its store-only segments (its folder-resolution
+// segments stay Rust-side: they need
+// sandbox::project_folder over a real filesystem — and
+// on this Mac the oracle test itself fails there, the
+// canonicalised temp dir being refused as a system
+// folder); concurrent_writes_to_same_chat_never_
+// collide stays Rust-side (threads + fs), its pure
+// residue (the tmp name arithmetic) covered here.
+// ---------------------------------------------------------------------------
+
+priv fn chats_test_json(text: str) -> ChatJson {
+    let v = chat_json_parse(text.clone())
+    if v is .Some(x) { return x }
+    .Null
+}
+
+priv fn chats_test_some(o: Option<str>, want: str) -> bool {
+    if o is .Some(s) { return s == want }
+    false
+}
+
+// A project's JSON text as the oracle test builds it.
+priv fn chats_test_project(id: str, at: u64, folder: str) -> ChatJson {
+    chats_test_json(std.text.join(["{\"id\": \"", id.clone(), "\", \"name\": \"P\", \"at\": ", std.text.show(at), ", \"system\": \"Be brief.\", \"folder\": \"", folder.clone(), "\"}"], ""))
+}
+
+test "chats chat_ok and query (sandbox transcriptions)" {
+    assert chats_chat_ok("chat0001")
+    assert chats_chat_ok("abc123")
+    assert !chats_chat_ok("abc12")
+    assert !chats_chat_ok("ABC123")
+    assert !chats_chat_ok("chat 001")
+    assert !chats_chat_ok("../x")
+    let long41: Vec<u8> = Vec.new()
+    for i in 0..41 { long41.push(97) }
+    assert !chats_chat_ok(std.text.from_utf8_lossy(long41))
+    let exact40: Vec<u8> = Vec.new()
+    for i in 0..40 { exact40.push(97) }
+    assert chats_chat_ok(std.text.from_utf8_lossy(exact40))
+    assert chats_test_some(chats_query("/api/chats?q=brass", "q"), "brass")
+    assert chats_test_some(chats_query("/api/chat?id=chat0002", "id"), "chat0002")
+    assert chats_query("/api/chat?xid=chat0002", "id") is .None
+    assert chats_test_some(chats_query("/api/chat?id2=chat0002&id=chat0003", "id"), "chat0003")
+    assert chats_test_some(chats_query("/api/chats?q=a+b%20c", "q"), "a b c")
+    assert chats_test_some(chats_query("/api/chats?q=%41%2f", "q"), "A/")
+    assert chats_query("/api/chats?q=%zz", "q") is .None
+    assert chats_query("/api/chats?q=%4", "q") is .None
+    assert chats_query("/api/chats", "q") is .None
+    assert chats_test_some(chats_query("/api/chats?q=", "q"), "")
+    assert chats_query("/api/chats?other=1", "q") is .None
+}
+
+test "chats store round trip (oracle store_round_trip)" {
+    let store = chats_store_new()
+    let root = "/root"
+    assert chats_list(store.clone(), .None).is_empty()
+    let a = chats_test_json("{\"id\": \"chat0001\", \"title\": \"Old\", \"at\": 1, \"nodes\": [{\"role\": \"user\", \"content\": \"Hello Brass\"}]}")
+    let b = chats_test_json("{\"id\": \"chat0002\", \"title\": \"New\", \"at\": 2, \"nodes\": [], \"project\": \"proj0001\"}")
+    chats_write(mut store, root, "chats", a.clone())?
+    chats_write(mut store, root, "chats", b.clone())?
+    assert chats_json_text(chats_read(store.clone(), root, "chats", "chat0001")?) == chats_json_text(a.clone())
+    let ia = chats_test_json("{\"id\": \"chat0001\", \"title\": \"Old\", \"at\": 1, \"project\": null}")
+    let ib = chats_test_json("{\"id\": \"chat0002\", \"title\": \"New\", \"at\": 2, \"project\": \"proj0001\"}")
+    let l = chats_list(store.clone(), .None)
+    assert l.len() == 2 && chats_json_text(l[0].clone()) == chats_json_text(ib.clone()) && chats_json_text(l[1].clone()) == chats_json_text(ia.clone())
+    let lq = chats_list(store.clone(), .Some("bRASS"))
+    assert lq.len() == 1 && chats_json_text(lq[0].clone()) == chats_json_text(ia.clone())
+    assert chats_list(store.clone(), .Some("nothing")).is_empty()
+    chats_write(mut store, root, "chats", chats_test_json("{\"id\": \"chat0001\", \"title\": \"Changed\", \"at\": 3}"))?
+    assert chats_json_text(chat_json_get(chats_read(store.clone(), root, "chats", "chat0001")?, "title")) == "\"Changed\""
+    let e1 = try { chats_write(mut store, root, "chats", chats_test_json("{\"id\": \"../x\", \"at\": 1}"))?; "" } catch { ChatsFail.Fail { status, msg } => status }
+    assert e1 == "400 Bad Request"
+    let e2 = try { chats_read(store.clone(), root, "chats", "../../etc/passwd")?; "" } catch { ChatsFail.Fail { status, msg } => status }
+    assert e2 == "400 Bad Request"
+    let e3 = try { chats_read(store.clone(), root, "chats", "chat9999")?; "" } catch { ChatsFail.Fail { status, msg } => msg }
+    assert e3 == "no chat chat9999"
+    let e4 = try { chats_read(store.clone(), root, "chats", "chat9999")?; "" } catch { ChatsFail.Fail { status, msg } => status }
+    assert e4 == "404 Not Found"
+    chats_delete(mut store, root, "chats", "chat0001")?
+    let e5 = try { chats_delete(mut store, root, "chats", "chat0001")?; "" } catch { ChatsFail.Fail { status, msg } => status }
+    assert e5 == "404 Not Found"
+    assert chats_list(store.clone(), .None).len() == 1
+    let got = chats_answer(mut store, root, "GET", "/api/chat?id=chat0002", [], .Unresolved, .Done)
+    assert chats_json_text(chat_json_get(got.1.clone(), "title")) == "\"New\""
+    let del = chats_answer(mut store, root, "POST", "/api/chat/delete", std.bytes.of_str("{\"id\": \"BAD\"}"), .Unresolved, .Done)
+    assert del.0 == "400 Bad Request"
+}
+
+test "chats project write validation order (oracle)" {
+    let store = chats_store_new()
+    let root = "/root"
+    let e1 = try { chats_project_write(mut store, root, chats_test_json("\"not-an-object\""), .Unresolved)?; "" } catch { ChatsFail.Fail { status, msg } => std.text.join([status, "|", msg], "") }
+    assert e1 == "400 Bad Request|must be an object"
+    let e2 = try { chats_project_write(mut store, root, chats_test_json("{\"id\": \"BAD\", \"folder\": \"/no/such/folder/here\"}"), .Unresolved)?; "" } catch { ChatsFail.Fail { status, msg } => std.text.join([status, "|", msg], "") }
+    assert e2 == "400 Bad Request|project id must be 6 to 40 letters a-z and digits"
+}
+
+test "chats projects round trip, store segments (oracle, partial)" {
+    let store = chats_store_new()
+    let root = "/root"
+    let r1 = chats_answer(mut store, root, "POST", "/api/project", std.bytes.of_str(chats_json_text(chats_test_project("proj0001", 1, ""))), .Unresolved, .Done)
+    assert r1.0 == "200 OK"
+    let r2 = chats_answer(mut store, root, "POST", "/api/project", std.bytes.of_str(chats_json_text(chats_test_project("proj0002", 2, ""))), .Unresolved, .Done)
+    assert r2.0 == "200 OK"
+    let got = chats_answer(mut store, root, "GET", "/api/projects", [], .Unresolved, .Done)
+    let ps = chat_json_get(got.1.clone(), "projects")
+    if ps is .Arr(items) {
+        assert items.len() == 2
+        assert chats_json_text(chat_json_get(items[0].clone(), "id")) == "\"proj0002\""
+        assert chats_json_text(chat_json_get(items[1].clone(), "id")) == "\"proj0001\""
+        assert chats_json_text(chat_json_get(items[1].clone(), "system")) == "\"Be brief.\""
+    } else { assert false }
+    // A non-string folder and a bad id are refused before
+    // any folder resolution (the oracle's is_err cases).
+    let e1 = try { chats_project_write(mut store, root, chats_test_json("{\"id\": \"proj0003\", \"folder\": 5}"), .Unresolved)?; "" } catch { ChatsFail.Fail { status, msg } => msg }
+    assert e1 == "folder must be a path"
+    let e2 = try { chats_project_write(mut store, root, chats_test_json("{\"id\": \"BAD\", \"folder\": \"\"}"), .Unresolved)?; "" } catch { ChatsFail.Fail { status, msg } => status }
+    assert e2 == "400 Bad Request"
+    // A supplied refusal from project_folder propagates.
+    let e3 = try { chats_project_write(mut store, root, chats_test_project("proj0003", 3, "/some/folder"), .Refused("400 Bad Request", "no such folder"))?; "" } catch { ChatsFail.Fail { status, msg } => msg }
+    assert e3 == "no such folder"
+    // A supplied resolution is kept as the folder.
+    chats_project_write(mut store, root, chats_test_project("proj0003", 3, "/some/folder/../folder"), .Resolved("/some/folder"))?
+    assert chats_json_text(chat_json_get(chats_read(store.clone(), root, "projects", "proj0003")?, "folder")) == "\"/some/folder\""
+    // Deleting a project unlinks its chats; they stay.
+    chats_write(mut store, root, "chats", chats_test_json("{\"id\": \"chat0001\", \"title\": \"c\", \"at\": 1, \"project\": \"proj0001\"}"))?
+    chats_write(mut store, root, "chats", chats_test_json("{\"id\": \"chat0002\", \"title\": \"d\", \"at\": 2, \"project\": \"proj0002\"}"))?
+    let del = chats_answer(mut store, root, "POST", "/api/project/delete", std.bytes.of_str("{\"id\": \"proj0001\"}"), .Unresolved, .Done)
+    assert del.0 == "200 OK"
+    let c1 = chats_read(store.clone(), root, "chats", "chat0001")?
+    assert chat_json_get(c1.clone(), "project") is .Null
+    assert chats_json_text(c1.clone()) == chats_json_text(chats_test_json("{\"id\": \"chat0001\", \"title\": \"c\", \"at\": 1}"))
+    assert chats_json_text(chat_json_get(chats_read(store.clone(), root, "chats", "chat0002")?, "project")) == "\"proj0002\""
+    assert chats_projects(store.clone()).len() == 2
+    // The workspace outcome: another io error is a 500.
+    let e4 = try { chats_project_delete(mut store, root, "proj0002", .Other("disk gone"))?; "" } catch { ChatsFail.Fail { status, msg } => std.text.join([status, "|", msg], "") }
+    assert e4 == "500 Internal Server Error|disk gone"
+}
+
+test "chats tmp names and route table" {
+    assert chats_tmp_name("/r/chats/chat0001.json", 4242, 0) == "/r/chats/chat0001.4242.0.tmp"
+    assert chats_tmp_name("/r/chats/chat0001.json", 4242, 7) == "/r/chats/chat0001.4242.7.tmp"
+    assert chats_tmp_name("/r/chats/chat0001.json", 4242, 0) != chats_tmp_name("/r/chats/chat0001.json", 4242, 1)
+    assert chats_file("/r", "chats", "chat0001")? == "/r/chats/chat0001.json"
+    assert chats_file("/r/", "projects", "proj0001")? == "/r/projects/proj0001.json"
+    assert chats_route("GET", "/api/chats") && chats_route("GET", "/api/chat") && chats_route("GET", "/api/projects")
+    assert chats_route("POST", "/api/chat") && chats_route("POST", "/api/chat/delete") && chats_route("POST", "/api/project") && chats_route("POST", "/api/project/delete")
+    assert !chats_route("GET", "/api/chat/delete") && !chats_route("DELETE", "/api/chat") && !chats_route("POST", "/api/chats")
+}
+
+test "chats all skip rules and answer error shapes" {
+    let store = chats_store_new()
+    let root = "/root"
+    store.chats.push(chats_entry("chat0001.json", true, .Some("{\"id\": \"ignored\", \"title\": \"A\", \"at\": 5}")))
+    store.chats.push(chats_entry("chat0002.json", true, .Some("[1, 2]")))
+    store.chats.push(chats_entry("chat0003.json", true, .Some("not json")))
+    store.chats.push(chats_entry("chat0004.json", true, .None))
+    store.chats.push(chats_entry("chat0005.json", false, .Some("{\"title\": \"dir\", \"at\": 9}")))
+    store.chats.push(chats_entry("BAD.json", true, .Some("{\"title\": \"bad id\", \"at\": 9}")))
+    store.chats.push(chats_entry("chat0006.txt", true, .Some("{\"title\": \"txt\", \"at\": 9}")))
+    store.chats.push(chats_entry("chat0007.json", true, .Some("{\"title\": \"B\", \"at\": 3}")))
+    let all = chats_all(store.clone(), "chats", .None)
+    assert all.len() == 2
+    assert chats_json_text(chat_json_get(all[0].clone(), "id")) == "\"chat0001\""
+    assert chats_json_text(chat_json_get(all[0].clone(), "title")) == "\"A\""
+    assert chats_json_text(chat_json_get(all[1].clone(), "id")) == "\"chat0007\""
+    // The inserted id is the file name's; read returns the
+    // file's own value untouched.
+    assert chats_json_text(chats_read(store.clone(), root, "chats", "chat0001")?) == "{\"at\":5,\"id\":\"ignored\",\"title\":\"A\"}"
+    let e1 = try { chats_read(store.clone(), root, "chats", "chat0003")?; "" } catch { ChatsFail.Fail { status, msg } => status }
+    assert e1 == "500 Internal Server Error"
+    let no = chats_answer(mut store, root, "GET", "/api/nope", [], .Unresolved, .Done)
+    assert no.0 == "404 Not Found"
+    assert chats_json_text(no.1.clone()) == "{\"error\":{\"message\":\"no such route\",\"type\":\"invalid_request_error\"}}"
+    // An unparseable body is Null (unwrap_or_default), so
+    // the write is refused as not-an-object.
+    let bad = chats_answer(mut store, root, "POST", "/api/chat", std.bytes.of_str("{\"id\": \"chat0009\""), .Unresolved, .Done)
+    assert bad.0 == "400 Bad Request"
+    assert chats_json_text(chat_json_get(chat_json_get(bad.1.clone(), "error"), "message")) == "\"must be an object\""
+    let perr = chats_answer(mut store, root, "GET", "/api/chat?id=chat0003", [], .Unresolved, .Done)
+    assert perr.0 == "500 Internal Server Error"
+    assert chats_json_text(chat_json_get(chat_json_get(perr.1.clone(), "error"), "type")) == "\"server_error\""
+}
