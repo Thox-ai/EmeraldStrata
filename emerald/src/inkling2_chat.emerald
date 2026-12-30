@@ -1,0 +1,726 @@
+// EmeraldStrata — emerald/src/inkling2_chat.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/inkling2/chat.rs (828 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 13): the module's pure surface is ported —
+//   - the block-token constants, read from the oracle source;
+//   - parse_effort COMPLETE (the effort names, the numeric
+//     range [0.0, 0.99], the think=false shortcut, the default
+//     0.9/0, and the oracle's two error strings);
+//   - the chat template COMPLETE: render / render_with_effort
+//     / render_user_or_tool over InkMsg values, including the
+//     tool_declare spec block, the effort line's placement
+//     before the first non-system message, assistant reasoning
+//     and call blocks, the tool role's called-name prefix, and
+//     the image-mark splitting (IMAGE_MARK is U+FFFC, read
+//     from src/chat.rs);
+//   - parse_call over the body's own text (see the declared
+//     difference below);
+//   - the prefix-reuse policy of serve COMPLETE:
+//     pick_prefix_reuse (live, then the longest checkpoint,
+//     always leaving one token to prefill), the Exact case's
+//     equality half, discard_overwritten_marks, the image
+//     `same` predicate over supplied image-start indices, and
+//     the quarter-checkpoint cuts of the Reset path;
+//   - request_sampler's field application and seed resolution
+//     (the oracle test's deterministic cases; the clock seed
+//     is the ops port's declared NotPorted gap), and
+//     build_model's spec_draft_max decision;
+//   - decode_with's two pure predicates: the pure-greedy
+//     sampler check and the block-mark classification.
+//
+// Declared differences (honest, not silent):
+//   - JSON enters as text. compact() (the template's
+//     tojson(sort_keys=true, separators=(",", ":"))) is NOT
+//     PORTED: Blood 0.0.26's std as used here has no JSON
+//     parser. InkToolSpec's fields and InkCall's args are the
+//     compact canonical JSON text the caller supplies (what
+//     compact would emit); the rendering over them is exact.
+//     The call name is emitted through ink_json_str, a JSON
+//     string encoder for the name, which is what
+//     compact(Json::Str(name)) produces.
+//   - parse_call returns the args as the body's own args text,
+//     trimmed; the oracle re-emits them through serde
+//     (canonical sorted compact). The two agree when the body
+//     is already canonical, as the server's own bodies are.
+//     \u escapes in names decode single code points;
+//     surrogate pairs are not combined (declared).
+//   - parse_effort's numeric parser is a hand-rolled decimal
+//     parser (mantissa-and-divide, the deepseek_mat pattern);
+//     exponent spellings ("1e-1") and inf/NaN spellings, which
+//     Rust's f32 parse accepts, are rejected as unknown here
+//     (declared narrowing).
+//   - Sampler has no `limit` field in this rewrite (the
+//     grammar Constraint is NOT PORTED in the ops port), so
+//     request_sampler's grammar step and decode_with's
+//     limit.is_none() condition have no counterpart; the
+//     pure-greedy check covers the five ported fields.
+//
+// NOT PORTED (declared, IO / server / model runtime):
+//   - gpu_defaults (env writes + the deepseek gpu_defaults),
+//     generate* / chat* (stdin, terminal, the model forward),
+//     serve's body (HTTP/SSE, vision encoding, checkpoint
+//     save/restore on the model, the Done/timings assembly),
+//     prompt_seq's tokenizer-bound expansion (its image-count
+//     validations ride on the tokenizer port's declared BPE
+//     boundary), and decode_with's loop over the model (its
+//     pure predicates are ported above).
+
+namespace emeraldstrata
+
+pub const INK_USER: str = "<|message_user|>"
+pub const INK_MODEL: str = "<|message_model|>"
+pub const INK_SYSTEM: str = "<|message_system|>"
+pub const INK_TOOL: str = "<|message_tool|>"
+pub const INK_TEXT: str = "<|content_text|>"
+pub const INK_IMAGE: str = "<|content_image|>"
+pub const INK_IMAGE_PAD: str = "<|unused_200054|>"
+pub const INK_THINKING: str = "<|content_thinking|>"
+pub const INK_INVOKE: str = "<|content_invoke_tool_json|>"
+pub const INK_END: str = "<|end_message|>"
+pub const INK_DONE: str = "<|content_model_end_sampling|>"
+// crate::chat::IMAGE_MARK (U+FFFC), written as the literal char.
+pub const INK_IMAGE_MARK: str = "￼"
+
+// One chat message in the template's terms (crate::chat::Msg
+// reduced to what render reads). images carries one entry per
+// image (render reads only its length).
+@derive(Show)
+pub struct InkCall {
+    pub name: str,
+    // The call's arguments as compact canonical JSON text
+    // (see the header on compact()).
+    pub args: str,
+}
+
+@derive(Show)
+pub struct InkMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<InkCall>,
+    pub images: Vec<str>,
+}
+
+pub fn ink_msg_new(role: str, content: str) -> InkMsg {
+    InkMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new(), images: Vec.new() }
+}
+
+// One tool's function fields as compact canonical JSON text
+// ("null" for an absent field, as compact of a missing key
+// emits).
+@derive(Show)
+pub struct InkToolSpec {
+    pub description: str,
+    pub name: str,
+    pub parameters: str,
+}
+
+// A JSON string literal for `s` (compact(Json::Str(s))).
+priv fn ink_json_char(ch: u32) -> str {
+    if ch == 34 { return "\\\"" }
+    if ch == 92 { return "\\\\" }
+    if ch == 10 { return "\\n" }
+    if ch == 13 { return "\\r" }
+    if ch == 9 { return "\\t" }
+    if ch < 32 {
+        let hex = "0123456789abcdef"
+        let hb: Vec<u8> = Vec.new()
+        for c in hex.chars() { hb.push(c.to_u8()) }
+        let lo: Vec<u8> = Vec.new()
+        lo.push(92)
+        lo.push(117)
+        lo.push(48)
+        lo.push(48)
+        lo.push(hb[(ch >> 4).to_u64()])
+        lo.push(hb[(ch & 15).to_u64()])
+        return std.text.from_utf8_lossy(lo)
+    }
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push_bytes(utf8_encode(ch))
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn ink_json_str(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("\"")
+    for ch in s.chars() { parts.push(ink_json_char(ch)) }
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+priv fn ink_f32_parse(s: str) -> Option<f32> {
+    let t = std.text.trim(s)
+    let neg = false
+    let mant = 0u64
+    let frac = 0u64
+    let seen_digit = false
+    let seen_dot = false
+    for ch in t.chars() {
+        if ch == 45 && mant == 0 && !seen_digit && !seen_dot && !neg { neg = true }
+        else { if ch == 46 && !seen_dot { seen_dot = true }
+        else { if ch >= 48 && ch <= 57 {
+            seen_digit = true
+            mant = mant * 10 + (ch - 48).to_u64()
+            if seen_dot { frac = frac + 1 }
+        } else { return .None } } }
+    }
+    if !seen_digit { return .None }
+    let div = std.f32.pow(10.0, frac.to_f32())
+    .Some(if neg { -(mant.to_f32() / div) } else { mant.to_f32() / div })
+}
+
+// Map an effort level string or float and an optional think
+// boolean to the template's effort string.
+pub fn ink_parse_effort(effort: Option<str>, think: Option<bool>, default_think: bool) -> str fails { InkError } {
+    if think == .Some(false) && effort is .None { return "0" }
+    let raw = if effort is .Some(e) { std.text.trim(e) } else { "" }
+    if raw.is_empty() {
+        let on = if think is .Some(b) { b } else { default_think }
+        return if on { "0.9" } else { "0" }
+    }
+    let num = if raw == "none" { 0.0 }
+        else { if raw == "minimal" { 0.1 }
+        else { if raw == "low" { 0.2 }
+        else { if raw == "medium" { 0.7 }
+        else { if raw == "high" { 0.9 }
+        else { if raw == "xhigh" || raw == "max" { 0.99 }
+        else { if ink_f32_parse(raw) is .Some(n) { n } else {
+            let parts: Vec<str> = Vec.new()
+            parts.push("Unknown reasoning_effort: ")
+            parts.push(raw.clone())
+            fail .Msg { msg: std.text.join(parts, "") }
+        } } } } } } }
+    if num != num || num < 0.0 || num > 0.99 { fail .Msg { msg: "reasoning_effort must be in [0.0, 0.99]" } }
+    if num == 0.0 { "0" } else { std.text.show(num) }
+}
+
+// render with the effort line from `think` (0.9 or 0).
+pub fn ink_render(msgs: [InkMsg], tools: [InkToolSpec], think: bool) -> str {
+    ink_render_with_effort(msgs, tools, if think { "0.9" } else { "0" })
+}
+
+priv fn ink_block(mut parts: Vec<str>, a: str, b: str, c: str) {
+    let inner: Vec<str> = Vec.new()
+    inner.push(a.clone())
+    inner.push(b.clone())
+    inner.push(c.clone())
+    parts.push(std.text.join(inner, ""))
+}
+
+// Render a user or tool message, splitting any image marks
+// into image blocks per the template.
+priv fn ink_render_user_or_tool(mut parts: Vec<str>, rtok: str, content: str, n_images: u64) {
+    if content.contains(INK_IMAGE_MARK) {
+        let split: Vec<str> = std.text.split(content, INK_IMAGE_MARK)
+        for i in 0..split.len() {
+            if i > 0 { ink_block(mut parts, rtok, INK_IMAGE, std.text.join([INK_IMAGE_PAD, INK_END], "")) }
+            if !split[i].is_empty() || (split.len() == 1 && n_images == 0) {
+                ink_block(mut parts, rtok, INK_TEXT, std.text.join([split[i].clone(), INK_END], ""))
+            }
+        }
+    } else {
+        for _ in 0..n_images { ink_block(mut parts, rtok, INK_IMAGE, std.text.join([INK_IMAGE_PAD, INK_END], "")) }
+        if !content.is_empty() || n_images == 0 {
+            ink_block(mut parts, rtok, INK_TEXT, std.text.join([content.clone(), INK_END], ""))
+        }
+    }
+}
+
+// The GGUF's chat template with an explicit effort string.
+pub fn ink_render_with_effort(msgs: [InkMsg], tools: [InkToolSpec], effort_level: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    if !tools.is_empty() {
+        let specs: Vec<str> = Vec.new()
+        for t in tools {
+            let inner: Vec<str> = Vec.new()
+            inner.push("{\"description\":")
+            inner.push(t.description.clone())
+            inner.push(",\"name\":")
+            inner.push(t.name.clone())
+            inner.push(",\"parameters\":")
+            inner.push(t.parameters.clone())
+            inner.push(",\"type\":\"function\"}")
+            specs.push(std.text.join(inner, ""))
+        }
+        let head: Vec<str> = Vec.new()
+        head.push(INK_SYSTEM.clone())
+        head.push("tool_declare<|content_xml|>[")
+        head.push(std.text.join(specs, ","))
+        head.push("]")
+        head.push(INK_END.clone())
+        parts.push(std.text.join(head, ""))
+    }
+    let effort: Vec<str> = Vec.new()
+    effort.push(INK_SYSTEM.clone())
+    effort.push(INK_TEXT.clone())
+    effort.push("Thinking effort level: ")
+    effort.push(effort_level.clone())
+    effort.push(INK_END.clone())
+    let effort_str = std.text.join(effort, "")
+    let effort_done = false
+    let called: Vec<str> = Vec.new()
+    let called_idx = 0u64
+    for m in msgs {
+        if !effort_done && m.role != "system" {
+            parts.push(effort_str.clone())
+            effort_done = true
+        }
+        if m.role == "assistant" {
+            let reasoning = if m.reasoning is .Some(r) { if r.is_empty() { "" } else { r } } else { "" }
+            let has_r = !reasoning.is_empty()
+            if has_r { ink_block(mut parts, INK_MODEL, INK_THINKING, std.text.join([reasoning.clone(), INK_END], "")) }
+            if !m.content.is_empty() || (m.calls.is_empty() && !has_r) {
+                ink_block(mut parts, INK_MODEL, INK_TEXT, std.text.join([m.content.clone(), INK_END], ""))
+            }
+            for c in m.calls {
+                let inner: Vec<str> = Vec.new()
+                inner.push(INK_MODEL.clone())
+                inner.push(c.name.clone())
+                inner.push(INK_INVOKE.clone())
+                inner.push("{\"name\":")
+                inner.push(ink_json_str(c.name.clone()))
+                inner.push(",\"args\":")
+                inner.push(c.args.clone())
+                inner.push("}")
+                inner.push(INK_END.clone())
+                parts.push(std.text.join(inner, ""))
+            }
+            parts.push(INK_DONE.clone())
+            called = Vec.new()
+            for c in m.calls { called.push(c.name.clone()) }
+            called_idx = 0
+        } else { if m.role == "tool" {
+            let nm = if called_idx < called.len() { called[called_idx] } else { "" }
+            called_idx = called_idx + 1
+            let prefix: Vec<str> = Vec.new()
+            prefix.push(INK_TOOL.clone())
+            prefix.push(nm.clone())
+            ink_render_user_or_tool(mut parts, std.text.join(prefix, ""), m.content.clone(), m.images.len())
+        } else { if m.role == "system" {
+            ink_block(mut parts, INK_SYSTEM, INK_TEXT, std.text.join([m.content.clone(), INK_END], ""))
+        } else {
+            ink_render_user_or_tool(mut parts, INK_USER, m.content.clone(), m.images.len())
+        } } }
+    }
+    if !effort_done { parts.push(effort_str.clone()) }
+    std.text.join(parts, "")
+}
+
+// parse_call's helpers over code points.
+priv fn ink_cp(c: u32) -> u32 { c }
+
+priv fn ink_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for ch in s.chars() { out.push(ink_cp(ch)) }
+    out
+}
+
+priv fn ink_cps_str(cps: [u32], from: u64, to: u64) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    for i in from..to { bytes.push_bytes(utf8_encode(cps[i])) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn ink_find_key(cps: [u32], key: str, from: u64) -> Option<u64> {
+    let kc = ink_cps(key)
+    let n = cps.len()
+    let i = from
+    while i + kc.len() + 2 <= n {
+        if cps[i] == 34 {
+            let ok = true
+            for j in 0..kc.len() { if cps[i + 1 + j] != kc[j] { ok = false } }
+            if ok && cps[i + 1 + kc.len()] == 34 { return .Some(i) }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn ink_skip_ws(cps: [u32], i0: u64) -> u64 {
+    let i = i0
+    while i < cps.len() && (cps[i] == 32 || cps[i] == 9 || cps[i] == 10 || cps[i] == 13) { i = i + 1 }
+    i
+}
+
+// A JSON string at cps[i] (a quote): (value, index past the
+// closing quote), or .None when malformed.
+priv fn ink_json_string_at(cps: [u32], i0: u64) -> Option<(str, u64)> {
+    if i0 >= cps.len() || cps[i0] != 34 { return .None }
+    let bytes: Vec<u8> = Vec.new()
+    let i = i0 + 1
+    while i < cps.len() {
+        let c = cps[i]
+        if c == 34 { return .Some((std.text.from_utf8_lossy(bytes), i + 1)) }
+        if c == 92 {
+            if i + 1 >= cps.len() { return .None }
+            let e = cps[i + 1]
+            let adv = 0u64
+            if e == 110 { bytes.push(10); adv = 2 }
+            if e == 116 { bytes.push(9); adv = 2 }
+            if e == 114 { bytes.push(13); adv = 2 }
+            if e == 98 { bytes.push(8); adv = 2 }
+            if e == 102 { bytes.push(12); adv = 2 }
+            if e == 117 {
+                if i + 5 >= cps.len() { return .None }
+                let v = 0u32
+                for j in 0..4 {
+                    let h = cps[i + 2 + j]
+                    let d = if h >= 48 && h <= 57 { h - 48 } else { if h >= 97 && h <= 102 { h - 87 } else { if h >= 65 && h <= 70 { h - 55 } else { return .None } } }
+                    v = v * 16 + d
+                }
+                bytes.push_bytes(utf8_encode(v))
+                adv = 6
+            }
+            if adv == 0 { bytes.push(e.to_u8()); adv = 2 }
+            i = i + adv
+        } else {
+            bytes.push_bytes(utf8_encode(c))
+            i = i + 1
+        }
+    }
+    .None
+}
+
+// Name and JSON arguments of a call block body. The args are
+// the body's own args text, trimmed (see the header).
+pub fn ink_parse_call(body: str) -> Option<(str, str)> {
+    let cps = ink_cps(std.text.trim(body))
+    let nk = ink_find_key(cps.clone(), "name", 0) ?? return .None
+    let i = ink_skip_ws(cps.clone(), nk + 6)
+    if i >= cps.len() || cps[i] != 58 { return .None }
+    let (name, after) = ink_json_string_at(cps.clone(), ink_skip_ws(cps.clone(), i + 1)) ?? return .None
+    let ak_opt = ink_find_key(cps.clone(), "args", after)
+    if ak_opt is .None { return .Some((name, "{}")) }
+    let ak = if ak_opt is .Some(a) { a } else { 0 }
+    let j = ink_skip_ws(cps.clone(), ak + 6)
+    if j >= cps.len() || cps[j] != 58 { return .Some((name, "{}")) }
+    let start = ink_skip_ws(cps.clone(), j + 1)
+    if start >= cps.len() { return .Some((name, "{}")) }
+    let first = cps[start]
+    if first == 123 || first == 91 {
+        let depth = 0u64
+        let in_str = false
+        let esc = false
+        let k = start
+        while k < cps.len() {
+            let c = cps[k]
+            if in_str {
+                if esc { esc = false } else { if c == 92 { esc = true } else { if c == 34 { in_str = false } } }
+            } else {
+                if c == 34 { in_str = true }
+                else { if c == 123 || c == 91 { depth = depth + 1 }
+                else { if c == 125 || c == 93 {
+                    depth = depth - 1
+                    if depth == 0 { return .Some((name, ink_cps_str(cps.clone(), start, k + 1))) }
+                } } }
+            }
+            k = k + 1
+        }
+        return .None
+    }
+    let k = start
+    while k < cps.len() && cps[k] != 44 && cps[k] != 125 { k = k + 1 }
+    .Some((name, ink_cps_str(cps.clone(), start, k)))
+}
+
+// Prefix reuse: what a piece of the prompt can be served from.
+pub enum InkPrefixChoice {
+    Exact,
+    Live,
+    Checkpoint,
+    Reset,
+}
+
+// Pick the most tokens of `ids` servable from an exact saved
+// state: the live sequence when it is a literal prefix, else
+// the longest checkpoint whose toks are a literal prefix.
+// Always leaves at least one token to prefill. Candidates are
+// (id, toks); returns (choice, keep, candidate id).
+priv fn ink_is_prefix(ids: [u32], prefix: [u32]) -> bool {
+    if prefix.len() > ids.len() { return false }
+    for i in 0..prefix.len() { if ids[i] != prefix[i] { return false } }
+    true
+}
+
+pub fn ink_pick_prefix_reuse(ids: [u32], live: [u32], cands: [(u64, [u32])]) -> (InkPrefixChoice, u64, u64) {
+    if !live.is_empty() && live.len() < ids.len() && ink_is_prefix(ids, live) {
+        return (.Live, live.len(), 0)
+    }
+    let found = false
+    let best_id = 0u64
+    let best_len = 0u64
+    for c in cands {
+        let t = c.1
+        if !t.is_empty() && t.len() < ids.len() && ink_is_prefix(ids, t) {
+            if !found || t.len() > best_len || (t.len() == best_len && c.0 > best_id) {
+                found = true
+                best_id = c.0
+                best_len = t.len()
+            }
+        }
+    }
+    if found { (.Checkpoint, best_len, best_id) } else { (.Reset, 0, 0) }
+}
+
+// The Exact case of serve: a saved checkpoint whose toks are
+// the whole prompt (and whose images match — the caller's
+// `same` check) needs no prefill.
+pub fn ink_prefix_exact(ck_toks: [u32], ids: [u32]) -> bool {
+    ck_toks == ids
+}
+
+// Drop the marks past `keep` (a device checkpoint's rows past
+// the restored prefix are overwritten by the new suffix).
+pub fn ink_discard_overwritten_marks(lens: [u64], keep: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for l in lens { if l <= keep { out.push(l) } }
+    out
+}
+
+// The image-start indices of a prompt sequence: positions
+// whose token carries image features and whose predecessor
+// does not (or that start the sequence). has_feats is the
+// per-token flag (seq[i].1.is_some() in the oracle).
+pub fn ink_image_starts(has_feats: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..has_feats.len() {
+        if has_feats[i] && (i == 0 || !has_feats[i - 1]) { out.push(i) }
+    }
+    out
+}
+
+// serve's `same`: the images that start before k are the
+// cached ones, in order.
+pub fn ink_images_same(starts: [u64], k: u64, cached: [u64], hashes: [u64]) -> bool {
+    let n = 0u64
+    for s in starts { if s < k { n = n + 1 } }
+    if cached.len() < n { return false }
+    for i in 0..n { if cached[i] != hashes[i] { return false } }
+    true
+}
+
+// The Reset path's quarter checkpoints: cuts at n/4, n/2 and
+// 3n/4, deduped, strictly inside the prompt.
+pub fn ink_quarter_cuts(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for c in [n / 4, n / 2, 3 * n / 4] {
+        if c > 0 && c < n && !out.contains(c) { out.push(c) }
+    }
+    out
+}
+
+// build_model's draft length: an explicit ngram draft_max
+// (not the default 16) wins; else 2 with a DSpark drafter,
+// else 3.
+pub fn ink_spec_draft_max(ngram_draft_max: u64, has_dspark: bool) -> u64 {
+    if ngram_draft_max != 16 { ngram_draft_max } else { if has_dspark { 2 } else { 3 } }
+}
+
+// The request's sampling fields, as Options (serve's
+// ChatRequest reduced to what request_sampler reads; seed is
+// the request's own seed field).
+@derive(Show)
+pub struct InkSamplerFields {
+    pub temperature: Option<f32>,
+    pub top_k: Option<u64>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub penalty_last_n: Option<i64>,
+    pub dry_multiplier: Option<f32>,
+    pub dry_base: Option<f32>,
+    pub dry_allowed_length: Option<u64>,
+    pub seed: Option<u64>,
+}
+
+pub fn ink_sampler_fields_none() -> InkSamplerFields {
+    InkSamplerFields {
+        temperature: .None, top_k: .None, top_p: .None, min_p: .None,
+        presence_penalty: .None, frequency_penalty: .None, repeat_penalty: .None,
+        penalty_last_n: .None, dry_multiplier: .None, dry_base: .None,
+        dry_allowed_length: .None, seed: .None,
+    }
+}
+
+// request_sampler: apply the request's fields to a copy of
+// the server's sampler and resolve the seed (the request's,
+// else the server's; the clock fallback is the ops port's
+// declared NotPorted gap, surfaced here as OpsError). The
+// grammar limit step is NOT PORTED (see the header).
+pub fn ink_request_sampler(base: Sampler, q: InkSamplerFields, server_seed: Option<u64>) -> Sampler fails { OpsError } {
+    let s = base.clone()
+    if q.temperature is .Some(t) { s.temp = t }
+    if q.top_k is .Some(k) { s.top_k = k }
+    if q.top_p is .Some(p) { s.top_p = p }
+    if q.min_p is .Some(p) { s.min_p = p }
+    if q.presence_penalty is .Some(p) { s.presence = p }
+    if q.frequency_penalty is .Some(f) { s.frequency = f }
+    if q.repeat_penalty is .Some(r) { s.repeat = r }
+    if q.penalty_last_n is .Some(n) { s.last_n = n.to_i32() }
+    if q.dry_multiplier is .Some(d) { s.dry_mult = d }
+    if q.dry_base is .Some(d) { s.dry_base = d }
+    if q.dry_allowed_length is .Some(d) { s.dry_allowed = d }
+    let seed_in: Option<u64> = if q.seed is .Some(v) { .Some(v) } else { server_seed }
+    s.rng = seed(seed_in)?
+    s
+}
+
+// decode_with's pure-greedy check over the ported fields
+// (the oracle also requires limit.is_none(); the port's
+// Sampler has no limit — see the header).
+pub fn ink_pure_greedy(s: Sampler) -> bool {
+    s.temp <= 0.0 && s.repeat == 1.0 && s.presence == 0.0 && s.frequency == 0.0 && s.dry_mult <= 0.0
+}
+
+// decode_with's block marks: what a token opens.
+pub enum InkMark {
+    // <|message_model|>: inside a block header.
+    Header,
+    // <|end_message|>: back to text.
+    ToText,
+    ToThink,
+    ToCall,
+    // Not a mark: body of the current part.
+    Body,
+}
+
+pub fn ink_decode_mark(next: u32, model: Option<u32>, end: Option<u32>, text: Option<u32>, thinking: Option<u32>, invoke: Option<u32>) -> InkMark {
+    if model is .Some(m) && m == next { return .Header }
+    if end is .Some(m) && m == next { return .ToText }
+    if text is .Some(m) && m == next { return .ToText }
+    if thinking is .Some(m) && m == next { return .ToThink }
+    if invoke is .Some(m) && m == next { return .ToCall }
+    .Body
+}
+
+test "ink template and calls" {
+    // The oracle's own test, case for case.
+    let sys = ink_msg_new("system", "be brief")
+    let usr = ink_msg_new("user", "hi")
+    assert ink_render([sys, usr.clone()], [], true) == "<|message_system|><|content_text|>be brief<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+    let tool = InkToolSpec { description: "\"weather\"", name: "\"get\"", parameters: "{\"properties\":{},\"type\":\"object\"}" }
+    let call = InkMsg { role: "assistant", content: "", reasoning: .Some("plan"), calls: [InkCall { name: "get", args: "{\"city\":\"Kyiv\",\"n\":3}" }], images: Vec.new() }
+    let toolmsg = ink_msg_new("tool", "sun")
+    assert ink_render([usr, call, toolmsg], [tool], false) == "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"weather\",\"name\":\"get\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_thinking|>plan<|end_message|><|message_model|>get<|content_invoke_tool_json|>{\"name\":\"get\",\"args\":{\"city\":\"Kyiv\",\"n\":3}}<|end_message|><|content_model_end_sampling|><|message_tool|>get<|content_text|>sun<|end_message|>"
+    if ink_parse_call("{\"name\":\"get\",\"args\":{\"city\":\"Kyiv\",\"n\":3}}") is .Some(pc) {
+        assert pc.0 == "get" && pc.1 == "{\"city\":\"Kyiv\",\"n\":3}"
+    } else { assert false }
+    if ink_parse_call("{\"name\":\"get\"}") is .Some(pc2) {
+        assert pc2.0 == "get" && pc2.1 == "{}"
+    } else { assert false }
+    assert ink_parse_call("not json") is .None
+    assert ink_parse_effort(.Some("none"), .None, true)? == "0"
+    assert ink_parse_effort(.Some("minimal"), .None, true)? == "0.1"
+    assert ink_parse_effort(.Some("low"), .None, true)? == "0.2"
+    assert ink_parse_effort(.Some("medium"), .None, true)? == "0.7"
+    assert ink_parse_effort(.Some("high"), .None, true)? == "0.9"
+    assert ink_parse_effort(.Some("xhigh"), .None, true)? == "0.99"
+    assert ink_parse_effort(.Some("max"), .None, true)? == "0.99"
+    assert ink_parse_effort(.Some("0.45"), .None, true)? == "0.45"
+    assert ink_parse_effort(.Some("0"), .None, true)? == "0"
+    assert ink_parse_effort(.None, .None, true)? == "0.9"
+    assert ink_parse_effort(.None, .Some(false), true)? == "0"
+    let bad1 = try { ink_parse_effort(.Some("1.0"), .None, true)?; false } catch { _ => true }
+    assert bad1
+    let bad2 = try { ink_parse_effort(.Some("-0.1"), .None, true)?; false } catch { _ => true }
+    assert bad2
+    let bad3 = try { ink_parse_effort(.Some("turbo"), .None, true)?; false } catch { _ => true }
+    assert bad3
+    assert ink_render_with_effort([ink_msg_new("user", "hi")], [], "0.7") == "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+}
+
+test "ink render image marks split blocks" {
+    // A user content with an image mark: text, image, text.
+    let content: Vec<str> = Vec.new()
+    content.push("a")
+    content.push(INK_IMAGE_MARK.clone())
+    content.push("b")
+    let m = ink_msg_new("user", std.text.join(content, ""))
+    let got = ink_render([m], [], false)
+    assert got == "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>b<|end_message|>"
+    // An images list with no mark: image blocks first.
+    let m2 = InkMsg { role: "user", content: "hi", reasoning: .None, calls: Vec.new(), images: ["x"] }
+    let got2 = ink_render([m2], [], false)
+    assert got2 == "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+}
+
+test "ink prefix reuse picks live then matching checkpoint" {
+    // The oracle's own test, case for case.
+    let live: [u32] = [1, 2, 3, 4, 5, 6]
+    let ck_end: [u32] = [1, 2, 3, 4, 5, 9]
+    let ck_tail: [u32] = [1, 2, 3, 4]
+    let ids: [u32] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let (c1, k1, i1) = ink_pick_prefix_reuse(ids, live, [(10, ck_end), (20, ck_tail)])
+    assert c1 is .Live && k1 == 6 && i1 == 0
+    let ids2: [u32] = [1, 2, 3, 4, 5, 9, 77]
+    let (c2, k2, i2) = ink_pick_prefix_reuse(ids2, live, [(10, ck_end), (20, ck_tail)])
+    assert c2 is .Checkpoint && k2 == 6 && i2 == 10
+    let ids3: [u32] = [1, 2, 3, 4, 99, 88]
+    let (c3, k3, i3) = ink_pick_prefix_reuse(ids3, live, [(10, ck_end), (20, ck_tail)])
+    assert c3 is .Checkpoint && k3 == 4 && i3 == 20
+    let (c4, k4, _) = ink_pick_prefix_reuse(ck_end, live, [(10, ck_end)])
+    assert c4 is .Reset && k4 == 0
+    let (c5, _, _) = ink_pick_prefix_reuse(ids, [], [])
+    assert c5 is .Reset
+    let (c6, k6, i6) = ink_pick_prefix_reuse(ids3, [], [(10, ck_end), (20, ck_tail)])
+    assert c6 is .Checkpoint && k6 == 4 && i6 == 20
+    assert ink_prefix_exact(ck_end, ck_end) && !ink_prefix_exact(ck_end, ids)
+}
+
+test "ink prefix reuse after divergence drops overwritten marks" {
+    // The oracle's own test, case for case.
+    let a: [u32] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let marks: [(u64, [u32])] = [(0, [1, 2]), (1, [1, 2, 3, 4]), (2, [1, 2, 3, 4, 5, 6])]
+    let (_, keep, _) = ink_pick_prefix_reuse([1, 2, 3, 4, 9, 9, 9], a, marks)
+    assert keep == 4
+    let lens = ink_discard_overwritten_marks([2, 4, 6], keep)
+    assert lens == [2, 4]
+    let kept: [(u64, [u32])] = [(0, [1, 2]), (1, [1, 2, 3, 4])]
+    let (cc, kk, ii) = ink_pick_prefix_reuse(a, [1, 2, 3, 4, 9, 9, 9], kept)
+    assert cc is .Checkpoint && kk == 4 && ii == 1
+    assert ink_quarter_cuts(100) == [25, 50, 75]
+    assert ink_quarter_cuts(10) == [2, 5, 7]
+    assert ink_quarter_cuts(3) == [1, 2]
+    assert ink_image_starts([true, true, false, true]) == [0, 3]
+    assert ink_images_same([0, 3], 3, [7, 8], [7, 8, 9])
+    assert !ink_images_same([0, 3], 4, [7], [7, 8])
+    assert ink_spec_draft_max(16, true) == 2 && ink_spec_draft_max(16, false) == 3 && ink_spec_draft_max(5, true) == 5
+}
+
+test "ink request sampler seed resolution" {
+    // The deterministic cases of the oracle's own test: the
+    // request's seed wins, then the server's; seed 0 is a
+    // seed, not an absence. (The clock cases stay Rust-side:
+    // the ops port's seed(.None) is NotPorted, declared.)
+    let base = Sampler { rng: 99, ..sampler_greedy() }
+    let f1 = ink_sampler_fields_none()
+    assert ink_request_sampler(base, f1, .Some(29))?.rng == seed(.Some(29))?
+    let f2 = ink_sampler_fields_none()
+    f2.seed = .Some(17)
+    assert ink_request_sampler(base, f2, .Some(29))?.rng == seed(.Some(17))?
+    let f3 = ink_sampler_fields_none()
+    f3.seed = .Some(0)
+    assert ink_request_sampler(base, f3, .Some(29))?.rng == seed(.Some(0))?
+    let f4 = ink_sampler_fields_none()
+    f4.seed = .Some(29)
+    assert ink_request_sampler(base, f4, .None)?.rng == ink_request_sampler(base, ink_sampler_fields_none(), .Some(29))?.rng
+    // Field application.
+    let f5 = ink_sampler_fields_none()
+    f5.temperature = .Some(0.7)
+    f5.top_k = .Some(40)
+    f5.penalty_last_n = .Some(32)
+    f5.seed = .Some(3)
+    let s5 = ink_request_sampler(base, f5, .None)?
+    assert s5.temp == 0.7 && s5.top_k == 40 && s5.last_n == 32 && !ink_pure_greedy(s5)
+    assert ink_pure_greedy(sampler_greedy())
+    assert ink_decode_mark(7, .Some(7), .Some(8), .Some(9), .Some(10), .Some(11)) is .Header
+    assert ink_decode_mark(8, .Some(7), .Some(8), .Some(9), .Some(10), .Some(11)) is .ToText
+    assert ink_decode_mark(10, .Some(7), .Some(8), .Some(9), .Some(10), .Some(11)) is .ToThink
+    assert ink_decode_mark(42, .Some(7), .Some(8), .Some(9), .Some(10), .Some(11)) is .Body
+}
