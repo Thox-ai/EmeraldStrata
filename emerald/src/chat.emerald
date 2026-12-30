@@ -1,0 +1,3397 @@
+// EmeraldStrata — emerald/src/chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/chat.rs (1963 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 24): the shared chat/template module's
+// PURE SURFACE is ported COMPLETELY and canonically. This is
+// the canonical port of crate::chat: the Json value (order-
+// preserving objects; dump with ", " / ": " separators and
+// chat.rs num()'s %g floats; tool_args at full precision;
+// param's Python spellings), the hand-rolled JSON reader
+// (serde_json's grammar; a repeated key keeps its first
+// place and its last value, as the oracle's Deserialize
+// impl does), Msg/Call with Msg::from_json and tool_def,
+// the Template family (detect from the template source,
+// render for Xml / Json / MellumInstruct / Ds / Flint /
+// MiniCpm5 / Qwen4, with_effort, render_open and the
+// no-Jinja prompt paths), the reply parsers (parse_calls /
+// finished_calls / partial_calls over parse_after_think,
+// markup_calls, the XML call family with repair_json_schema,
+// the MiniCPM5 CDATA forms, Flint calls), the streaming
+// Hold and Think state machines, and the Jinja-support pure
+// pieces no_generation and strftime_now (over supplied
+// seconds). The family ports and serve.emerald carry local
+// copies of parts of this surface; docs/EMERALD_REWRITE_
+// SPEC.md maps them to the canonical items here. Those
+// files are NOT refactored in this phase.
+//
+// Declared differences, all forced by Blood 0.0.26 or by
+// the pure-surface boundary:
+//   - JSON is hand-rolled (no serde_json in std): a Num
+//     keeps its source text; dump's %g is derived from the
+//     shortest roundtrip digits (std.text.show), as in
+//     serve.emerald — Rust rounds the exact binary value,
+//     so an exact decimal tie in the last kept digit can
+//     differ. tool_args floats print via std.text.show,
+//     which matches serde/ryu spelling (probe-verified).
+//     A parse failure is a plain None (serde's position
+//     texts are not reproduced); serde's recursion limit
+//     is not modelled. "-0" is classified f64, following
+//     serde_json's storage rule.
+//   - Trims are ASCII; the oracle's str::trim family is
+//     Unicode. valid_tool_name's and xml_param_open's
+//     whitespace tests are ASCII for the same reason.
+//   - Rust's {:?} debug spelling of a string in the
+//     from_json error texts is rendered with JSON string
+//     escaping; the two differ only for control characters
+//     outside the common escapes.
+//   - anyhow errors are carried as ChatError.Msg with the
+//     oracle's exact message texts.
+//   - parse_after_think's closure parameter becomes a
+//     ChatParseJob tag: Blood closures cannot be passed as
+//     the oracle's impl FnMut. The driver logic is written
+//     once; the three oracle call sites dispatch by tag.
+//   - Hold and Think methods become free functions over
+//     an in-out mut state parameter (the serve.emerald
+//     pattern): chat_hold_push(mut h, piece) updates h
+//     and returns the text that is safe to send.
+//   - strftime_now takes the current time as a seconds
+//     parameter; the oracle reads the system clock (and
+//     formats UTC, per its own note).
+//
+// NOT PORTED (declared): the Jinja engine — the Jinja
+// type, Jinja::new / Jinja::render (minijinja has no Blood
+// counterpart), jinja_value / to_json / py / jinja_err
+// (minijinja::Value-bound). Template::prompt /
+// prompt_open / generation_prompt are ported in their
+// j = None form (chat_template_prompt and friends take no
+// Jinja argument); prompt_open's Jinja MARK path is not
+// ported with the engine. Template::detect, the source
+// handling, IS ported (chat_template_detect).
+
+namespace emeraldstrata
+
+pub enum ChatError {
+    Msg { msg: str },
+}
+
+// ---------------------------------------------------------------------------
+// Text and byte helpers. Trims are ASCII (declared in the
+// header); the oracle's are Unicode.
+// ---------------------------------------------------------------------------
+
+priv fn chat_is_ws(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+priv fn chat_slice(s: str, a: u64, b: u64) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    std.text.from_utf8_lossy(bytes[a..b])
+}
+
+priv fn chat_trim(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && chat_is_ws(b[lo]) { lo = lo + 1 }
+    while hi > lo && chat_is_ws(b[hi - 1]) { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn chat_trim_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let lo = 0u64
+    while lo < b.len() && chat_is_ws(b[lo]) { lo = lo + 1 }
+    std.text.from_utf8_lossy(b[lo..b.len()])
+}
+
+priv fn chat_trim_end(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let hi = b.len()
+    while hi > 0 && chat_is_ws(b[hi - 1]) { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[0..hi])
+}
+
+// trim_start_matches('\n') / trim_end_matches('\n') /
+// trim_matches('\n'): newline characters only.
+priv fn chat_trim_nl_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let lo = 0u64
+    while lo < b.len() && b[lo] == 10 { lo = lo + 1 }
+    std.text.from_utf8_lossy(b[lo..b.len()])
+}
+
+priv fn chat_trim_nl_end(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let hi = b.len()
+    while hi > 0 && b[hi - 1] == 10 { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[0..hi])
+}
+
+priv fn chat_trim_nl(s: str) -> str {
+    chat_trim_nl_end(chat_trim_nl_start(s.clone()))
+}
+
+// First byte index of pat in s at or after from.
+priv fn chat_find_from(s: str, pat: str, from: u64) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    let pb = std.bytes.of_str(pat.clone())
+    if pb.is_empty() { return .Some(from) }
+    let i = from
+    while i + pb.len() <= b.len() {
+        let hit = true
+        let j = 0u64
+        while j < pb.len() {
+            if b[i + j] != pb[j] { hit = false; break }
+            j = j + 1
+        }
+        if hit { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn chat_find(s: str, pat: str) -> Option<u64> {
+    chat_find_from(s.clone(), pat.clone(), 0)
+}
+
+priv fn chat_rfind(s: str, pat: str) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    let pb = std.bytes.of_str(pat.clone())
+    if pb.is_empty() { return .Some(b.len()) }
+    if pb.len() > b.len() { return .None }
+    let i = b.len() - pb.len()
+    while true {
+        let hit = true
+        let j = 0u64
+        while j < pb.len() {
+            if b[i + j] != pb[j] { hit = false; break }
+            j = j + 1
+        }
+        if hit { return .Some(i) }
+        if i == 0 { return .None }
+        i = i - 1
+    }
+    .None
+}
+
+priv fn chat_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix.clone()) {
+        return .Some(chat_slice(s.clone(), prefix.len(), s.len()))
+    }
+    .None
+}
+
+// split_once: (before, after) at the first pat.
+priv fn chat_split_once(s: str, pat: str) -> Option<(str, str)> {
+    if chat_find(s.clone(), pat.clone()) is .Some(p) {
+        return .Some((chat_slice(s.clone(), 0, p), chat_slice(s.clone(), p + pat.len(), s.len())))
+    }
+    .None
+}
+
+priv fn chat_count_occurrences(s: str, pat: str) -> u64 {
+    let n = 0u64
+    let from = 0u64
+    while chat_find_from(s.clone(), pat.clone(), from) is .Some(p) {
+        n = n + 1
+        from = p + pat.len()
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Float rendering for chat.rs num(). std.text.show(f64)
+// spells a float the way serde/ryu does (probe-verified);
+// the %g form works from its digits, as in serve.emerald.
+// ---------------------------------------------------------------------------
+
+// (negative, significant digits with no leading or
+// trailing zeros, exponent of the first digit).
+priv fn chat_decimal_parts(f: f64) -> (bool, str, i64) {
+    let s = std.text.show(f)
+    let neg = s.starts_with("-")
+    let body = if neg { chat_slice(s.clone(), 1, s.len()) } else { s.clone() }
+    let bb = std.bytes.of_str(body.clone())
+    let ex0 = 0i64
+    let mant = body.clone()
+    if chat_find(body.clone(), "e") is .Some(ep) {
+        mant = chat_slice(body.clone(), 0, ep)
+        ex0 = chat_parse_exp(chat_slice(body.clone(), ep + 1, body.len()))
+    }
+    let mb = std.bytes.of_str(mant.clone())
+    let dp = if chat_find(mant.clone(), ".") is .Some(p) { p } else { mb.len() }
+    let all: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < mb.len() {
+        if mb[i] != 46 { all.push(mb[i]) }
+        i = i + 1
+    }
+    let i0 = 0u64
+    while i0 < all.len() && all[i0] == 48 { i0 = i0 + 1 }
+    if i0 >= all.len() { return (neg, "0", 0i64) }
+    let i1 = all.len() - 1
+    while i1 > i0 && all[i1] == 48 { i1 = i1 - 1 }
+    let digits = std.text.from_utf8_lossy(all[i0..(i1 + 1)])
+    let exp = ex0 + (dp.to_i64() - 1 - i0.to_i64())
+    (neg, digits, exp)
+}
+
+priv fn chat_parse_exp(s: str) -> i64 {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    let sign = 1i64
+    if i < b.len() && b[i] == 45 { sign = -1i64; i = i + 1 }
+    if i < b.len() && b[i] == 43 { i = i + 1 }
+    let v = 0i64
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        v = v * 10 + (b[i] - 48).to_i64()
+        i = i + 1
+    }
+    sign * v
+}
+
+priv fn chat_zeros(n: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < n {
+        out = "${out}0"
+        i = i + 1
+    }
+    out
+}
+
+priv fn chat_zero_pad(v: u64, width: u64) -> str {
+    let s = "${v}"
+    if s.len() >= width { return s }
+    let out = ""
+    let i = s.len()
+    while i < width {
+        out = "${out}0"
+        i = i + 1
+    }
+    "${out}${s}"
+}
+
+// One digit of a decimal string, incremented (the
+// result may grow a leading '1').
+priv fn chat_inc_digits(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b { out.push(c) }
+    let i = out.len()
+    let carry = true
+    while carry && i > 0 {
+        if out[i - 1] == 57 {
+            out[i - 1] = 48
+            i = i - 1
+        } else {
+            out[i - 1] = out[i - 1] + 1
+            carry = false
+        }
+    }
+    if carry { return "1${std.text.from_utf8_lossy(out)}" }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn chat_trim_end_zeros(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let hi = b.len()
+    while hi > 0 && b[hi - 1] == 48 { hi = hi - 1 }
+    std.text.from_utf8_lossy(b[0..hi])
+}
+
+// chat.rs num() for an f64 value: C's %g with 6
+// significant digits, as llama.cpp prints.
+priv fn chat_num_g_f64(f: f64) -> str {
+    let (neg, digits, exp) = chat_decimal_parts(f)
+    if digits == "0" { return if neg { "-0" } else { "0" } }
+    let db = std.bytes.of_str(digits.clone())
+    let d6: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < 6 {
+        d6.push(if i < db.len() { db[i] } else { 48u8 })
+        i = i + 1
+    }
+    let x = exp
+    if db.len() > 6 {
+        let next = db[6]
+        let rest_nonzero = false
+        let j = 7u64
+        while j < db.len() {
+            if db[j] != 48 { rest_nonzero = true }
+            j = j + 1
+        }
+        let up = next > 53 || (next == 53 && (rest_nonzero || (d6[5] - 48) % 2 == 1))
+        if up {
+            let inc = chat_inc_digits(std.text.from_utf8_lossy(d6.clone()))
+            if inc.len() > 6 {
+                d6 = Vec.new()
+                d6.push(49)
+                let z = 0u64
+                while z < 5 { d6.push(48); z = z + 1 }
+                x = x + 1
+            } else {
+                d6 = std.bytes.of_str(inc)
+            }
+        }
+    }
+    let d6s = std.text.from_utf8_lossy(d6)
+    let body = if x >= -4 && x < 6 {
+        let p = x + 1
+        let (ip, fp0) = if p >= 6 {
+            ("${d6s}${chat_zeros((p - 6).to_u64())}", "")
+        } else if p <= 0 {
+            ("0", "${chat_zeros((0 - p).to_u64())}${d6s}")
+        } else {
+            let pu = p.to_u64()
+            let d6b = std.bytes.of_str(d6s.clone())
+            (std.text.from_utf8_lossy(d6b[0..pu]), std.text.from_utf8_lossy(d6b[pu..d6b.len()]))
+        }
+        let fp = chat_trim_end_zeros(fp0.clone())
+        if fp.is_empty() { ip } else { "${ip}.${fp}" }
+    } else {
+        let d6b = std.bytes.of_str(d6s.clone())
+        let rest = chat_trim_end_zeros(std.text.from_utf8_lossy(d6b[1..d6b.len()]))
+        let m = if rest.is_empty() { std.text.from_utf8_lossy(d6b[0..1]) } else { "${std.text.from_utf8_lossy(d6b[0..1])}.${rest}" }
+        let sign = if x < 0 { "-" } else { "+" }
+        let ax = if x < 0 { 0 - x } else { x }
+        "${m}e${sign}${chat_zero_pad(ax.to_u64(), 2)}"
+    }
+    if neg { "-${body}" } else { body }
+}
+
+// ---------------------------------------------------------------------------
+// ChatJson: crate::chat::Json. A JSON value that keeps
+// object key order (serde_json's Map sorts keys without
+// preserve_order; the oracle's own Deserialize keeps the
+// client's order, a repeated key keeping its first place
+// and its last value). A Num keeps its source text.
+// ---------------------------------------------------------------------------
+
+pub enum ChatJson {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<ChatJson>),
+    Obj(Vec<(str, ChatJson)>),
+}
+
+// Field k of an object; Null when missing or not an
+// object.
+pub fn chat_json_get(j: ChatJson, k: str) -> ChatJson {
+    if j is .Obj(pairs) {
+        for (key, val) in pairs {
+            if key == k { return val.clone() }
+        }
+    }
+    .Null
+}
+
+pub fn chat_json_as_str(j: ChatJson) -> Option<str> {
+    if j is .Str(s) { return .Some(s.clone()) }
+    .None
+}
+
+// The magnitude of a plain integer literal, if it is
+// one and fits u64 (serde's storage classification).
+priv fn chat_int_text_u64(tx: str) -> Option<u64> {
+    let b = std.bytes.of_str(tx.clone())
+    if b.is_empty() { return .None }
+    let v = 0u64
+    for c in b {
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+// Whether the literal is a float in serde_json's
+// storage (num()'s is_f64 test): a fraction or exponent
+// spelling, an integer too large for u64 / i64, or the
+// "-0" spelling serde keeps as -0.0.
+priv fn chat_num_is_float(tx: str) -> bool {
+    if tx == "-0" { return true }
+    let b = std.bytes.of_str(tx.clone())
+    let neg = b.len() > 0 && b[0] == 45
+    let digits = if neg { chat_slice(tx.clone(), 1, tx.len()) } else { tx.clone() }
+    if chat_int_text_u64(digits.clone()) is .Some(mag) {
+        if neg { return mag > 9223372036854775808 }
+        return false
+    }
+    true
+}
+
+// Whether the literal is an integer serde stores as
+// i64 or u64 (repair_json_schema's number test).
+priv fn chat_num_is_int(tx: str) -> bool {
+    !chat_num_is_float(tx.clone()) && chat_find(tx.clone(), ".") is .None
+        && chat_find(tx.clone(), "e") is .None && chat_find(tx.clone(), "E") is .None
+}
+
+priv fn chat_num_f64(tx: str) -> f64 {
+    try {
+        std.num.parse_f64(tx.clone())?
+    } catch {
+        std.Malformed { .. } => 0.0,
+    }
+}
+
+// chat.rs num(): integers exact, floats like C's %g.
+priv fn chat_num_text(tx: str) -> str {
+    if !chat_num_is_float(tx.clone()) { return tx.clone() }
+    chat_num_g_f64(chat_num_f64(tx.clone()))
+}
+
+// serde_json::Number::to_string: integers exact,
+// floats at full precision (ryu spelling).
+priv fn chat_num_full_text(tx: str) -> str {
+    if !chat_num_is_float(tx.clone()) { return tx.clone() }
+    std.text.show(chat_num_f64(tx.clone()))
+}
+
+priv fn chat_hex_digit(n: u64) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+// serde_json's string escaping, quotes included (the
+// oracle's write_json key writer).
+pub fn chat_json_escape(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    out.push(34)
+    for c in b {
+        if c == 34 { out.push(92); out.push(34) }
+        else if c == 92 { out.push(92); out.push(92) }
+        else if c == 10 { out.push(92); out.push(110) }
+        else if c == 13 { out.push(92); out.push(114) }
+        else if c == 9 { out.push(92); out.push(116) }
+        else if c == 8 { out.push(92); out.push(98) }
+        else if c == 12 { out.push(92); out.push(102) }
+        else if c < 32 {
+            out.push(92); out.push(117); out.push(48); out.push(48)
+            out.push(chat_hex_digit((c / 16).to_u64()))
+            out.push(chat_hex_digit((c % 16).to_u64()))
+        }
+        else { out.push(c) }
+    }
+    out.push(34)
+    std.text.from_utf8_lossy(out)
+}
+
+// Json::write_json with a number writer: full = false
+// prints numbers through num() (dump), full = true at
+// full precision (tool_args). Separators are ", " and
+// ": " in both, keys in stored order.
+priv fn chat_json_write(j: ChatJson, full: bool) -> str {
+    if j is .Null { return "null" }
+    if j is .Bool(x) { return if x { "true" } else { "false" } }
+    if j is .Num(tx) { return if full { chat_num_full_text(tx.clone()) } else { chat_num_text(tx.clone()) } }
+    if j is .Str(s) { return chat_json_escape(s.clone()) }
+    if j is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(chat_json_write(x.clone(), full)) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    if j is .Obj(pairs) {
+        let parts: Vec<str> = Vec.new()
+        for (k, v) in pairs {
+            parts.push("${chat_json_escape(k.clone())}: ${chat_json_write(v.clone(), full)}")
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    ""
+}
+
+// Jinja's tojson as llama.cpp prints it.
+pub fn chat_json_dump(j: ChatJson) -> str {
+    chat_json_write(j.clone(), false)
+}
+
+// Reply arguments keep the parsed numbers at full
+// precision, unlike the template's %g.
+pub fn chat_json_tool_args(j: ChatJson) -> str {
+    chat_json_write(j.clone(), true)
+}
+
+// A tool-call parameter value as the Qwen3.6 template
+// prints it: lists and objects as JSON, other values
+// through Jinja's string filter (Python spelling for
+// booleans and null).
+pub fn chat_json_param(j: ChatJson) -> str {
+    if j is .Str(s) { return s.clone() }
+    if j is .Bool(x) { return if x { "True" } else { "False" } }
+    if j is .Null { return "None" }
+    if j is .Num(tx) { return chat_num_text(tx.clone()) }
+    chat_json_dump(j.clone())
+}
+
+// serde_json::Value::to_string (flint_arg): compact,
+// object keys sorted (the Value Map order), numbers at
+// full precision.
+pub fn chat_value_dump(j: ChatJson) -> str {
+    if j is .Null { return "null" }
+    if j is .Bool(x) { return if x { "true" } else { "false" } }
+    if j is .Num(tx) { return chat_num_full_text(tx.clone()) }
+    if j is .Str(s) { return chat_json_escape(s.clone()) }
+    if j is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for x in items { parts.push(chat_value_dump(x.clone())) }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if j is .Obj(pairs) {
+        let left: Vec<(str, ChatJson)> = pairs.clone()
+        let parts: Vec<str> = Vec.new()
+        while !left.is_empty() {
+            let best = 0u64
+            let m = 1u64
+            while m < left.len() {
+                if chat_str_cmp(left[m].0.clone(), left[best].0.clone()) < 0 { best = m }
+                m = m + 1
+            }
+            let (k, v) = left[best].clone()
+            let next: Vec<(str, ChatJson)> = Vec.new()
+            let t = 0u64
+            while t < left.len() {
+                if t != best { next.push(left[t].clone()) }
+                t = t + 1
+            }
+            left = next
+            parts.push("${chat_json_escape(k.clone())}:${chat_value_dump(v.clone())}")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    ""
+}
+
+// Byte-order comparison, as str's Ord.
+priv fn chat_str_cmp(a: str, b: str) -> i64 {
+    let x = std.bytes.of_str(a.clone())
+    let y = std.bytes.of_str(b.clone())
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    let i = 0u64
+    while i < n {
+        if x[i] != y[i] { return if x[i] < y[i] { -1i64 } else { 1i64 } }
+        i = i + 1
+    }
+    if x.len() == y.len() { 0i64 } else if x.len() < y.len() { -1i64 } else { 1i64 }
+}
+
+// ---------------------------------------------------------------------------
+// The hand-rolled JSON reader (strict serde grammar),
+// the port of the oracle's Deserialize impl for Json.
+// The core returns Option; positions are absolute byte
+// offsets, so one value can be read out of a longer
+// text (serde's StreamDeserializer in parse_json_calls).
+// ---------------------------------------------------------------------------
+
+priv fn chat_skip_ws(b: Vec<u8>, pos: u64) -> u64 {
+    let p = pos
+    while p < b.len() && (b[p] == 32 || b[p] == 9 || b[p] == 10 || b[p] == 13) {
+        p = p + 1
+    }
+    p
+}
+
+priv fn chat_parse_lit(b: Vec<u8>, pos: u64, lit: str) -> Option<u64> {
+    let lb = std.bytes.of_str(lit.clone())
+    let i = 0u64
+    while i < lb.len() {
+        if pos + i >= b.len() || b[pos + i] != lb[i] { return .None }
+        i = i + 1
+    }
+    .Some(pos + lb.len())
+}
+
+priv fn chat_hex_val(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some((c - 48).to_u64()) }
+    if c >= 97 && c <= 102 { return .Some((c - 87).to_u64()) }
+    if c >= 65 && c <= 70 { return .Some((c - 55).to_u64()) }
+    .None
+}
+
+priv fn chat_push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192 + cp / 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else {
+        out.push((240 + cp / 262144).to_u8())
+        out.push((128 + (cp / 4096) % 64).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    }
+}
+
+priv fn chat_parse_hex4(b: Vec<u8>, pos: u64) -> Option<(u64, u64)> {
+    let v = 0u64
+    let i = 0u64
+    while i < 4 {
+        if pos + i >= b.len() { return .None }
+        if chat_hex_val(b[pos + i]) is .Some(d) {
+            v = v * 16 + d
+            i = i + 1
+        } else { return .None }
+    }
+    .Some((v, pos + 4))
+}
+
+// Parses a string at the '"' at pos: (text, new pos).
+priv fn chat_parse_string(b: Vec<u8>, pos: u64) -> Option<(str, u64)> {
+    let out: Vec<u8> = Vec.new()
+    let i = pos + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == 34 {
+            return .Some((std.text.from_utf8_lossy(out), i + 1))
+        }
+        if c == 92 {
+            if i + 1 >= b.len() { return .None }
+            let e = b[i + 1]
+            if e == 34 { out.push(34); i = i + 2 }
+            else if e == 92 { out.push(92); i = i + 2 }
+            else if e == 47 { out.push(47); i = i + 2 }
+            else if e == 98 { out.push(8); i = i + 2 }
+            else if e == 102 { out.push(12); i = i + 2 }
+            else if e == 110 { out.push(10); i = i + 2 }
+            else if e == 114 { out.push(13); i = i + 2 }
+            else if e == 116 { out.push(9); i = i + 2 }
+            else if e == 117 {
+                if chat_parse_hex4(b.clone(), i + 2) is .Some((cp, np)) {
+                    if cp >= 55296 && cp <= 56319 {
+                        // A high surrogate needs its low half.
+                        if np + 1 < b.len() && b[np] == 92 && b[np + 1] == 117 {
+                            if chat_parse_hex4(b.clone(), np + 2) is .Some((lo, np2)) {
+                                if lo >= 56320 && lo <= 57343 {
+                                    chat_push_utf8(mut out, 65536 + (cp - 55296) * 1024 + (lo - 56320))
+                                    i = np2
+                                } else { return .None }
+                            } else { return .None }
+                        } else { return .None }
+                    } else if cp >= 56320 && cp <= 57343 {
+                        return .None
+                    } else {
+                        chat_push_utf8(mut out, cp)
+                        i = np
+                    }
+                } else { return .None }
+            }
+            else { return .None }
+            continue
+        }
+        if c < 32 { return .None }
+        out.push(c)
+        i = i + 1
+    }
+    .None
+}
+
+priv fn chat_parse_number(b: Vec<u8>, pos: u64) -> Option<(ChatJson, u64)> {
+    let i = pos
+    if i < b.len() && b[i] == 45 { i = i + 1 }
+    if i >= b.len() { return .None }
+    if b[i] == 48 {
+        i = i + 1
+    } else if b[i] >= 49 && b[i] <= 57 {
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    } else { return .None }
+    if i < b.len() && b[i] == 46 {
+        i = i + 1
+        if i >= b.len() || b[i] < 48 || b[i] > 57 { return .None }
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    }
+    if i < b.len() && (b[i] == 101 || b[i] == 69) {
+        i = i + 1
+        if i < b.len() && (b[i] == 43 || b[i] == 45) { i = i + 1 }
+        if i >= b.len() || b[i] < 48 || b[i] > 57 { return .None }
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+    }
+    .Some((.Num(std.text.from_utf8_lossy(b[pos..i])), i))
+}
+
+priv fn chat_parse_value(b: Vec<u8>, pos: u64) -> Option<(ChatJson, u64)> {
+    let p = chat_skip_ws(b.clone(), pos)
+    if p >= b.len() { return .None }
+    let c = b[p]
+    if c == 123 { return chat_parse_obj(b.clone(), p) }
+    if c == 91 { return chat_parse_arr(b.clone(), p) }
+    if c == 34 {
+        if chat_parse_string(b.clone(), p) is .Some((s, np)) { return .Some((.Str(s), np)) }
+        return .None
+    }
+    if c == 116 {
+        if chat_parse_lit(b.clone(), p, "true") is .Some(np) { return .Some((.Bool(true), np)) }
+        return .None
+    }
+    if c == 102 {
+        if chat_parse_lit(b.clone(), p, "false") is .Some(np) { return .Some((.Bool(false), np)) }
+        return .None
+    }
+    if c == 110 {
+        if chat_parse_lit(b.clone(), p, "null") is .Some(np) { return .Some((.Null, np)) }
+        return .None
+    }
+    chat_parse_number(b.clone(), p)
+}
+
+priv fn chat_parse_obj(b: Vec<u8>, pos: u64) -> Option<(ChatJson, u64)> {
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    let p = chat_skip_ws(b.clone(), pos + 1)
+    if p < b.len() && b[p] == 125 { return .Some((.Obj(pairs), p + 1)) }
+    let cur = p
+    while true {
+        if cur >= b.len() || b[cur] != 34 { return .None }
+        let (key, np) = if chat_parse_string(b.clone(), cur) is .Some(r) { r } else { return .None }
+        let colon = chat_skip_ws(b.clone(), np)
+        if colon >= b.len() || b[colon] != 58 { return .None }
+        let (val, vp) = if chat_parse_value(b.clone(), colon + 1) is .Some(r) { r } else { return .None }
+        // A repeated key keeps its first place and its
+        // last value, as in nlohmann's ordered_json (the
+        // oracle's Deserialize impl).
+        let replaced = false
+        let out: Vec<(str, ChatJson)> = Vec.new()
+        for (k, v) in pairs {
+            if k == key {
+                out.push((k.clone(), val.clone()))
+                replaced = true
+            } else {
+                out.push((k.clone(), v.clone()))
+            }
+        }
+        if !replaced { out.push((key.clone(), val.clone())) }
+        pairs = out
+        let after = chat_skip_ws(b.clone(), vp)
+        if after >= b.len() { return .None }
+        if b[after] == 125 { return .Some((.Obj(pairs), after + 1)) }
+        if b[after] != 44 { return .None }
+        cur = chat_skip_ws(b.clone(), after + 1)
+    }
+    .None
+}
+
+priv fn chat_parse_arr(b: Vec<u8>, pos: u64) -> Option<(ChatJson, u64)> {
+    let items: Vec<ChatJson> = Vec.new()
+    let p = chat_skip_ws(b.clone(), pos + 1)
+    if p < b.len() && b[p] == 93 { return .Some((.Arr(items), p + 1)) }
+    let cur = p
+    while true {
+        let (val, vp) = if chat_parse_value(b.clone(), cur) is .Some(r) { r } else { return .None }
+        items.push(val.clone())
+        let after = chat_skip_ws(b.clone(), vp)
+        if after >= b.len() { return .None }
+        if b[after] == 93 { return .Some((.Arr(items), after + 1)) }
+        if b[after] != 44 { return .None }
+        cur = chat_skip_ws(b.clone(), after + 1)
+    }
+    .None
+}
+
+// serde_json::from_str::<Json>: the whole text must be
+// one value.
+pub fn chat_json_parse(text: str) -> Option<ChatJson> {
+    let b = std.bytes.of_str(text.clone())
+    if chat_parse_value(b.clone(), 0) is .Some((v, p)) {
+        if chat_skip_ws(b.clone(), p) == b.len() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+// One value read at a byte offset (leading whitespace
+// skipped), with the offset just past it: serde's
+// StreamDeserializer step in parse_json_calls.
+pub fn chat_json_parse_at(text: str, pos: u64) -> Option<(ChatJson, u64)> {
+    let b = std.bytes.of_str(text.clone())
+    chat_parse_value(b.clone(), pos)
+}
+
+// ---------------------------------------------------------------------------
+// Msg / Call, image and video marks, Msg::from_json and
+// tool_def (src/chat.rs).
+// ---------------------------------------------------------------------------
+
+// crate::chat::IMAGE_MARK (U+FFFC, the object
+// replacement character), written as the literal
+// character, as in the family ports.
+pub const CHAT_IMAGE_MARK: str = "￼"
+
+// crate::chat::VIDEO_TAG: "video" + U+0001, built from
+// its bytes.
+pub fn chat_video_tag() -> str {
+    let b: Vec<u8> = Vec.new()
+    b.push(118)
+    b.push(105)
+    b.push(100)
+    b.push(101)
+    b.push(111)
+    b.push(1)
+    std.text.from_utf8_lossy(b)
+}
+
+// The source of a video entry of Msg::images; None for
+// an image.
+pub fn chat_video_source(entry: str) -> Option<str> {
+    let tag = chat_video_tag()
+    if entry.starts_with(tag.clone()) {
+        return .Some(chat_slice(entry.clone(), tag.len(), entry.len()))
+    }
+    .None
+}
+
+priv fn chat_is_b64_text(s: str) -> bool {
+    for c in std.bytes.of_str(s.clone()) {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || c == 43 || c == 47 || c == 61 || c == 10 || c == 13
+        if !ok { return false }
+    }
+    true
+}
+
+// The URL of a video_url / input_video part, as a
+// VIDEO_TAG entry.
+priv fn chat_video_entry(p: ChatJson, key: str) -> Option<str> {
+    let v = chat_json_get(p.clone(), key.clone())
+    let data = chat_json_as_str(chat_json_get(v.clone(), "data")).unwrap_or("")
+    let url = if !data.is_empty() {
+        data.clone()
+    } else if chat_json_as_str(chat_json_get(v.clone(), "url")) is .Some(u) {
+        u.clone()
+    } else {
+        chat_json_as_str(v.clone()).unwrap_or("")
+    }
+    if url.is_empty() { return .None }
+    let raw_b64 = !data.is_empty()
+        && !url.starts_with("data:") && !url.starts_with("http://") && !url.starts_with("https://")
+        && chat_is_b64_text(url.clone())
+    if raw_b64 {
+        let clean = url.replace("\n", "").replace("\r", "")
+        return .Some("${chat_video_tag()}data:video/mp4;base64,${clean}")
+    }
+    .Some("${chat_video_tag()}${url}")
+}
+
+// The image mark of prompt: IMAGE_MARK when chat
+// messages made it, else "<image>".
+pub fn chat_image_mark(prompt: str) -> str {
+    if prompt.contains(CHAT_IMAGE_MARK) { CHAT_IMAGE_MARK } else { "<image>" }
+}
+
+// A tool call in an assistant message; args is the
+// parsed arguments object.
+pub struct ChatCall {
+    pub name: str,
+    pub args: ChatJson,
+}
+
+// One chat message. content is already text (content
+// parts joined with newlines, as llama.cpp does), with
+// one IMAGE_MARK per image in images. texts holds the
+// text parts one by one when the content was a list of
+// parts.
+pub struct ChatMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<ChatCall>,
+    pub images: Vec<str>,
+    pub texts: Option<Vec<str>>,
+}
+
+pub fn chat_msg_new(role: str, content: str) -> ChatMsg {
+    let calls: Vec<ChatCall> = Vec.new()
+    let images: Vec<str> = Vec.new()
+    ChatMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: calls, images: images, texts: .None }
+}
+
+// Rust's {:?} of a string in an error text (declared:
+// JSON escaping stands in for it, see the header).
+priv fn chat_debug_str(s: str) -> str {
+    chat_json_escape(s.clone())
+}
+
+// Parses one OpenAI message (Msg::from_json). Roles
+// are limited to the ones the templates know; OpenAI's
+// developer role means system.
+pub fn chat_msg_from_json(m: ChatJson) -> ChatMsg fails { ChatError } {
+    let role0 = if chat_json_as_str(chat_json_get(m.clone(), "role")) is .Some(r) { r } else {
+        fail .Msg { msg: "message without role" }
+    }
+    let role = if role0 == "developer" { "system" } else { role0.clone() }
+    if role != "system" && role != "user" && role != "assistant" && role != "tool" {
+        fail .Msg { msg: "unknown role ${chat_debug_str(role.clone())}" }
+    }
+    let images: Vec<str> = Vec.new()
+    let content_node = chat_json_get(m.clone(), "content")
+    let texts: Option<Vec<str>> = if content_node is .Arr(parts) {
+        let ts: Vec<str> = Vec.new()
+        for p in parts {
+            if chat_json_as_str(chat_json_get(p.clone(), "type")) is .Some(t) {
+                if t == "text" {
+                    ts.push(chat_json_as_str(chat_json_get(p.clone(), "text")).unwrap_or(""))
+                }
+            }
+        }
+        .Some(ts)
+    } else { .None }
+    let content = if content_node is .Str(s) {
+        s.clone()
+    } else if content_node is .Arr(parts) {
+        let text = ""
+        let first = true
+        for p in parts {
+            let ty = chat_json_as_str(chat_json_get(p.clone(), "type")).unwrap_or("")
+            let piece: Option<str> = if ty == "text" {
+                .Some(chat_json_as_str(chat_json_get(p.clone(), "text")).unwrap_or(""))
+            } else if ty == "image_url" {
+                let u = chat_json_get(p.clone(), "image_url")
+                let url = if chat_json_as_str(chat_json_get(u.clone(), "url")) is .Some(x) {
+                    x.clone()
+                } else {
+                    chat_json_as_str(u.clone()).unwrap_or("")
+                }
+                if url.is_empty() {
+                    .None
+                } else {
+                    images.push(url.clone())
+                    .Some(CHAT_IMAGE_MARK)
+                }
+            } else if ty == "video_url" || ty == "input_video" {
+                if chat_video_entry(p.clone(), ty.clone()) is .Some(entry) {
+                    images.push(entry.clone())
+                    .Some(CHAT_IMAGE_MARK)
+                } else { .None }
+            } else if ty == "image" {
+                let src = chat_json_get(p.clone(), "source")
+                let url: Option<str> = if chat_json_as_str(chat_json_get(src.clone(), "url")) is .Some(x) {
+                    .Some(x.clone())
+                } else if chat_json_as_str(chat_json_get(src.clone(), "type")) is .Some(bt) {
+                    if bt == "base64" {
+                        let mt = chat_json_as_str(chat_json_get(src.clone(), "media_type")).unwrap_or("image/png")
+                        let d = chat_json_as_str(chat_json_get(src.clone(), "data")).unwrap_or("")
+                        .Some("data:${mt};base64,${d}")
+                    } else { .None }
+                } else { .None }
+                if url is .Some(u) {
+                    if !u.is_empty() && !u.ends_with(";base64,") {
+                        images.push(u.clone())
+                        .Some(CHAT_IMAGE_MARK)
+                    } else { .None }
+                } else { .None }
+            } else { .None }
+            if piece is .Some(x) {
+                if !first { text = "${text}\n" }
+                text = "${text}${x}"
+                first = false
+            }
+        }
+        text
+    } else if content_node is .Null {
+        if role == "assistant" {
+            ""
+        } else {
+            fail .Msg { msg: "${role} message without content" }
+        }
+    } else {
+        fail .Msg { msg: "bad content" }
+    }
+    // Messages come from the network: a plain path
+    // would make the server read a local file.
+    for u in images {
+        let src = if chat_video_source(u.clone()) is .Some(v) { v } else { u.clone() }
+        if !src.starts_with("data:") && !src.starts_with("http://") && !src.starts_with("https://") {
+            fail .Msg { msg: "image source ${chat_debug_str(src.clone())} is not a data: or http(s) URL" }
+        }
+    }
+    let tc = chat_json_get(m.clone(), "tool_calls")
+    let calls: Vec<ChatCall> = Vec.new()
+    if tc is .Null {
+        // No calls.
+    } else if tc is .Arr(a) {
+        if role != "assistant" {
+            fail .Msg { msg: "tool_calls must be an array on an assistant message" }
+        }
+        for c in a {
+            let f = chat_json_get(c.clone(), "function")
+            let name = if chat_json_as_str(chat_json_get(f.clone(), "name")) is .Some(n) { n } else {
+                fail .Msg { msg: "tool call without function name" }
+            }
+            let argnode = chat_json_get(f.clone(), "arguments")
+            let args: ChatJson = if argnode is .Str(s) {
+                if chat_json_parse(s.clone()) is .Some(v) {
+                    v.clone()
+                } else {
+                    fail .Msg { msg: "tool call arguments are not valid JSON" }
+                }
+            } else if argnode is .Null {
+                fail .Msg { msg: "tool call without arguments" }
+            } else {
+                argnode.clone()
+            }
+            calls.push(ChatCall { name: name.clone(), args: args })
+        }
+    } else {
+        fail .Msg { msg: "tool_calls must be an array on an assistant message" }
+    }
+    let reasoning: Option<str> = if chat_json_as_str(chat_json_get(m.clone(), "reasoning_content")) is .Some(r) {
+        .Some(r.clone())
+    } else if chat_json_as_str(chat_json_get(m.clone(), "reasoning")) is .Some(r) {
+        .Some(r.clone())
+    } else { .None }
+    ChatMsg { role: role.clone(), content: content.clone(), reasoning: reasoning, calls: calls, images: images, texts: texts }
+}
+
+// A tool as llama.cpp hands it to the template: the
+// type, then the function's name, description and
+// parameters, nothing else.
+pub fn chat_tool_def(t: ChatJson) -> ChatJson fails { ChatError } {
+    let ty = chat_json_get(t.clone(), "type")
+    if !(ty is .Null) {
+        if chat_json_as_str(ty.clone()) is .Some(x) {
+            if x != "function" {
+                fail .Msg { msg: "tool type must be \"function\"" }
+            }
+        } else {
+            fail .Msg { msg: "tool type must be \"function\"" }
+        }
+    }
+    let f = chat_json_get(t.clone(), "function")
+    let name = if chat_json_as_str(chat_json_get(f.clone(), "name")) is .Some(n) { n } else {
+        fail .Msg { msg: "tool without function name" }
+    }
+    let desc = chat_json_get(f.clone(), "description")
+    let params = chat_json_get(f.clone(), "parameters")
+    let fnpairs: Vec<(str, ChatJson)> = Vec.new()
+    fnpairs.push(("name", .Str(name.clone())))
+    fnpairs.push(("description", if desc is .Null { .Str("") } else { desc.clone() }))
+    fnpairs.push(("parameters", if params is .Null { .Obj(Vec.new()) } else { params.clone() }))
+    let pairs: Vec<(str, ChatJson)> = Vec.new()
+    pairs.push(("type", .Str("function")))
+    pairs.push(("function", .Obj(fnpairs)))
+    .Obj(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// The Template family (src/chat.rs): detection, the
+// renderers, effort handling and the prompt paths. The
+// Jinja engine is NOT PORTED (see the header); the
+// prompt functions are the oracle's j = None paths.
+// ---------------------------------------------------------------------------
+
+pub const CHAT_TAG: str = "<tool_call>"
+pub const CHAT_MINICPM5_CALL: str = "<function name=\""
+pub const CHAT_DS_CALLS: str = "<｜DSML｜ calls>"
+
+pub const CHAT_XML_RULES: str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"
+
+pub const CHAT_JSON_HEAD: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+pub const CHAT_JSON_TAIL: str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n"
+
+pub const CHAT_DS_TOOLS_HEAD: str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$$PARAMETER_NAME\" string=\"true|false\">$$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n"
+pub const CHAT_DS_TOOLS_TAIL: str = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+
+pub enum ChatTemplate {
+    // Qwen3.6: <function=..> XML calls, contents
+    // trimmed, an empty think block when thinking is
+    // off.
+    Xml,
+    // Qwen3 2507 / Qwen3-Next: JSON calls. reasoning
+    // (2507) puts the turns after the last user query
+    // in a think block; hybrid (Qwen3) closes an empty
+    // think block when thinking is off.
+    Json { reasoning: bool, hybrid: bool },
+    // Mellum Instruct: JSON calls, strips past
+    // reasoning from assistant text.
+    MellumInstruct,
+    // DeepSeek-V4.1: fullwidth-marked turns, think mode
+    // with a reasoning-effort line. Plain chat only.
+    Ds,
+    // Recursive Flint: <|system|>/<|user|> turns and
+    // compact <tool_call> calls.
+    Flint,
+    // MiniCPM5: a BOS token and <function name="...">
+    // calls with named <param> elements.
+    MiniCpm5,
+    // Qwen4: a system turn with the reasoning-effort
+    // line before every conversation, an always-
+    // present think block in each assistant turn,
+    // <function=name> calls as in Qwen3.6.
+    Qwen4 { effort: Option<str> },
+}
+
+// The family of a GGUF's tokenizer.chat_template.
+// Files without one get Qwen3.6's format.
+pub fn chat_template_detect(src: Option<str>) -> ChatTemplate {
+    if src is .Some(s) {
+        if s.contains("Reasoning effort is set to") && s.contains("<think>") && s.contains("content") {
+            return .Qwen4 { effort: .None }
+        }
+        if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") {
+            return .MiniCpm5
+        }
+        if s.contains("｜DSML｜") { return .Ds }
+        if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") { return .Flint }
+        if s.contains("macro normalize_content(") && s.contains("content.split('</think>')") && s.contains("<|im_start|>assistant") {
+            return .MellumInstruct
+        }
+        if !s.contains("<function=") && s.contains(CHAT_TAG) {
+            return .Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") }
+        }
+    }
+    .Xml
+}
+
+// Whether forced --thinking-budget close uses
+// newlines (\n</think>\n\n) vs bare </think>.
+pub fn chat_template_think_close_newlines(t: ChatTemplate) -> bool {
+    !(t is .Qwen4 { effort: _ })
+}
+
+// Reasoning and answer of an assistant turn:
+// reasoning_content when given, else the <think> part
+// of c.
+pub fn chat_split_think(m: ChatMsg, c: str) -> (str, str) {
+    if m.reasoning is .Some(r) { return (r.clone(), c.clone()) }
+    if !c.contains("</think>") { return ("", c.clone()) }
+    let first = chat_find(c.clone(), "</think>").unwrap_or(0)
+    let head = chat_trim_nl_end(chat_slice(c.clone(), 0, first))
+    let r = if chat_rfind(head.clone(), "<think>") is .Some(p) {
+        chat_slice(head.clone(), p + 7, head.len())
+    } else { head.clone() }
+    let last = chat_rfind(c.clone(), "</think>").unwrap_or(0)
+    let tail = chat_slice(c.clone(), last + 8, c.len())
+    (chat_trim_nl_start(r.clone()), chat_trim_nl_start(tail.clone()))
+}
+
+// Index of the last user turn that is not a tool
+// response (the templates' last_query_index).
+pub fn chat_last_query(msgs: Vec<ChatMsg>, trim: bool) -> u64 {
+    let i = msgs.len()
+    while i > 0 {
+        i = i - 1
+        let m = msgs[i].clone()
+        let c = if trim { chat_trim(m.content.clone()) } else { m.content.clone() }
+        if m.role == "user" && !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>")) {
+            return i
+        }
+    }
+    if msgs.is_empty() { 0 } else { msgs.len() - 1 }
+}
+
+// The template a request renders with, and its
+// thinking switch (Template::with_effort). Qwen4 takes
+// the request's reasoning_effort; other templates are
+// returned as they are.
+pub fn chat_template_with_effort(t: ChatTemplate, effort: Option<str>, think: Option<bool>) -> (ChatTemplate, Option<bool>) {
+    if !(t is .Qwen4 { effort: _ }) { return (t.clone(), think) }
+    let e0 = if effort is .Some(x) { x.clone() } else { "" }
+    let e: Option<str> = if e0 == "xhigh" || e0 == "max" {
+        .Some("xhigh")
+    } else if e0 == "high" || e0 == "medium" {
+        .Some("high")
+    } else if e0 == "low" || e0 == "minimal" {
+        .Some("low")
+    } else if e0 == "off" || e0 == "none" {
+        .Some("off")
+    } else { .None }
+    if e is .Some(ev) {
+        let ev2 = if think is .Some(false) { "off" } else { ev.clone() }
+        return (.Qwen4 { effort: .Some(ev2.clone()) }, .Some(ev2 != "off"))
+    }
+    (t.clone(), think)
+}
+
+pub fn chat_template_render(t: ChatTemplate, msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool, generate: bool) -> str {
+    if t is .MiniCpm5 { return chat_render_minicpm5(msgs.clone(), tools.clone(), think, generate) }
+    if t is .Flint { return chat_render_flint(msgs.clone(), tools.clone(), generate) }
+    if t is .Ds { return chat_render_ds(msgs.clone(), tools.clone(), think, preserve, generate) }
+    if t is .Qwen4 { effort } { return chat_render_qwen4(msgs.clone(), tools.clone(), effort, think, preserve, generate) }
+    if t is .Xml { return chat_render_xml(msgs.clone(), tools.clone(), think, preserve, generate) }
+    if t is .Json { reasoning, hybrid } { return chat_render_json(msgs.clone(), tools.clone(), think, generate, reasoning, hybrid, false) }
+    chat_render_json(msgs.clone(), tools.clone(), think, generate, false, false, true)
+}
+
+// The Qwen3.6 (Xml) renderer.
+priv fn chat_render_xml(msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool, generate: bool) -> str {
+    let s = ""
+    // Every leading system message goes into the one
+    // system block.
+    let n_sys = 0u64
+    while n_sys < msgs.len() && msgs[n_sys].role == "system" { n_sys = n_sys + 1 }
+    let sysparts: Vec<str> = Vec.new()
+    let si = 0u64
+    while si < n_sys {
+        sysparts.push(chat_trim(msgs[si].content.clone()))
+        si = si + 1
+    }
+    let sys = std.text.join(sysparts, "\n")
+    if !tools.is_empty() {
+        s = "${s}<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
+        for t in tools {
+            s = "${s}\n${chat_json_dump(t.clone())}"
+        }
+        s = "${s}\n</tools>${CHAT_XML_RULES}"
+        if !sys.is_empty() { s = "${s}\n\n${sys}" }
+        s = "${s}<|im_end|>\n"
+    } else if !sys.is_empty() {
+        s = "${s}<|im_start|>system\n${sys}<|im_end|>\n"
+    }
+    let lq = chat_last_query(msgs.clone(), true)
+    let i = n_sys
+    while i < msgs.len() {
+        let m = msgs[i].clone()
+        let c = chat_trim(m.content.clone())
+        if m.role == "user" {
+            s = "${s}<|im_start|>user\n${c}<|im_end|>\n"
+        } else if m.role == "assistant" {
+            let (r, c2) = chat_split_think(m.clone(), c.clone())
+            if preserve || i > lq {
+                s = "${s}<|im_start|>assistant\n<think>\n${chat_trim(r.clone())}\n</think>\n\n${c2}"
+            } else {
+                s = "${s}<|im_start|>assistant\n${c2}"
+            }
+            let k = 0u64
+            for call in m.calls {
+                if k > 0 {
+                    s = "${s}\n"
+                } else if !chat_trim(c2.clone()).is_empty() {
+                    s = "${s}\n\n"
+                }
+                s = "${s}<tool_call>\n<function=${call.name}>\n"
+                if call.args is .Obj(pairs) {
+                    for (k2, v) in pairs {
+                        s = "${s}<parameter=${k2}>\n${chat_json_param(v.clone())}\n</parameter>\n"
+                    }
+                }
+                s = "${s}</function>\n</tool_call>"
+                k = k + 1
+            }
+            s = "${s}<|im_end|>\n"
+        } else if m.role == "tool" {
+            if i > 0 && msgs[i - 1].role != "tool" { s = "${s}<|im_start|>user" }
+            s = "${s}\n<tool_response>\n${c}\n</tool_response>"
+            if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { s = "${s}<|im_end|>\n" }
+        } else {
+            s = "${s}<|im_start|>system\n${c}<|im_end|>\n"
+        }
+        i = i + 1
+    }
+    if generate {
+        s = if think { "${s}<|im_start|>assistant\n<think>\n" } else { "${s}<|im_start|>assistant\n<think>\n\n</think>\n\n" }
+    }
+    s
+}
+
+// The Qwen3 2507 / Qwen3-Next (Json) and Mellum
+// Instruct renderer; mellum selects the reasoning-
+// stripping content split.
+priv fn chat_render_json(msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, generate: bool, reasoning: bool, hybrid: bool, mellum: bool) -> str {
+    let s = ""
+    let sys: Option<str> = if !msgs.is_empty() && msgs[0].role == "system" {
+        .Some(msgs[0].content.clone())
+    } else { .None }
+    if !tools.is_empty() {
+        s = "${s}<|im_start|>system\n"
+        if sys is .Some(c) { s = "${s}${c}\n\n" }
+        s = "${s}${CHAT_JSON_HEAD}"
+        for t in tools {
+            s = "${s}\n${chat_json_dump(t.clone())}"
+        }
+        s = "${s}${CHAT_JSON_TAIL}"
+    } else if sys is .Some(c) {
+        s = "${s}<|im_start|>system\n${c}<|im_end|>\n"
+    }
+    let lq = chat_last_query(msgs.clone(), false)
+    let i = 0u64
+    while i < msgs.len() {
+        let m = msgs[i].clone()
+        let c = m.content.clone()
+        if m.role == "user" {
+            s = "${s}<|im_start|>user\n${c}<|im_end|>\n"
+        } else if m.role == "system" && i > 0 {
+            s = "${s}<|im_start|>system\n${c}<|im_end|>\n"
+        } else if m.role == "assistant" {
+            let (r, c2) = if reasoning {
+                chat_split_think(m.clone(), c.clone())
+            } else if mellum {
+                if chat_rfind(c.clone(), "</think>") is .Some(p) {
+                    ("", chat_trim_nl_start(chat_slice(c.clone(), p + 8, c.len())))
+                } else { ("", c.clone()) }
+            } else { ("", c.clone()) }
+            if reasoning && i > lq && (i + 1 == msgs.len() || !r.is_empty()) {
+                s = "${s}<|im_start|>assistant\n<think>\n${chat_trim_nl(r.clone())}\n</think>\n\n${chat_trim_nl_start(c2.clone())}"
+            } else {
+                s = "${s}<|im_start|>assistant\n${c2}"
+            }
+            let k = 0u64
+            for call in m.calls {
+                if k > 0 || !c2.is_empty() { s = "${s}\n" }
+                s = "${s}<tool_call>\n{\"name\": \"${call.name}\", \"arguments\": ${chat_json_dump(call.args.clone())}}\n</tool_call>"
+                k = k + 1
+            }
+            s = "${s}<|im_end|>\n"
+        } else if m.role == "tool" {
+            if i == 0 || msgs[i - 1].role != "tool" { s = "${s}<|im_start|>user" }
+            s = "${s}\n<tool_response>\n${c}\n</tool_response>"
+            if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { s = "${s}<|im_end|>\n" }
+        }
+        i = i + 1
+    }
+    if generate {
+        s = if hybrid && !think { "${s}<|im_start|>assistant\n<think>\n\n</think>\n\n" } else { "${s}<|im_start|>assistant\n" }
+    }
+    s
+}
+
+// The prompt that ends inside the last message when
+// it is an assistant message without tool calls
+// (Template::render_open).
+pub fn chat_template_render_open(t: ChatTemplate, msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool) -> Option<str> {
+    if msgs.is_empty() { return .None }
+    let last = msgs[msgs.len() - 1].clone()
+    if last.role != "assistant" || !last.calls.is_empty() { return .None }
+    let s = chat_template_render(t.clone(), msgs.clone(), tools.clone(), think, preserve, false)
+    let end = if t is .Ds { "<｜end▁of▁sentence｜>" } else if t is .Flint { "" } else { "<|im_end|>\n" }
+    if end.is_empty() { return .Some(s.clone()) }
+    if s.ends_with(end.clone()) {
+        return .Some(chat_slice(s.clone(), 0, s.len() - end.len()))
+    }
+    .Some(s.clone())
+}
+
+// Template::prompt with no Jinja template: the
+// oracle's j = None path (the Jinja engine is NOT
+// PORTED, see the header).
+pub fn chat_template_prompt(t: ChatTemplate, msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool, generate: bool) -> str {
+    chat_template_render(t.clone(), msgs.clone(), tools.clone(), think, preserve, generate)
+}
+
+// Template::prompt_open with no Jinja template.
+pub fn chat_template_prompt_open(t: ChatTemplate, msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool) -> Option<str> {
+    chat_template_render_open(t.clone(), msgs.clone(), tools.clone(), think, preserve)
+}
+
+// Prompt for generation, continuing the last
+// assistant message when it is a prefill
+// (Template::generation_prompt, j = None path).
+pub fn chat_template_generation_prompt(t: ChatTemplate, msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool) -> (bool, str) {
+    if chat_template_prompt_open(t.clone(), msgs.clone(), tools.clone(), think, preserve) is .Some(p) {
+        return (true, p.clone())
+    }
+    (false, chat_template_prompt(t.clone(), msgs.clone(), tools.clone(), think, preserve, true))
+}
+
+// The text that starts a tool call in a reply.
+pub fn chat_template_call_tag(t: ChatTemplate) -> str {
+    if t is .Ds { return CHAT_DS_CALLS }
+    if t is .MiniCpm5 { return CHAT_MINICPM5_CALL }
+    CHAT_TAG
+}
+
+// ---------------------------------------------------------------------------
+// The Ds, Qwen4, Flint and MiniCpm5 renderers
+// (src/chat.rs).
+// ---------------------------------------------------------------------------
+
+pub enum ChatDsItem {
+    Sys(str),
+    User(Vec<str>, bool),
+    Asst(ChatMsg),
+}
+
+// DeepSeek-V4.1: tool results merge into the user
+// turn, the tools go after the system text, and tools
+// anywhere keep the reasoning of earlier turns.
+priv fn chat_render_ds(msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, preserve: bool, generate: bool) -> str {
+    let items: Vec<ChatDsItem> = Vec.new()
+    if !tools.is_empty() && (msgs.is_empty() || msgs[0].role != "system") {
+        items.push(.Sys(""))
+    }
+    for m in msgs {
+        if m.role == "tool" {
+            let piece = "<tool_result>${m.content}</tool_result>"
+            let n = items.len()
+            let merged = false
+            if n > 0 {
+                let it = items[n - 1].clone()
+                if it is .User(v, real) {
+                    let nv = v.clone()
+                    nv.push(piece.clone())
+                    items[n - 1] = .User(nv, real)
+                    merged = true
+                }
+            }
+            if !merged {
+                let v: Vec<str> = Vec.new()
+                v.push(piece.clone())
+                items.push(.User(v, false))
+            }
+        } else if m.role == "user" {
+            let n = items.len()
+            let merged = false
+            if n > 0 {
+                let it = items[n - 1].clone()
+                if it is .User(v, _) {
+                    let nv = v.clone()
+                    nv.push(m.content.clone())
+                    items[n - 1] = .User(nv, true)
+                    merged = true
+                }
+            }
+            if !merged {
+                let v: Vec<str> = Vec.new()
+                v.push(m.content.clone())
+                items.push(.User(v, true))
+            }
+        } else if m.role == "assistant" {
+            items.push(.Asst(m.clone()))
+        } else if m.role == "system" {
+            items.push(.Sys(m.content.clone()))
+        }
+    }
+    let lu: i64 = -1
+    let i = items.len()
+    while i > 0 {
+        i = i - 1
+        let it = items[i].clone()
+        if (it is .User(_, true)) || (it is .Sys(_)) {
+            if i > 0 || (!items.is_empty() && (items[0] is .User(_, _))) {
+                lu = i.to_i64()
+            }
+            break
+        }
+    }
+    let keep_all = preserve || !tools.is_empty()
+    let s = "<｜begin▁of▁sentence｜>"
+    let i = 0u64
+    while i < items.len() {
+        let it = items[i].clone()
+        if i == 0 {
+            if think || (it is .Sys(_)) { s = "${s}<｜System｜>" }
+            if think { s = "${s}Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n" }
+        }
+        if it is .Sys(c) {
+            if i > 0 { s = "${s}<｜System｜>" }
+            s = "${s}${c}"
+            if i == 0 && !tools.is_empty() {
+                let dumps: Vec<str> = Vec.new()
+                for t in tools {
+                    dumps.push(chat_json_dump(chat_json_get(t.clone(), "function")))
+                }
+                s = "${s}\n\n${CHAT_DS_TOOLS_HEAD}${std.text.join(dumps, "\n")}${CHAT_DS_TOOLS_TAIL}"
+            }
+        } else if it is .User(v, _) {
+            s = "${s}<｜User｜>${std.text.join(v.clone(), "\n\n")}"
+        } else if it is .Asst(m) {
+            let (r, c) = chat_split_think(m.clone(), m.content.clone())
+            if think && (keep_all || i.to_i64() > lu) { s = "${s}${r}</think>" }
+            s = "${s}${c}"
+            if !m.calls.is_empty() {
+                let invs: Vec<str> = Vec.new()
+                for call in m.calls {
+                    let params: Vec<str> = Vec.new()
+                    if call.args is .Obj(pairs) {
+                        for (k, v) in pairs {
+                            let is_str = chat_json_as_str(v.clone()) is .Some(_)
+                            let val = if chat_json_as_str(v.clone()) is .Some(x) { x.clone() } else { chat_json_dump(v.clone()) }
+                            let stext = if is_str { "true" } else { "false" }
+                            params.push("<｜DSML｜ parameter name=\"${k}\" string=\"${stext}\">${val}</｜DSML｜ parameter>")
+                        }
+                    }
+                    invs.push("<｜DSML｜ invoke name=\"${call.name}\">\n${std.text.join(params, "\n")}\n</｜DSML｜ invoke>")
+                }
+                s = "${s}\n\n${CHAT_DS_CALLS}\n${std.text.join(invs, "\n")}\n</｜DSML｜ calls>"
+            }
+            s = "${s}<｜end▁of▁sentence｜>"
+        }
+        let last = i + 1 == items.len()
+        let next_asst = !last && (items[i + 1] is .Asst(_))
+        let it_user = it is .User(_, _)
+        let it_sys_late = (it is .Sys(_)) && i > 0
+        if (last || next_asst) && (it_user || it_sys_late) && (generate || !last) {
+            s = "${s}<｜Assistant｜>"
+            s = if think && (keep_all || i.to_i64() >= lu) { "${s}<think>" } else { "${s}</think>" }
+        }
+        i = i + 1
+    }
+    s
+}
+
+// Qwen4's chat template (see Template::Qwen4).
+priv fn chat_render_qwen4(msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, effort: Option<str>, think: bool, preserve: bool, generate: bool) -> str {
+    let eff = if effort is .Some(e) { e.clone() } else if think { "high" } else { "off" }
+    let think2 = eff != "off"
+    let s = "<|im_start|>system\nReasoning effort is set to ${eff}."
+    if !tools.is_empty() {
+        s = "${s}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        for t in tools {
+            s = "${s}${chat_json_dump(t.clone())}\n"
+        }
+        s = "${s}</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    }
+    s = "${s}<|im_end|>\n"
+    let lu: Option<u64> = if preserve {
+        .None
+    } else {
+        let found: Option<u64> = .None
+        let i = msgs.len()
+        while i > 0 {
+            i = i - 1
+            if msgs[i].role == "user" { found = .Some(i); break }
+        }
+        found
+    }
+    let i = 0u64
+    while i < msgs.len() {
+        let m = msgs[i].clone()
+        if m.role == "system" || m.role == "user" {
+            s = "${s}<|im_start|>${m.role}\n${m.content}<|im_end|>\n"
+        } else if m.role == "assistant" {
+            let (r, c) = chat_split_think(m.clone(), m.content.clone())
+            let rr = if lu is .Some(u) {
+                if i < u { "" } else { chat_trim(r.clone()) }
+            } else { chat_trim(r.clone()) }
+            s = "${s}<|im_start|>assistant\n<think>${rr}</think>${chat_trim(c.clone())}"
+            for call in m.calls {
+                s = "${s}<tool_call>\n<function=${call.name}>\n"
+                if call.args is .Obj(pairs) {
+                    for (k, v) in pairs {
+                        let val = if chat_json_as_str(v.clone()) is .Some(x) { x.clone() } else { chat_json_dump(v.clone()) }
+                        s = "${s}<parameter=${k}>\n${val}\n</parameter>\n"
+                    }
+                }
+                s = "${s}</function>\n</tool_call>"
+            }
+            s = "${s}<|im_end|>\n"
+        } else if m.role == "tool" {
+            s = "${s}<|im_start|>tool\n${m.content}\n<|im_end|>\n"
+        }
+        i = i + 1
+    }
+    if generate {
+        s = if think2 { "${s}<|im_start|>assistant\n<think>" } else { "${s}<|im_start|>assistant\n<think></think>" }
+    }
+    s
+}
+
+// Recursive Flint: escape the template's own markers
+// in user text and drop NULs and think tags.
+pub fn chat_flint_text(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let nb: Vec<u8> = Vec.new()
+    for c in b {
+        if c != 0 { nb.push(c) }
+    }
+    let t = std.text.from_utf8_lossy(nb)
+    t = t.replace(" thinking", "")
+    t = t.replace("</think>", "")
+    let markers: Vec<str> = Vec.new()
+    markers.push("<|begin_of_text|>")
+    markers.push("<|end_of_text|>")
+    markers.push("<|system|>")
+    markers.push("<|developer|>")
+    markers.push("<|user|>")
+    markers.push("<|assistant|>")
+    markers.push("<|observation|>")
+    for mk in markers {
+        let esc = mk.replace("<", "&lt;").replace(">", "&gt;")
+        t = t.replace(mk.clone(), esc.clone())
+    }
+    t
+}
+
+// The tool block Flint puts in a system turn before
+// the first non-system message.
+priv fn chat_flint_preamble(tools: Vec<ChatJson>) -> str {
+    let s = "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+    for t in tools {
+        s = "${s}${chat_json_dump(t.clone())}"
+    }
+    "${s}</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>"
+}
+
+// Flint's chat template: turn markers with no
+// trailing newline, <tool_call> calls and an
+// always-on think block.
+priv fn chat_render_flint(msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, generate: bool) -> str {
+    let preamble = chat_flint_preamble(tools.clone())
+    let pending = !tools.is_empty()
+    let s = ""
+    for m in msgs {
+        if pending && m.role != "system" {
+            s = "${s}${preamble}"
+            pending = false
+        }
+        if m.role == "system" {
+            s = "${s}<|system|>${chat_flint_text(m.content.clone())}"
+        } else if m.role == "developer" {
+            s = "${s}<|developer|>${chat_flint_text(m.content.clone())}"
+        } else if m.role == "user" {
+            s = "${s}<|user|>${chat_flint_text(m.content.clone())}"
+        } else if m.role == "assistant" {
+            s = "${s}<|assistant|>"
+            let (r, c) = chat_split_think(m.clone(), m.content.clone())
+            let reasoning = if m.reasoning is .Some(x) { x.clone() } else { r.clone() }
+            if !reasoning.is_empty() { s = "${s} thinking${reasoning}</think>" }
+            s = "${s}${c}"
+            for call in m.calls {
+                s = "${s}<tool_call>${call.name}"
+                if call.args is .Obj(pairs) {
+                    for (k, v) in pairs {
+                        let val = if v is .Str(x) { x.clone() } else { chat_json_dump(v.clone()) }
+                        s = "${s}<arg_key>${k}</arg_key><arg_value>${val}</arg_value>"
+                    }
+                }
+                s = "${s}</tool_call>"
+            }
+        } else if m.role == "tool" {
+            s = "${s}<|observation|><tool_response>${chat_flint_text(m.content.clone())}</tool_response>"
+        }
+    }
+    if pending { s = "${s}${preamble}" }
+    if generate { s = "${s}<|assistant|>" }
+    s
+}
+
+// One native MiniCPM5 call. JSON-encode compound
+// arguments to keep them intact in the history.
+priv fn chat_minicpm5_call(call: ChatCall) -> str {
+    let s = "<function name=\"${call.name}\">"
+    if call.args is .Obj(pairs) {
+        for (key, val) in pairs {
+            let value = chat_json_param(val.clone())
+            s = "${s}<param name=\"${key}\">"
+            if value.contains("<") || value.contains("&") || value.contains("\n") || value.contains("]]>") {
+                let esc = value.replace("]]>", "]]]]><![CDATA[>")
+                s = "${s}<![CDATA[${esc}]]>"
+            } else {
+                s = "${s}${value}"
+            }
+            s = "${s}</param>"
+        }
+    }
+    "${s}</function>"
+}
+
+priv fn chat_split_sep(s: str, pat: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from = 0u64
+    while chat_find_from(s.clone(), pat.clone(), from) is .Some(p) {
+        out.push(chat_slice(s.clone(), from, p))
+        from = p + pat.len()
+    }
+    out.push(chat_slice(s.clone(), from, s.len()))
+    out
+}
+
+// Replace each separator with its call; retain text
+// on both sides and append any remaining calls.
+priv fn chat_minicpm5_content(content: str, calls: Vec<ChatCall>) -> str {
+    if calls.is_empty() { return content.clone() }
+    let parts = chat_split_sep(content.clone(), "<tool_sep>")
+    let out = parts[0].clone()
+    let ci = 0u64
+    let pi = 1u64
+    while pi < parts.len() {
+        if ci < calls.len() {
+            out = "${out}${chat_minicpm5_call(calls[ci].clone())}"
+            ci = ci + 1
+        }
+        out = "${out}${parts[pi]}"
+        pi = pi + 1
+    }
+    while ci < calls.len() {
+        if !out.is_empty() { out = "${out}\n" }
+        out = "${out}${chat_minicpm5_call(calls[ci].clone())}"
+        ci = ci + 1
+    }
+    out
+}
+
+// MiniCPM5's official template: BOS, and tool calls
+// without a <tool_call> wrapper.
+priv fn chat_render_minicpm5(msgs: Vec<ChatMsg>, tools: Vec<ChatJson>, think: bool, generate: bool) -> str {
+    let head = "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+    let tail = "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"
+    let s = "<s>"
+    let first_sys: Option<str> = if !msgs.is_empty() && msgs[0].role == "system" {
+        .Some(msgs[0].content.clone())
+    } else { .None }
+    if !tools.is_empty() {
+        let defs = head.clone()
+        for tool in tools {
+            defs = "${defs}\n${chat_json_dump(tool.clone())}"
+        }
+        defs = "${defs}${tail}"
+        let system = if first_sys is .Some(text) {
+            if text.contains("<tool_def_sep>") {
+                text.replace("<tool_def_sep>", defs.clone())
+            } else {
+                "${text}\n\n${defs}"
+            }
+        } else { defs.clone() }
+        s = "${s}<|im_start|>system\n${system}<|im_end|>\n"
+    } else if first_sys is .Some(text) {
+        s = "${s}<|im_start|>system\n${text}<|im_end|>\n"
+    }
+    let i = 0u64
+    while i < msgs.len() {
+        let m = msgs[i].clone()
+        if m.role == "system" && i == 0 {
+            // Already rendered above.
+        } else if m.role == "system" || m.role == "user" {
+            s = "${s}<|im_start|>${m.role}\n${m.content}<|im_end|>\n"
+        } else if m.role == "assistant" {
+            let (reasoning, content0) = chat_split_think(m.clone(), m.content.clone())
+            let has_think_tags = content0.contains("<think>") || content0.contains("</think>")
+            let content = chat_minicpm5_content(content0.clone(), m.calls.clone())
+            s = "${s}<|im_start|>assistant\n"
+            if !reasoning.is_empty() {
+                s = "${s}<think>\n${chat_trim_nl(reasoning.clone())}\n</think>\n\n${chat_trim_nl_start(content.clone())}"
+            } else if !has_think_tags {
+                s = "${s}<think>\n\n</think>\n\n${chat_trim_nl_start(content.clone())}"
+            } else {
+                s = "${s}${content}"
+            }
+            s = "${s}<|im_end|>\n"
+        } else if m.role == "tool" {
+            if i == 0 || msgs[i - 1].role != "tool" { s = "${s}<|im_start|>user" }
+            s = "${s}\n<tool_response>\n${m.content}\n</tool_response>"
+            if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { s = "${s}<|im_end|>\n" }
+        }
+        i = i + 1
+    }
+    if generate {
+        s = if think { "${s}<|im_start|>assistant\n<think>\n" } else { "${s}<|im_start|>assistant\n<think>\n\n</think>\n\n" }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// The reply parsers (src/chat.rs): parse_after_think
+// and its three call-site parsers, the XML call family
+// with repair_json_schema, and the MiniCpm5 forms.
+// parse_after_think's closure becomes a ChatParseJob
+// tag (declared in the header): kind 0 = Flint calls,
+// 1 = markup_calls (p / block), 2 = parse_json_calls
+// (allow_trailing).
+// ---------------------------------------------------------------------------
+
+pub struct ChatParseJob {
+    pub kind: u64,
+    pub p: str,
+    pub block: str,
+    pub allow_trailing: bool,
+}
+
+priv fn chat_starts_with_ws(s: str) -> bool {
+    let b = std.bytes.of_str(s.clone())
+    b.len() > 0 && chat_is_ws(b[0])
+}
+
+// Run parse(from) after skipping any leading think
+// block delimited by open/close (parse_after_think).
+pub fn chat_parse_after_think(job: ChatParseJob, text: str, open: str, close: str) -> Option<(str, Vec<(str, str)>)> {
+    let open_match: Option<u64> = .None
+    if text.starts_with(open.clone()) {
+        open_match = .Some(open.len())
+    } else if !chat_starts_with_ws(open.clone()) {
+        let trimmed = chat_trim_start(text.clone())
+        if trimmed.starts_with(open.clone()) {
+            open_match = .Some(text.len() - trimmed.len() + open.len())
+        }
+    }
+    if open_match is .Some(after_open_pos) {
+        let after_open = chat_slice(text.clone(), after_open_pos, text.len())
+        if chat_find(after_open.clone(), close.clone()) is .Some(close_rel) {
+            let from = after_open_pos + close_rel + close.len()
+            if chat_parse_from(job.clone(), text.clone(), from) is .Some((_, _, v)) {
+                return .Some(v.clone())
+            }
+        }
+        return .None
+    }
+    if chat_find(text.clone(), close.clone()) is .Some(close_pos) {
+        if chat_parse_from(job.clone(), text.clone(), 0) is .Some((start, end, v)) {
+            if start < close_pos && close_pos + close.len() <= end {
+                return .Some(v.clone())
+            }
+        }
+        if chat_parse_from(job.clone(), text.clone(), close_pos + close.len()) is .Some((_, _, v)) {
+            return .Some(v.clone())
+        }
+        return .None
+    }
+    if chat_parse_from(job.clone(), text.clone(), 0) is .Some((_, _, v)) {
+        return .Some(v.clone())
+    }
+    .None
+}
+
+priv fn chat_parse_from(job: ChatParseJob, text: str, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    if job.kind == 0 { return chat_flint_from(text.clone(), from) }
+    if job.kind == 1 { return chat_markup_from(text.clone(), job.p.clone(), job.block.clone(), from) }
+    chat_json_from(text.clone(), job.allow_trailing, from)
+}
+
+// Whether name is a plausible unquoted tool/function
+// name (non-empty, no whitespace or angle brackets).
+pub fn chat_valid_tool_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in std.bytes.of_str(name.clone()) {
+        if chat_is_ws(c) || c == 60 || c == 62 { return false }
+    }
+    true
+}
+
+// One plain JSON value as text (flint_arg): values
+// that parse as JSON keep their type (serde Value
+// spelling); anything else is a string.
+pub fn chat_flint_arg(raw: str) -> str {
+    if chat_json_parse(raw.clone()) is .Some(v) {
+        return chat_value_dump(v.clone())
+    }
+    chat_json_escape(raw.clone())
+}
+
+// Flint reply calls:
+// <tool_call>name<arg_key>k</arg_key><arg_value>v
+// </arg_value>...</tool_call>.
+priv fn chat_flint_from(text: str, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let start = if chat_find_from(text.clone(), CHAT_TAG, from) is .Some(p) { p } else { return .None }
+    let rest = chat_slice(text.clone(), start, text.len())
+    let calls: Vec<(str, str)> = Vec.new()
+    let end = start
+    while true {
+        rest = chat_trim_start(rest.clone())
+        if rest.is_empty() { break }
+        let after_tag = if chat_strip_prefix(rest.clone(), CHAT_TAG) is .Some(x) { x } else { return .None }
+        let (body, tail) = if chat_split_once(after_tag.clone(), "</tool_call>") is .Some(r) { r } else { return .None }
+        end = text.len() - tail.len()
+        rest = tail.clone()
+        let at = if chat_find(body.clone(), "<arg_key>") is .Some(q) { q } else { body.len() }
+        let name = chat_trim(chat_slice(body.clone(), 0, at))
+        if !chat_valid_tool_name(name.clone()) { return .None }
+        let args = "{"
+        let b = chat_slice(body.clone(), at, body.len())
+        let first = true
+        while true {
+            let step0 = chat_strip_prefix(b.clone(), "<arg_key>")
+            if !(step0 is .Some(_)) { break }
+            let x0 = if step0 is .Some(r) { r } else { break }
+            let (k, x1) = if chat_split_once(x0.clone(), "</arg_key>") is .Some(r) { r } else { return .None }
+            let x2 = if chat_strip_prefix(x1.clone(), "<arg_value>") is .Some(r) { r } else { return .None }
+            let (v, x3) = if chat_split_once(x2.clone(), "</arg_value>") is .Some(r) { r } else { return .None }
+            b = x3.clone()
+            if !first { args = "${args}," }
+            first = false
+            args = "${args}${chat_json_escape(chat_trim(k.clone()))}:${chat_flint_arg(v.clone())}"
+        }
+        if !chat_trim(b.clone()).is_empty() { return .None }
+        args = "${args}}"
+        calls.push((name.clone(), args.clone()))
+    }
+    if calls.is_empty() { return .None }
+    .Some((start, end, (chat_trim_end(chat_slice(text.clone(), 0, start)), calls)))
+}
+
+priv fn chat_flint_calls(text: str) -> Option<(str, Vec<(str, str)>)> {
+    let job = ChatParseJob { kind: 0, p: "", block: "", allow_trailing: false }
+    chat_parse_after_think(job, text.clone(), " thinking", "</think>")
+}
+
+// A <{p}{block}> block of <{p}invoke name=".."> items
+// with <{p}parameter name=".." string="true|false">
+// (DeepSeek DSML, GigaChat 4 GCML).
+pub fn chat_markup_calls(text: str, p: str, block: str) -> Option<(str, Vec<(str, str)>)> {
+    let job = ChatParseJob { kind: 1, p: p.clone(), block: block.clone(), allow_trailing: false }
+    chat_parse_after_think(job, text.clone(), "<think>", "</think>")
+}
+
+// DeepSeek reply calls (ds_calls).
+pub fn chat_ds_calls(text: str) -> Option<(str, Vec<(str, str)>)> {
+    chat_markup_calls(text.clone(), "｜DSML｜ ", "calls")
+}
+
+priv fn chat_markup_from(text: str, p: str, block: str, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let open = "<${p}${block}>"
+    let close = "</${p}${block}>"
+    let inv = "<${p}invoke name=\""
+    let inv_end = "</${p}invoke>"
+    let par = "<${p}parameter name=\""
+    let par_end = "</${p}parameter>"
+    let start = if chat_find_from(text.clone(), open.clone(), from) is .Some(q) { q } else { return .None }
+    let rest = chat_slice(text.clone(), start + open.len(), text.len())
+    let calls: Vec<(str, str)> = Vec.new()
+    let end = start
+    while true {
+        rest = chat_trim_start(rest.clone())
+        if chat_strip_prefix(rest.clone(), close.clone()) is .Some(x) {
+            if !chat_trim(x.clone()).is_empty() || calls.is_empty() { return .None }
+            end = text.len() - x.len()
+            break
+        }
+        let after_inv = if chat_strip_prefix(rest.clone(), inv.clone()) is .Some(r) { r } else { return .None }
+        let (name, r0) = if chat_split_once(after_inv.clone(), "\">") is .Some(rr) { rr } else { return .None }
+        if chat_trim(name.clone()).is_empty() { return .None }
+        let args: Vec<(str, ChatJson)> = Vec.new()
+        let r = r0.clone()
+        let done = false
+        while !done {
+            r = chat_trim_start(r.clone())
+            if chat_strip_prefix(r.clone(), inv_end.clone()) is .Some(x) {
+                rest = x.clone()
+                done = true
+                break
+            }
+            let after_par = if chat_strip_prefix(r.clone(), par.clone()) is .Some(rr) { rr } else { return .None }
+            let (head, x) = if chat_split_once(after_par.clone(), "\">") is .Some(rr) { rr } else { return .None }
+            let (k, string) = if chat_split_once(head.clone(), "\" string=\"") is .Some(rr) { rr } else { return .None }
+            let (v, x2) = if chat_split_once(x.clone(), par_end.clone()) is .Some(rr) { rr } else { return .None }
+            r = x2.clone()
+            let parsed: ChatJson = if string == "true" {
+                .Str(v.clone())
+            } else if chat_json_parse(v.clone()) is .Some(j) {
+                j.clone()
+            } else { .Str(v.clone()) }
+            args.push((k.clone(), parsed))
+        }
+        calls.push((name.clone(), chat_json_tool_args(.Obj(args))))
+    }
+    .Some((start, end, (chat_trim_end(chat_slice(text.clone(), 0, start)), calls)))
+}
+
+// {"name": .., "arguments": {..}}; arguments given as
+// a JSON string are accepted too.
+priv fn chat_json_call_value(v: ChatJson) -> Option<(str, str)> {
+    let name0 = if chat_json_as_str(chat_json_get(v.clone(), "name")) is .Some(n) { n } else { return .None }
+    let name = chat_trim(name0.clone())
+    if name.is_empty() { return .None }
+    let argnode = chat_json_get(v.clone(), "arguments")
+    let args: ChatJson = if argnode is .Str(s) {
+        if chat_json_parse(s.clone()) is .Some(x) { x.clone() } else { return .None }
+    } else { argnode.clone() }
+    if !(args is .Obj(_)) { return .None }
+    .Some((name.clone(), chat_json_tool_args(args.clone())))
+}
+
+priv fn chat_json_from(text: str, allow_trailing: bool, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let start = if chat_find_from(text.clone(), CHAT_TAG, from) is .Some(p) { p } else { return .None }
+    let rest = chat_slice(text.clone(), start, text.len())
+    let calls: Vec<(str, str)> = Vec.new()
+    let end = start
+    while true {
+        rest = chat_trim_start(rest.clone())
+        if rest.is_empty() { break }
+        let after_open = if chat_strip_prefix(rest.clone(), CHAT_TAG) is .Some(x) {
+            x.clone()
+        } else if allow_trailing {
+            break
+        } else { return .None }
+        let step = chat_json_parse_at(after_open.clone(), 0)
+        if !(step is .Some(_)) {
+            if allow_trailing { break } else { return .None }
+        }
+        let (v, off) = if step is .Some(r) { r } else { return .None }
+        let after_val = chat_slice(after_open.clone(), off, after_open.len())
+        let after_close = if chat_strip_prefix(chat_trim_start(after_val.clone()), "</tool_call>") is .Some(x) {
+            x.clone()
+        } else if allow_trailing {
+            break
+        } else { return .None }
+        let call = chat_json_call_value(v.clone())
+        if !(call is .Some(_)) {
+            if allow_trailing { break } else { return .None }
+        }
+        let c = if call is .Some(x) { x } else { return .None }
+        end = text.len() - after_close.len()
+        calls.push(c.clone())
+        rest = after_close.clone()
+    }
+    if calls.is_empty() { return .None }
+    .Some((start, end, (chat_trim_end(chat_slice(text.clone(), 0, start)), calls)))
+}
+
+priv fn chat_parse_json_calls(text: str, allow_trailing: bool) -> Option<(str, Vec<(str, str)>)> {
+    let job = ChatParseJob { kind: 2, p: "", block: "", allow_trailing: allow_trailing }
+    chat_parse_after_think(job, text.clone(), "<think>", "</think>")
+}
+
+// The properties object of the named tool's
+// parameters; Null when the tool is not found.
+priv fn chat_props_for(tools: Vec<ChatJson>, name: str) -> ChatJson {
+    for t in tools {
+        let f = chat_json_get(t.clone(), "function")
+        if chat_json_as_str(chat_json_get(f.clone(), "name")) is .Some(n) {
+            if n == name {
+                return chat_json_get(chat_json_get(f.clone(), "parameters"), "properties")
+            }
+        }
+    }
+    .Null
+}
+
+priv fn chat_tag_bad(tag: str) -> bool {
+    for c in std.bytes.of_str(tag.clone()) {
+        if chat_is_ws(c) || c == 60 || c == 61 { return true }
+    }
+    false
+}
+
+// Opening tag of an XML tool parameter: standard
+// <parameter=key> (bare = false), or tolerant <key>
+// (bare = true) when key is a declared property.
+priv fn chat_xml_param_open(r: str, props: ChatJson) -> Option<(str, str, bool)> {
+    if chat_strip_prefix(r.clone(), "<parameter=") is .Some(rest) {
+        if chat_split_once(rest.clone(), ">") is .Some((k0, after)) {
+            let k = chat_trim(k0.clone())
+            if k.is_empty() { return .None }
+            return .Some((k.clone(), after.clone(), false))
+        }
+        return .None
+    }
+    if chat_strip_prefix(r.clone(), "<") is .Some(rest) {
+        if !rest.starts_with("/") {
+            if chat_split_once(rest.clone(), ">") is .Some((raw, after)) {
+                let tag = chat_trim(raw.clone())
+                if !tag.is_empty() && !chat_tag_bad(tag.clone())
+                    && !(chat_json_get(props.clone(), tag.clone()) is .Null) {
+                    return .Some((tag.clone(), after.clone(), true))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Closing tag of an XML tool parameter: <parameter=
+// key> closes only on </parameter>, while a bare
+// <key> closes on </key> or </parameter>, whichever
+// comes first.
+priv fn chat_xml_param_close(x: str, key: str, bare: bool) -> Option<(str, str)> {
+    let alt = "</${key}>"
+    let std_pos = chat_find(x.clone(), "</parameter>")
+    if !bare {
+        if std_pos is .Some(p) {
+            return .Some((chat_slice(x.clone(), 0, p), chat_slice(x.clone(), p + 12, x.len())))
+        }
+        return .None
+    }
+    let alt_pos = chat_find(x.clone(), alt.clone())
+    if std_pos is .Some(a) {
+        if alt_pos is .Some(b) {
+            if a <= b {
+                return .Some((chat_slice(x.clone(), 0, a), chat_slice(x.clone(), a + 12, x.len())))
+            }
+            return .Some((chat_slice(x.clone(), 0, b), chat_slice(x.clone(), b + alt.len(), x.len())))
+        }
+        return .Some((chat_slice(x.clone(), 0, a), chat_slice(x.clone(), a + 12, x.len())))
+    }
+    if alt_pos is .Some(b) {
+        return .Some((chat_slice(x.clone(), 0, b), chat_slice(x.clone(), b + alt.len(), x.len())))
+    }
+    .None
+}
+
+priv fn chat_xml_value(v: str, prop: ChatJson) -> ChatJson {
+    let v1 = if v.starts_with("\n") { chat_slice(v.clone(), 1, v.len()) } else { v.clone() }
+    let v2 = if v1.ends_with("\n") { chat_slice(v1.clone(), 0, v1.len() - 1) } else { v1.clone() }
+    if chat_json_as_str(chat_json_get(prop.clone(), "type")) is .Some(t) {
+        if t == "string" { return .Str(v2.clone()) }
+    }
+    if chat_json_parse(v2.clone()) is .Some(x) { return x.clone() }
+    let t = chat_trim(v2.clone())
+    if t == "True" { return .Bool(true) }
+    if t == "False" { return .Bool(false) }
+    if t == "None" { return .Null }
+    .Str(v2.clone())
+}
+
+// Repair unambiguous argument shapes against the
+// declared parameter schema (repair_json_schema).
+pub fn chat_repair_json_schema(v: ChatJson, schema: ChatJson) -> ChatJson {
+    let kind: Option<str> = if chat_json_as_str(chat_json_get(schema.clone(), "type")) is .Some(k) {
+        .Some(k.clone())
+    } else if !(chat_json_get(schema.clone(), "properties") is .Null) {
+        .Some("object")
+    } else if !(chat_json_get(schema.clone(), "items") is .Null) {
+        .Some("array")
+    } else { .None }
+    if kind is .Some("object") {
+        if v is .Obj(pairs) {
+            let props = chat_json_get(schema.clone(), "properties")
+            let out: Vec<(str, ChatJson)> = Vec.new()
+            for (k, x) in pairs {
+                out.push((k.clone(), chat_repair_json_schema(x.clone(), chat_json_get(props.clone(), k.clone()))))
+            }
+            return .Obj(out)
+        }
+    }
+    if kind is .Some("array") {
+        if v is .Arr(items) {
+            let items_schema = chat_json_get(schema.clone(), "items")
+            if items_schema is .Null { return v.clone() }
+            let out: Vec<ChatJson> = Vec.new()
+            for x in items {
+                out.push(chat_repair_json_schema(x.clone(), items_schema.clone()))
+            }
+            return .Arr(out)
+        }
+    }
+    if kind is .Some("number") || kind is .Some("integer") {
+        if v is .Str(s) {
+            if chat_json_parse(chat_trim(s.clone())) is .Some(.Num(tx)) {
+                if kind is .Some("number") || chat_num_is_int(tx.clone()) {
+                    return .Num(tx.clone())
+                }
+            }
+            return v.clone()
+        }
+    }
+    v.clone()
+}
+
+// <function=name> with <parameter=key>\nvalue\n
+// </parameter> items. A value is a string when the
+// tool's schema says so, else JSON if it parses as
+// JSON, else a string.
+priv fn chat_xml_call(inner: str, tools: Vec<ChatJson>) -> Option<(str, str)> {
+    let t0 = chat_trim_start(inner.clone())
+    let after = if chat_strip_prefix(t0.clone(), "<function=") is .Some(x) { x } else { return .None }
+    let (name, r0) = if chat_split_once(after.clone(), ">") is .Some(rr) { rr } else { return .None }
+    let props = chat_props_for(tools.clone(), name.clone())
+    let args: Vec<(str, ChatJson)> = Vec.new()
+    let r = r0.clone()
+    while true {
+        r = chat_trim_start(r.clone())
+        if chat_strip_prefix(r.clone(), "</function>") is .Some(x) {
+            if !chat_trim(x.clone()).is_empty() { return .None }
+            break
+        }
+        let (k, x, bare) = if chat_xml_param_open(r.clone(), props.clone()) is .Some(rr) { rr } else { return .None }
+        let (v, x2) = if chat_xml_param_close(x.clone(), k.clone(), bare) is .Some(rr) { rr } else { return .None }
+        r = x2.clone()
+        let schema = chat_json_get(props.clone(), k.clone())
+        args.push((k.clone(), chat_repair_json_schema(chat_xml_value(v.clone(), schema.clone()), schema.clone())))
+    }
+    .Some((name.clone(), chat_json_tool_args(.Obj(args))))
+}
+
+// The open call of partial_calls: r is the text after
+// its <tool_call>.
+priv fn chat_xml_partial(r_in: str, tools: Vec<ChatJson>) -> Option<(str, str)> {
+    let t0 = chat_trim_start(r_in.clone())
+    let after = if chat_strip_prefix(t0.clone(), "<function=") is .Some(x) { x } else { return .None }
+    let (name, r0) = if chat_split_once(after.clone(), ">") is .Some(rr) { rr } else { return .None }
+    let props: ChatJson = .Null
+    let found = false
+    for t in tools {
+        let f = chat_json_get(t.clone(), "function")
+        if chat_json_as_str(chat_json_get(f.clone(), "name")) is .Some(n) {
+            if n == name {
+                props = chat_json_get(chat_json_get(f.clone(), "parameters"), "properties")
+                found = true
+            }
+        }
+    }
+    if !found { return .None }
+    let s = "{"
+    let saw_param = false
+    let r = r0.clone()
+    while true {
+        let step = chat_xml_param_open(chat_trim_start(r.clone()), props.clone())
+        if !(step is .Some(_)) { break }
+        let (k, x, bare) = if step is .Some(rr) { rr } else { break }
+        saw_param = true
+        let sep = if s.len() > 1 { ", " } else { "" }
+        if chat_xml_param_close(x.clone(), k.clone(), bare) is .Some((v, x2)) {
+            let schema = chat_json_get(props.clone(), k.clone())
+            let value = chat_repair_json_schema(chat_xml_value(v.clone(), schema.clone()), schema.clone())
+            s = "${s}${sep}${chat_json_escape(k.clone())}: ${chat_json_tool_args(value.clone())}"
+            r = x2.clone()
+            continue
+        }
+        if chat_json_as_str(chat_json_get(chat_json_get(props.clone(), k.clone()), "type")) is .Some("string") {
+            // Hold back a tail that could still be the
+            // closing tag, with or without its
+            // preceding newline.
+            let v = if x.starts_with("\n") { chat_slice(x.clone(), 1, x.len()) } else { x.clone() }
+            let ends: Vec<str> = Vec.new()
+            ends.push("\n</parameter>")
+            ends.push("</parameter>")
+            if bare {
+                ends.push("\n</${k}>")
+                ends.push("</${k}>")
+            }
+            let hold = 0u64
+            for e in ends {
+                let maxn = if e.len() < v.len() { e.len() } else { v.len() }
+                let n = maxn
+                while n >= 1 {
+                    if v.ends_with(chat_slice(e.clone(), 0, n)) {
+                        if n > hold { hold = n }
+                        break
+                    }
+                    n = n - 1
+                }
+            }
+            let q = chat_json_escape(chat_slice(v.clone(), 0, v.len() - hold))
+            let q2 = chat_slice(q.clone(), 0, q.len() - 1)
+            s = "${s}${sep}${chat_json_escape(k.clone())}: ${q2}"
+        }
+        break
+    }
+    // Hold back the opening { until a valid parameter
+    // or </function> is seen.
+    if !saw_param && !chat_trim_start(r.clone()).starts_with("</function>") {
+        return .None
+    }
+    .Some((name.clone(), s.clone()))
+}
+
+// Tool calls in a reply: the visible text and the
+// name and arguments (JSON text) of each call
+// (Template::parse_calls).
+pub fn chat_template_parse_calls(t: ChatTemplate, text: str, tools: Vec<ChatJson>) -> Option<(str, Vec<(str, str)>)> {
+    if t is .MiniCpm5 { return chat_minicpm5_calls(text.clone(), tools.clone(), false) }
+    if t is .Ds { return chat_ds_calls(text.clone()) }
+    if t is .Flint { return chat_flint_calls(text.clone()) }
+    if (t is .Json { reasoning: _, hybrid: _ }) || (t is .MellumInstruct) {
+        return chat_parse_json_calls(text.clone(), false)
+    }
+    let start = if chat_find(text.clone(), CHAT_TAG) is .Some(p) { p } else { return .None }
+    let rest = chat_slice(text.clone(), start, text.len())
+    let calls: Vec<(str, str)> = Vec.new()
+    while true {
+        rest = chat_trim_start(rest.clone())
+        if rest.is_empty() { break }
+        let after = if chat_strip_prefix(rest.clone(), CHAT_TAG) is .Some(x) { x } else { return .None }
+        let (inner, tail) = if chat_split_once(after.clone(), "</tool_call>") is .Some(r) { r } else { return .None }
+        let call = if chat_xml_call(inner.clone(), tools.clone()) is .Some(c) { c } else { return .None }
+        calls.push(call.clone())
+        rest = tail.clone()
+    }
+    .Some((chat_trim_end(chat_slice(text.clone(), 0, start)), calls))
+}
+
+// The calls of a reply that broke off inside a later
+// call or went on past its calls
+// (Template::finished_calls).
+pub fn chat_template_finished_calls(t: ChatTemplate, text: str, tools: Vec<ChatJson>) -> Option<(str, Vec<(str, str)>)> {
+    if t is .MiniCpm5 { return chat_minicpm5_calls(text.clone(), tools.clone(), true) }
+    if (t is .Ds) || (t is .Flint) { return .None }
+    if (t is .Json { reasoning: _, hybrid: _ }) || (t is .MellumInstruct) {
+        return chat_parse_json_calls(text.clone(), true)
+    }
+    let end = if chat_rfind(text.clone(), "</tool_call>") is .Some(p) { p + 12 } else { return .None }
+    chat_template_parse_calls(t.clone(), chat_slice(text.clone(), 0, end), tools.clone())
+}
+
+// The calls of a reply that is still being written,
+// as (name, arguments) for a stream
+// (Template::partial_calls).
+pub fn chat_template_partial_calls(t: ChatTemplate, text: str, tools: Vec<ChatJson>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if t is .MiniCpm5 {
+        if chat_template_finished_calls(t.clone(), text.clone(), tools.clone()) is .Some((_, calls)) {
+            return calls.clone()
+        }
+        return out
+    }
+    if (t is .Ds) || (t is .Flint) { return out }
+    if (t is .Json { reasoning: _, hybrid: _ }) || (t is .MellumInstruct) {
+        if chat_parse_json_calls(text.clone(), true) is .Some((_, calls)) {
+            return calls.clone()
+        }
+        return out
+    }
+    let start = if chat_find(text.clone(), CHAT_TAG) is .Some(p) { p } else { return out }
+    let rest = chat_slice(text.clone(), start, text.len())
+    while true {
+        let trimmed = chat_trim_start(rest.clone())
+        let r = if chat_strip_prefix(trimmed.clone(), CHAT_TAG) is .Some(x) { x } else { break }
+        if chat_split_once(r.clone(), "</tool_call>") is .Some((inner, after)) {
+            if chat_xml_call(inner.clone(), tools.clone()) is .Some(c) {
+                out.push(c.clone())
+            } else { break }
+            rest = after.clone()
+        } else {
+            if chat_xml_partial(r.clone(), tools.clone()) is .Some(c) {
+                out.push(c.clone())
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn chat_name_bad(name: str) -> bool {
+    for c in std.bytes.of_str(name.clone()) {
+        if c == 60 || c == 62 || c == 34 || c == 13 || c == 10 { return true }
+    }
+    false
+}
+
+priv fn chat_parse_minicpm5_call(text: str, tools: Vec<ChatJson>) -> Option<((str, str), str)> {
+    let after_call = if chat_strip_prefix(text.clone(), CHAT_MINICPM5_CALL) is .Some(x) { x } else { return .None }
+    let (name, rest0) = if chat_split_once(after_call.clone(), "\">") is .Some(r) { r } else { return .None }
+    if name.is_empty() || chat_name_bad(name.clone()) { return .None }
+    let props = chat_props_for(tools.clone(), name.clone())
+    let args: Vec<(str, ChatJson)> = Vec.new()
+    let rest = rest0.clone()
+    while true {
+        rest = chat_trim_start(rest.clone())
+        if chat_strip_prefix(rest.clone(), "</function>") is .Some(after) {
+            return .Some(((name.clone(), chat_json_tool_args(.Obj(args))), after.clone()))
+        }
+        let after_param = if chat_strip_prefix(rest.clone(), "<param name=\"") is .Some(x) { x } else { return .None }
+        let (key, raw) = if chat_split_once(after_param.clone(), "\">") is .Some(r) { r } else { return .None }
+        if key.is_empty() || chat_name_bad(key.clone()) { return .None }
+        let prop = chat_json_get(props.clone(), key.clone())
+        if raw.starts_with("<![CDATA[") {
+            let value = ""
+            let tail = raw.clone()
+            while true {
+                let stepc = chat_strip_prefix(tail.clone(), "<![CDATA[")
+                if !(stepc is .Some(_)) { break }
+                let cdata = if stepc is .Some(r) { r } else { break }
+                let (part, after2) = if chat_split_once(cdata.clone(), "]]>") is .Some(r) { r } else { return .None }
+                value = "${value}${part}"
+                tail = after2.clone()
+            }
+            let parsed: ChatJson = if chat_json_as_str(chat_json_get(prop.clone(), "type")) is .Some("string") {
+                .Str(value.clone())
+            } else {
+                chat_xml_value(value.clone(), prop.clone())
+            }
+            let after3 = if chat_strip_prefix(chat_trim_start(tail.clone()), "</param>") is .Some(x) { x } else { return .None }
+            args.push((key.clone(), parsed))
+            rest = after3.clone()
+        } else {
+            let (value, after) = if chat_split_once(raw.clone(), "</param>") is .Some(r) { r } else { return .None }
+            if value.contains("<param name=\"") || value.contains("</function>") { return .None }
+            args.push((key.clone(), chat_xml_value(value.clone(), prop.clone())))
+            rest = after.clone()
+        }
+    }
+    .None
+}
+
+priv fn chat_minicpm5_calls(text: str, tools: Vec<ChatJson>, finished_only: bool) -> Option<(str, Vec<(str, str)>)> {
+    // A leading reasoning block may contain examples
+    // of the tool syntax.
+    let from = if chat_trim_start(text.clone()).starts_with("<think>") {
+        if chat_find(text.clone(), "</think>") is .Some(p) { p + 8 } else { return .None }
+    } else { 0 }
+    let content = chat_slice(text.clone(), 0, from)
+    let rest = chat_slice(text.clone(), from, text.len())
+    let calls: Vec<(str, str)> = Vec.new()
+    while true {
+        let fs = chat_find(rest.clone(), CHAT_MINICPM5_CALL)
+        if !(fs is .Some(_)) { break }
+        let start = if fs is .Some(v) { v } else { break }
+        content = "${content}${chat_slice(rest.clone(), 0, start)}"
+        let sub = chat_slice(rest.clone(), start, rest.len())
+        if chat_parse_minicpm5_call(sub.clone(), tools.clone()) is .Some((call, after)) {
+            calls.push(call.clone())
+            rest = after.clone()
+        } else if finished_only {
+            rest = ""
+            break
+        } else { return .None }
+    }
+    content = "${content}${rest}"
+    if calls.is_empty() { return .None }
+    .Some((content.clone(), calls))
+}
+
+// ---------------------------------------------------------------------------
+// Hold and Think (src/chat.rs): the streaming
+// holdback over a stop list and the think-block
+// splitter. The oracle's &mut methods become
+// move-in / move-out function pairs (declared in
+// the header). Also no_generation and strftime_now,
+// the two pure Jinja-support helpers: strftime_now
+// takes the seconds since the epoch as a parameter
+// where the oracle reads the clock (declared).
+// ---------------------------------------------------------------------------
+
+pub struct ChatHold {
+    pub text: str,
+    pub sent: u64,
+    pub held: bool,
+    pub no_tag: bool,
+    pub tag: str,
+    pub stops: Vec<str>,
+    pub matched: Option<u64>,
+    pub stopped: bool,
+}
+
+// Hold::new: holds back from the call tag when tag
+// is set.
+pub fn chat_hold_new(tag: bool, stops: Vec<str>) -> ChatHold {
+    ChatHold {
+        text: "", sent: 0, held: false, no_tag: !tag, tag: "",
+        stops: stops.clone(), matched: .None, stopped: false,
+    }
+}
+
+// Hold::tagged: holds back from tag instead of
+// <tool_call>.
+pub fn chat_hold_tagged(mut h: ChatHold, tag: str) {
+    h.tag = tag.clone()
+}
+
+// The tag in force: the default when none was set.
+pub fn chat_hold_tag_of(h: ChatHold) -> str {
+    if h.tag.is_empty() { CHAT_TAG } else { h.tag.clone() }
+}
+
+priv fn chat_is_boundary(b: Vec<u8>, n: u64) -> bool {
+    n == 0 || n >= b.len() || b[n] < 128 || b[n] >= 192
+}
+
+// The longest end of text that could be the start
+// of s: the longest proper char-boundary prefix of
+// s that text ends with.
+priv fn chat_prefix_tail(text: str, s: str) -> u64 {
+    let sb = std.bytes.of_str(s.clone())
+    if sb.len() == 0 { return 0 }
+    let n = sb.len() - 1
+    while n >= 1 {
+        if chat_is_boundary(sb.clone(), n) && text.ends_with(chat_slice(s.clone(), 0, n)) {
+            return n
+        }
+        n = n - 1
+    }
+    0
+}
+
+// Hold::tail.
+priv fn chat_hold_tail(h: ChatHold) -> u64 {
+    let best = 0u64
+    if !h.no_tag {
+        let n = chat_prefix_tail(h.text.clone(), chat_hold_tag_of(h.clone()))
+        if n > best { best = n }
+    }
+    for s in h.stops {
+        let n = chat_prefix_tail(h.text.clone(), s.clone())
+        if n > best { best = n }
+    }
+    best
+}
+
+// Hold::push: adds a piece of the reply; returns
+// the text that is safe to send now.
+pub fn chat_hold_push(mut h: ChatHold, piece: str) -> str {
+    let from = h.sent
+    if h.stopped { return "" }
+    h.text = "${h.text}${piece}"
+    // A stop string starts in the unsent text: a
+    // tail that could start one is never sent.
+    let reg = chat_slice(h.text.clone(), from, h.text.len())
+    let best: Option<(u64, u64)> = .None
+    let idx = 0u64
+    for s in h.stops {
+        if chat_find(reg.clone(), s.clone()) is .Some(p) {
+            if best is .Some((bp, _)) {
+                if p < bp { best = .Some((p, idx)) }
+            } else {
+                best = .Some((p, idx))
+            }
+        }
+        idx = idx + 1
+    }
+    if best is .Some((p, i)) {
+        h.text = chat_slice(h.text.clone(), 0, from + p)
+        h.matched = .Some(i)
+        h.stopped = true
+    }
+    if !h.held {
+        let tagpos: Option<u64> = if h.no_tag {
+            .None
+        } else {
+            chat_find_from(h.text.clone(), chat_hold_tag_of(h.clone()), from)
+        }
+        if tagpos is .Some(p) {
+            h.held = true
+            h.sent = p
+        } else if h.stopped {
+            h.sent = h.text.len()
+        } else {
+            let cand = h.text.len() - chat_hold_tail(h.clone())
+            h.sent = if cand > from { cand } else { from }
+        }
+    }
+    chat_slice(h.text.clone(), from, h.sent)
+}
+
+// Hold::stop_sequence: the stop sequence that ended
+// the reply, if any.
+pub fn chat_hold_stop_sequence(h: ChatHold) -> Option<str> {
+    if h.matched is .Some(i) {
+        return .Some(h.stops[i].clone())
+    }
+    .None
+}
+
+// Hold::rest: the text not sent yet.
+pub fn chat_hold_rest(h: ChatHold) -> str {
+    chat_slice(h.text.clone(), h.sent, h.text.len())
+}
+
+// Hold::rest_of: unsent text after complete tool
+// markup was removed from a reply.
+pub fn chat_hold_rest_of(h: ChatHold, content: str) -> str {
+    let sent_text = chat_slice(h.text.clone(), 0, h.sent)
+    if chat_strip_prefix(content.clone(), sent_text.clone()) is .Some(x) {
+        return x.clone()
+    }
+    ""
+}
+
+pub struct ChatThink {
+    pub open: bool,
+    pub lead: bool,
+    pub start: bool,
+    pub rlead: bool,
+    pub buf: str,
+}
+
+// Think::new: open when the reply starts inside an
+// open think block.
+pub fn chat_think_new(open: bool) -> ChatThink {
+    ChatThink { open: open, lead: false, start: !open, rlead: false, buf: "" }
+}
+
+// Think::answer: the answer without the blank lines
+// after </think>.
+priv fn chat_think_answer(mut t: ChatThink, a: str) -> str {
+    if !t.lead { return a.clone() }
+    let tr = chat_trim_nl_start(a.clone())
+    t.lead = tr.is_empty()
+    tr.clone()
+}
+
+// Think::feed: (reasoning, answer) that are safe to
+// send after adding piece.
+pub fn chat_think_feed(mut t: ChatThink, piece: str) -> (str, str) {
+    t.buf = "${t.buf}${piece}"
+    // A template that does not open the block leaves
+    // the model to write <think> itself.
+    if t.start {
+        let tr = chat_trim_start(t.buf.clone())
+        if tr.len() < 7 && "<think>".starts_with(tr.clone()) {
+            return ("", "")
+        }
+        t.start = false
+        if chat_strip_prefix(tr.clone(), "<think>") is .Some(r) {
+            t.buf = r.clone()
+            t.open = true
+            t.rlead = true
+        }
+    }
+    // The newlines after a model-written <think>,
+    // which may come in later pieces.
+    if t.rlead {
+        let tr = chat_trim_nl_start(t.buf.clone())
+        if tr.is_empty() {
+            t.buf = ""
+            return ("", "")
+        }
+        t.buf = tr.clone()
+        t.rlead = false
+    }
+    if !t.open {
+        let b = t.buf.clone()
+        t.buf = ""
+        let a = chat_think_answer(mut t, b.clone())
+        return ("", a.clone())
+    }
+    if chat_find(t.buf.clone(), "</think>") is .Some(p) {
+        t.open = false
+        t.lead = true
+        let r = chat_trim_nl_end(chat_slice(t.buf.clone(), 0, p))
+        let rest = chat_slice(t.buf.clone(), p + 8, t.buf.len())
+        t.buf = ""
+        let a = chat_think_answer(mut t, rest.clone())
+        return (r.clone(), a.clone())
+    }
+    let keep = 0u64
+    let k = 7u64
+    while k >= 1 {
+        if t.buf.ends_with(chat_slice("</think>", 0, k)) {
+            keep = k
+            break
+        }
+        k = k - 1
+    }
+    let cut = t.buf.len() - keep
+    let r = chat_slice(t.buf.clone(), 0, cut)
+    t.buf = chat_slice(t.buf.clone(), cut, t.buf.len())
+    (r.clone(), "")
+}
+
+// Think::finish: what is still held when the reply
+// ends.
+pub fn chat_think_finish(mut t: ChatThink) -> (str, str) {
+    let b = t.buf.clone()
+    t.buf = ""
+    if t.open { return (b.clone(), "") }
+    let a = chat_think_answer(mut t, b.clone())
+    ("", a.clone())
+}
+
+// The word test of no_generation: body starts with
+// w and what follows starts with whitespace, - or %.
+priv fn chat_ng_word(body: str, w: str) -> Option<str> {
+    if chat_strip_prefix(body.clone(), w.clone()) is .Some(r) {
+        if !r.is_empty() {
+            let b = std.bytes.of_str(r.clone())
+            let c = b[0]
+            if chat_is_ws(c) || c == 45 || c == 37 {
+                return .Some(r.clone())
+            }
+        }
+    }
+    .None
+}
+
+// {% generation %} and {% endgeneration %} become
+// {% if true %} and {% endif %} (no_generation).
+pub fn chat_no_generation(src: str) -> str {
+    let out = ""
+    let rest = src.clone()
+    while true {
+        let fi = chat_find(rest.clone(), "{%")
+        if !(fi is .Some(_)) { break }
+        let i = if fi is .Some(v) { v } else { break }
+        let after = chat_slice(rest.clone(), i + 2, rest.len())
+        let a1 = after.clone()
+        while a1.starts_with("-") || a1.starts_with("+") {
+            a1 = chat_slice(a1.clone(), 1, a1.len())
+        }
+        let body = chat_trim_start(a1.clone())
+        out = "${out}${chat_slice(rest.clone(), 0, i + 2 + after.len() - body.len())}"
+        let r_end = chat_ng_word(body.clone(), "endgeneration")
+        if r_end is .Some(r) {
+            out = "${out}endif"
+            rest = r.clone()
+        } else {
+            let r_gen = chat_ng_word(body.clone(), "generation")
+            if r_gen is .Some(r) {
+                out = "${out}if true"
+                rest = r.clone()
+            } else {
+                rest = body.clone()
+            }
+        }
+    }
+    "${out}${rest}"
+}
+
+priv fn chat_div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn chat_rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        if b > 0 { r + b } else { r - b }
+    } else { r }
+}
+
+priv fn chat_month_name(m: i64) -> str {
+    if m == 1 { return "January" }
+    if m == 2 { return "February" }
+    if m == 3 { return "March" }
+    if m == 4 { return "April" }
+    if m == 5 { return "May" }
+    if m == 6 { return "June" }
+    if m == 7 { return "July" }
+    if m == 8 { return "August" }
+    if m == 9 { return "September" }
+    if m == 10 { return "October" }
+    if m == 11 { return "November" }
+    "December"
+}
+
+priv fn chat_pad2(v: i64) -> str {
+    let s = "${v}"
+    if s.len() == 1 { "0${s}" } else { s.clone() }
+}
+
+priv fn chat_pad_space2(v: i64) -> str {
+    let s = "${v}"
+    if s.len() == 1 { " ${s}" } else { s.clone() }
+}
+
+priv fn chat_byte_at(s: str, i: u64) -> u64 {
+    std.bytes.of_str(s.clone())[i].to_u64()
+}
+
+priv fn chat_char_len(b: u64) -> u64 {
+    if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+}
+
+// strftime with %Y %m %d %e %b %B %H %M %S %%, over
+// the supplied seconds since the epoch, in UTC (as
+// the oracle's strftime_now; the oracle reads the
+// clock itself).
+pub fn chat_strftime(fmt: str, t: i64) -> str {
+    let days = chat_div_euclid(t, 86400)
+    let secs = chat_rem_euclid(t, 86400)
+    // Civil date from days since 1970-01-01 (Howard
+    // Hinnant's days_from_civil, inverted).
+    let z = days + 719468
+    let era = chat_div_euclid(z, 146097)
+    let doe = chat_rem_euclid(z, 146097)
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let month = chat_month_name(m)
+    let out = ""
+    let i = 0u64
+    while i < fmt.len() {
+        let c = chat_byte_at(fmt.clone(), i)
+        if c != 37 {
+            let n = chat_char_len(c)
+            out = "${out}${chat_slice(fmt.clone(), i, i + n)}"
+            i = i + n
+            continue
+        }
+        if i + 1 >= fmt.len() {
+            out = "${out}%"
+            i = i + 1
+            continue
+        }
+        let x = chat_byte_at(fmt.clone(), i + 1)
+        let xn = chat_char_len(x)
+        if x == 89 {
+            out = "${out}${y}"
+        } else if x == 109 {
+            out = "${out}${chat_pad2(m)}"
+        } else if x == 100 {
+            out = "${out}${chat_pad2(d)}"
+        } else if x == 101 {
+            out = "${out}${chat_pad_space2(d)}"
+        } else if x == 98 {
+            out = "${out}${chat_slice(month.clone(), 0, 3)}"
+        } else if x == 66 {
+            out = "${out}${month}"
+        } else if x == 72 {
+            out = "${out}${chat_pad2(secs / 3600)}"
+        } else if x == 77 {
+            out = "${out}${chat_pad2(secs / 60 % 60)}"
+        } else if x == 83 {
+            out = "${out}${chat_pad2(secs % 60)}"
+        } else if x == 37 {
+            out = "${out}%"
+        } else {
+            out = "${out}%${chat_slice(fmt.clone(), i + 1, i + 1 + xn)}"
+        }
+        i = i + 1 + xn
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The oracle's chat.rs test modules (think_
+// tests 13, ds_tests 2 of 3, minicpm5_tests 6,
+// flint_tests 3, qwen4_tests 5) ported; three
+// think_tests drive crate::serve::chat_request in
+// Rust, so here they drive chat_msg_from_json /
+// chat_json_parse directly with the same message-
+// level assertions (declared in the header).
+// deepseek_tools (the author's tools/deepseek_ref
+// files plus serve::chat_request) and the first
+// qwen4_detect assertion (the author's tools/
+// qwen4_ref/template.jinja) stay Rust-side. The
+// last five tests are the port's own.
+// ---------------------------------------------------------------------------
+
+priv fn chat_m(role: str, content: str) -> ChatMsg {
+    chat_msg_new(role.clone(), content.clone())
+}
+
+priv fn chat_json_of(text: str) -> ChatJson {
+    if chat_json_parse(text.clone()) is .Some(v) { return v.clone() }
+    .Null
+}
+
+priv fn chat_tools_of(text: str) -> Vec<ChatJson> {
+    let out: Vec<ChatJson> = Vec.new()
+    let v = chat_json_parse(text.clone())
+    if v is .Some(.Arr(items)) { return items.clone() }
+    if v is .Some(x) { out.push(x.clone()) }
+    out
+}
+
+priv fn chat_msg_try(text: str) -> Option<ChatMsg> {
+    let v = chat_json_parse(text.clone())
+    if v is .Some(j) {
+        let r: Option<ChatMsg> = try { .Some(chat_msg_from_json(j.clone())?) } catch { _ => .None }
+        return r
+    }
+    .None
+}
+
+priv fn chat_msg_of(text: str) -> ChatMsg {
+    if chat_msg_try(text.clone()) is .Some(m) { return m.clone() }
+    assert false
+    chat_msg_new("user", "")
+}
+
+priv fn chat_calls_eq(a: Vec<(str, str)>, b: Vec<(str, str)>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn chat_run_think(open: bool, pieces: Vec<str>) -> (str, str) {
+    let t = chat_think_new(open)
+    let r = ""
+    let a = ""
+    for p in pieces {
+        let (x, y) = chat_think_feed(mut t, p.clone())
+        r = "${r}${x}"
+        a = "${a}${y}"
+    }
+    let (x, y) = chat_think_finish(mut t)
+    r = "${r}${x}"
+    a = "${a}${y}"
+    (r.clone(), a.clone())
+}
+
+// The prefix walk of partial_calls_are_prefixes and
+// check_prefixes: at every char boundary, each
+// partial call's name matches and its arguments are
+// a prefix of the finished call's. Returns whether
+// a long string parameter streamed (the println
+// case).
+priv fn chat_prefix_walk(text: str, tools: Vec<ChatJson>, done: Vec<(str, str)>) -> bool {
+    let tb = std.bytes.of_str(text.clone())
+    let grew = false
+    let p = 0u64
+    while p <= text.len() {
+        if chat_is_boundary(tb.clone(), p) {
+            let partial = chat_template_partial_calls(.Xml, chat_slice(text.clone(), 0, p), tools.clone())
+            let k = 0u64
+            for (f, a) in partial {
+                assert f == done[k].0
+                assert done[k].1.starts_with(a.clone())
+                if k == 0 && a.contains("println") { grew = true }
+                k = k + 1
+            }
+        }
+        p = p + 1
+    }
+    grew
+}
+
+// The oracle test's check_prefixes closure, as a
+// module-level function.
+priv fn chat_check_prefixes(text: str, tools: Vec<ChatJson>, want_fn: str) -> ChatJson {
+    let parsed = chat_template_parse_calls(.Xml, text.clone(), tools.clone())
+    if parsed is .Some((_, done)) {
+        assert done.len() == 1
+        assert done[0].0 == want_fn
+        chat_prefix_walk(text.clone(), tools.clone(), done.clone())
+        let partial = chat_template_partial_calls(.Xml, text.clone(), tools.clone())
+        assert chat_calls_eq(partial.clone(), done.clone())
+        return chat_json_of(done[0].1.clone())
+    }
+    assert false
+    .Null
+}
+
+test "chat xml_keeps_every_system_message" {
+    let msgs: Vec<ChatMsg> = [
+        chat_m("system", "A"), chat_m("system", "B"), chat_m("system", "C"),
+        chat_m("user", "hi"), chat_m("system", "D"), chat_m("user", "x"),
+    ]
+    let p = chat_template_render(.Xml, msgs, Vec.new(), false, false, true)
+    assert p.starts_with("<|im_start|>system\nA\nB\nC<|im_end|>\n<|im_start|>user\nhi")
+    assert p.contains("<|im_end|>\n<|im_start|>system\nD<|im_end|>\n<|im_start|>user\nx")
+}
+
+test "chat developer_role_is_system" {
+    assert chat_msg_of("{\"role\":\"developer\",\"content\":\"be brief\"}").role == "system"
+    assert chat_msg_try("{\"role\":\"narrator\",\"content\":\"be brief\"}") is .None
+}
+
+test "chat partial_calls_are_prefixes" {
+    let tools = chat_tools_of("[{\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"},\"content\":{\"type\":\"string\"}}}}}]")
+    let text = "Ok.\n<tool_call>\n<function=write>\n<parameter=path>\na \"b\".rs\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=content>\nfn main() {\n\tprintln!(\"é\");\n}\n\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=write>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>"
+    let parsed = chat_template_parse_calls(.Xml, text.clone(), tools.clone())
+    assert parsed is .Some(_)
+    if parsed is .Some((_, done)) {
+        assert chat_prefix_walk(text.clone(), tools.clone(), done.clone())
+        let partial = chat_template_partial_calls(.Xml, text.clone(), tools.clone())
+        assert chat_calls_eq(partial.clone(), done.clone())
+    }
+    assert chat_template_partial_calls(.Xml, "<tool_call>\n<function=other>\n<parameter=a>\nx", tools.clone()).len() == 0
+}
+
+test "chat xml_integer_items_keep_fractional_and_overflow_strings" {
+    let schema = chat_json_of("{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}")
+    let args = chat_json_of("[\"-3\",\"1.5\",\"18446744073709551616\"]")
+    let repaired = chat_repair_json_schema(args.clone(), schema.clone())
+    assert chat_json_tool_args(repaired.clone()) == "[-3, \"1.5\", \"18446744073709551616\"]"
+}
+
+test "chat xml_tool_arguments_leave_positional_arrays_unchanged" {
+    let tools = chat_tools_of("[{\"type\":\"function\",\"function\":{\"name\":\"move\",\"parameters\":{\"type\":\"object\",\"properties\":{\"point\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}}}}}}}]")
+    let text = "<tool_call>\n<function=move>\n<parameter=point>\n[0.5, 1.5]\n</parameter>\n</function>\n</tool_call>"
+    let parsed = chat_template_parse_calls(.Xml, text.clone(), tools.clone())
+    assert parsed is .Some(_)
+    if parsed is .Some((_, done)) {
+        let args = chat_json_of(done[0].1.clone())
+        assert chat_json_dump(chat_json_get(args.clone(), "point")) == "[0.5, 1.5]"
+        let partial = chat_template_partial_calls(.Xml, text.clone(), tools.clone())
+        assert chat_calls_eq(partial.clone(), done.clone())
+    }
+}
+
+test "chat xml_tool_arguments_repair_numbers_and_keep_declared_arrays" {
+    let tools = chat_tools_of("[{\"type\":\"function\",\"function\":{\"name\":\"key\",\"parameters\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"chord\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}}]")
+    let text = "<tool_call>\n<function=key>\n<parameter=count>\n\"3\"\n</parameter>\n<parameter=chord>\n[\"Ctrl\", \"L\"]\n</parameter>\n</function>\n</tool_call>"
+    let parsed = chat_template_parse_calls(.Xml, text.clone(), tools.clone())
+    assert parsed is .Some(_)
+    if parsed is .Some((_, done)) {
+        let args = chat_json_of(done[0].1.clone())
+        assert chat_json_dump(chat_json_get(args.clone(), "count")) == "3"
+        let chord = chat_json_get(args.clone(), "chord")
+        assert chord is .Arr(_)
+        if chord is .Arr(a) { assert a.len() == 2 }
+        let partial = chat_template_partial_calls(.Xml, text.clone(), tools.clone())
+        assert chat_calls_eq(partial.clone(), done.clone())
+    }
+}
+
+test "chat xml_call_recovers_bare_schema_param_tag_and_avoids_dangling_brace" {
+    let tools = chat_tools_of("[{\"type\":\"function\",\"function\":{\"name\":\"todo\",\"parameters\":{\"properties\":{\"op\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"list\":{\"type\":\"array\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"render\",\"parameters\":{\"properties\":{\"body\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"}}}}}]")
+    // 1. Bare <op> closed by </parameter>.
+    let t1 = "<tool_call>\n<function=todo>\n<op>\ninit\n</parameter>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>"
+    let args = chat_check_prefixes(t1.clone(), tools.clone(), "todo")
+    assert chat_json_as_str(chat_json_get(args.clone(), "op")) == .Some("init")
+    assert !(chat_json_get(args.clone(), "list") is .Null)
+    // 2. Bare <op> closed by </op>, whichever comes first.
+    let t2 = "<tool_call>\n<function=todo>\n<op>\ninit\n</op>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>"
+    let args = chat_check_prefixes(t2.clone(), tools.clone(), "todo")
+    assert chat_json_as_str(chat_json_get(args.clone(), "op")) == .Some("init")
+    assert !(chat_json_get(args.clone(), "list") is .Null)
+    // 3. <parameter=body> containing </body> closes only on </parameter>.
+    let t3 = "<tool_call>\n<function=render>\n<parameter=body>\n<html><body>hi</body></html>\n</parameter>\n<parameter=title>\nDemo\n</parameter>\n</function>\n</tool_call>"
+    let args = chat_check_prefixes(t3.clone(), tools.clone(), "render")
+    assert chat_json_as_str(chat_json_get(args.clone(), "body")) == .Some("<html><body>hi</body></html>")
+    assert chat_json_as_str(chat_json_get(args.clone(), "title")) == .Some("Demo")
+    // 4. Whitespace around a parameter name normalizes.
+    let t4 = "<tool_call>\n<function=todo>\n<parameter=\nop>\ninit\n</parameter>\n</function>\n</tool_call>"
+    let args = chat_check_prefixes(t4.clone(), tools.clone(), "todo")
+    assert chat_json_as_str(chat_json_get(args.clone(), "op")) == .Some("init")
+    // 5. An unknown malformed tag must not leak a dangling {.
+    assert chat_template_partial_calls(.Xml, "<tool_call>\n<function=todo>\n<bogus>\nfoo\n</parameter>", tools.clone()).len() == 0
+    // 6. A zero-arg call once </function> arrives.
+    let zero_partial = chat_template_partial_calls(.Xml, "<tool_call>\n<function=todo>\n</function>", tools.clone())
+    let want_partial: Vec<(str, str)> = [("todo", "{")]
+    assert chat_calls_eq(zero_partial.clone(), want_partial.clone())
+    let zero = chat_template_parse_calls(.Xml, "<tool_call>\n<function=todo>\n</function>\n</tool_call>", tools.clone())
+    assert zero is .Some(_)
+    if zero is .Some((_, done)) {
+        let want: Vec<(str, str)> = [("todo", "{}")]
+        assert chat_calls_eq(done.clone(), want.clone())
+    }
+}
+
+test "chat partial_empty_string_parameter_does_not_leak_closing_tag" {
+    let tools = chat_tools_of("[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"}}}}}]")
+    let close = "</parameter>"
+    let text = "<tool_call>\n<function=edit>\n<parameter=file_path>\nreport.js\n${close}\n<parameter=new_string>\n${close}\n<parameter=old_string>\nlegacy\n${close}\n</function>\n</tool_call>"
+    let parsed = chat_template_parse_calls(.Xml, text.clone(), tools.clone())
+    assert parsed is .Some(_)
+    if parsed is .Some((_, done)) {
+        let args = chat_json_of(done[0].1.clone())
+        assert chat_json_as_str(chat_json_get(args.clone(), "new_string")) == .Some("")
+        assert chat_json_as_str(chat_json_get(args.clone(), "old_string")) == .Some("legacy")
+        let tb = std.bytes.of_str(text.clone())
+        let p = 0u64
+        while p <= text.len() {
+            if chat_is_boundary(tb.clone(), p) {
+                let partial = chat_template_partial_calls(.Xml, chat_slice(text.clone(), 0, p), tools.clone())
+                if partial.len() > 0 {
+                    assert partial.len() == 1
+                    assert partial[0].0 == "edit"
+                    assert done[0].1.starts_with(partial[0].1.clone())
+                }
+            }
+            p = p + 1
+        }
+    }
+}
+
+test "chat image_source_must_be_a_url" {
+    // Adapted from the oracle's serve::chat_request
+    // test to the message level (see the header).
+    assert chat_msg_try("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"/etc/hostname\"}}]}") is .None
+    let m = chat_msg_of("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}")
+    assert m.images.len() == 1
+}
+
+test "chat video_parts_are_tagged_sources_under_one_mark" {
+    // Adapted from the oracle's serve::chat_request
+    // test to the message level (see the header).
+    let parts: Vec<str> = [
+        "{\"type\":\"input_video\",\"input_video\":{\"data\":\"AAAA\"}}",
+        "{\"type\":\"input_video\",\"input_video\":{\"url\":\"data:video/mp4;base64,AAAA\"}}",
+        "{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}",
+    ]
+    for part in parts {
+        let m = chat_msg_of("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what happens?\"},${part}]}")
+        assert m.images.len() == 1
+        assert m.images[0] == "${chat_video_tag()}data:video/mp4;base64,AAAA"
+        assert chat_count_occurrences(m.content.clone(), CHAT_IMAGE_MARK) == 1
+        assert chat_video_source(m.images[0].clone()) == .Some("data:video/mp4;base64,AAAA")
+    }
+    let m = chat_msg_of("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what happens?\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"https://example.com/a.mp4\"}}]}")
+    assert chat_video_source(m.images[0].clone()) == .Some("https://example.com/a.mp4")
+    let bads: Vec<str> = ["/etc/hostname", "file:///etc/hostname", "../x.mp4"]
+    for bad in bads {
+        assert chat_msg_try("{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"${bad}\"}}]}") is .None
+    }
+    let m = chat_msg_of("{\"role\":\"user\",\"content\":[{\"type\":\"input_video\",\"input_video\":{\"data\":\"/etc/hostname\"}}]}")
+    let src = chat_video_source(m.images[0].clone())
+    assert src is .Some(_)
+    if src is .Some(s) { assert s.starts_with("data:video/mp4;base64,") }
+    assert chat_video_source("data:image/png;base64,AA==") is .None
+}
+
+test "chat typed_image_text_is_not_an_image_mark" {
+    // Adapted from the oracle's serve::chat_request
+    // test to the message level (see the header).
+    let m1 = chat_msg_of("{\"role\":\"user\",\"content\":\"<image>\\n<image> what is this?\"}")
+    let m2 = chat_msg_of("{\"role\":\"assistant\",\"content\":\"a cat\"}")
+    let m3 = chat_msg_of("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"and <image>?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}")
+    let all = "${m1.content}${m2.content}${m3.content}"
+    let n = m1.images.len() + m2.images.len() + m3.images.len()
+    assert n == 1
+    assert chat_count_occurrences(all.clone(), chat_image_mark(all.clone())) == 1
+    assert chat_count_occurrences(all.clone(), "<image>") == 3
+}
+
+test "chat splits_across_tokens" {
+    let pieces: Vec<str> = ["hm", " ok\n</th", "ink>", "\n\nHi", "!"]
+    let (r, a) = chat_run_think(true, pieces.clone())
+    assert chat_trim_end(r.clone()) == "hm ok"
+    assert a == "Hi!"
+}
+
+test "chat model_written_think_tag_opens_the_block" {
+    let p1: Vec<str> = ["<th", "ink>\nhm", "</think>\n\n4"]
+    let (r, a) = chat_run_think(false, p1.clone())
+    assert chat_trim_end(r.clone()) == "hm"
+    assert a == "4"
+    let p2: Vec<str> = ["<think>", "\n", "hm</think>", "4"]
+    let (r, a) = chat_run_think(false, p2.clone())
+    assert chat_trim_end(r.clone()) == "hm"
+    assert a == "4"
+    let p3: Vec<str> = ["<b>", "4"]
+    let (r, a) = chat_run_think(false, p3.clone())
+    assert chat_trim_end(r.clone()) == ""
+    assert a == "<b>4"
+    let p4: Vec<str> = ["<"]
+    let (r, a) = chat_run_think(false, p4.clone())
+    assert chat_trim_end(r.clone()) == ""
+    assert a == "<"
+}
+
+test "chat deepseek_plain_chat" {
+    let u: Vec<ChatMsg> = [chat_m("user", "Hi")]
+    assert chat_template_render(.Ds, u.clone(), Vec.new(), true, false, true) == "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+    assert chat_template_render(.Ds, u.clone(), Vec.new(), false, false, true) == "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>"
+    let m: Vec<ChatMsg> = [chat_m("system", "Be brief."), chat_m("user", "Hi"), chat_m("assistant", "Hello."), chat_m("user", "Bye")]
+    assert chat_template_render(.Ds, m.clone(), Vec.new(), false, false, true) == "<｜begin▁of▁sentence｜><｜System｜>Be brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜></think>"
+    let a = chat_m("assistant", "Hello.")
+    a.reasoning = .Some("greet")
+    let m2: Vec<ChatMsg> = [chat_m("system", "Be brief."), chat_m("user", "Hi"), a.clone(), chat_m("user", "Bye")]
+    assert chat_template_render(.Ds, m2.clone(), Vec.new(), true, false, true) == "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+    let r = chat_m("assistant", "Hello!")
+    r.reasoning = .Some("greet")
+    let m3: Vec<ChatMsg> = [chat_m("user", "Hi"), r.clone(), chat_m("user", "Bye")]
+    assert chat_template_render(.Ds, m3.clone(), Vec.new(), true, true, true) == "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>greet</think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+    let m4: Vec<ChatMsg> = [chat_m("system", "Be brief."), chat_m("user", "Hi"), chat_m("assistant", "Hello!"), chat_m("user", "Bye")]
+    assert chat_template_render(.Ds, m4.clone(), Vec.new(), true, true, true) == "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜><think></think>Hello!<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+}
+
+test "chat deepseek_parses_calls" {
+    let t = "<think>a <｜DSML｜ calls> b</think>ok\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">12</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">[1, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    let parsed = chat_template_parse_calls(.Ds, t.clone(), Vec.new())
+    assert parsed is .Some(_)
+    if parsed is .Some((txt, c)) {
+        assert txt == "<think>a <｜DSML｜ calls> b</think>ok"
+        let want: Vec<(str, str)> = [("f", "{\"s\": \"12\", \"n\": [1, 2]}"), ("g", "{}")]
+        assert chat_calls_eq(c.clone(), want.clone())
+    }
+    assert chat_template_parse_calls(.Ds, "plain", Vec.new()) is .None
+    assert chat_template_parse_calls(.Ds, "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">", Vec.new()) is .None
+}
+
+test "chat render_includes_bos_and_the_requested_thinking_mode" {
+    let m: Vec<ChatMsg> = [chat_m("user", "Olá! 123456")]
+    assert chat_template_render(.MiniCpm5, m.clone(), Vec.new(), true, false, true) == "<s><|im_start|>user\nOlá! 123456<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert chat_template_render(.MiniCpm5, m.clone(), Vec.new(), false, false, true) == "<s><|im_start|>user\nOlá! 123456<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+
+test "chat parse_multiple_native_tool_calls_with_cdata" {
+    let tools = chat_tools_of("{\"function\":{\"name\":\"run\",\"parameters\":{\"properties\":{\"code\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}}}")
+    let text = "First.\n<function name=\"run\"><param name=\"code\"><![CDATA[a < b\n</param>]]></param><param name=\"n\">3</param></function>\n<function name=\"run\"><param name=\"code\">second</param><param name=\"n\">7</param></function>"
+    let parsed = chat_template_parse_calls(.MiniCpm5, text.clone(), tools.clone())
+    assert parsed is .Some(_)
+    if parsed is .Some((content, calls)) {
+        assert content == "First.\n\n"
+        assert calls.len() == 2
+        let args = chat_json_of(calls[0].1.clone())
+        assert chat_json_as_str(chat_json_get(args.clone(), "code")) == .Some("a < b\n</param>")
+        assert chat_json_dump(chat_json_get(args.clone(), "n")) == "3"
+    }
+}
+
+test "chat minicpm5_cdata_terminator_round_trips" {
+    let tools = chat_tools_of("{\"function\":{\"name\":\"run\",\"parameters\":{\"properties\":{\"code\":{\"type\":\"string\"}}}}}")
+    let code_args: Vec<(str, ChatJson)> = [("code", .Str("a ]]> b <think>x</think>"))]
+    let call = ChatCall { name: "run", args: .Obj(code_args.clone()) }
+    let xml = chat_minicpm5_call(call.clone())
+    assert xml.contains("]]]]><![CDATA[>")
+    let msg = chat_m("assistant", "")
+    msg.calls.push(call.clone())
+    let msgs: Vec<ChatMsg> = [msg.clone()]
+    let prompt = chat_template_render(.MiniCpm5, msgs.clone(), Vec.new(), false, false, false)
+    assert prompt.starts_with("<s><|im_start|>assistant\n<think>\n\n</think>\n\n<function")
+    let text = "<think>ignore <function name=\"fake\"></function></think>\n${xml}"
+    let parsed = chat_template_parse_calls(.MiniCpm5, text.clone(), tools.clone())
+    assert parsed is .Some(_)
+    if parsed is .Some((_, calls)) {
+        let args = chat_json_of(calls[0].1.clone())
+        assert chat_json_as_str(chat_json_get(args.clone(), "code")) == .Some("a ]]> b <think>x</think>")
+    }
+}
+
+test "chat streaming_holds_native_function_markup" {
+    let hold = chat_hold_new(true, Vec.new())
+    chat_hold_tagged(mut hold, chat_template_call_tag(.MiniCpm5))
+    let visible = ""
+    let text = "Hello\n<function name=\"run\"></function>"
+    let i = 0u64
+    while i < text.len() {
+        visible = "${visible}${chat_hold_push(mut hold, chat_slice(text.clone(), i, i + 1))}"
+        i = i + 1
+    }
+    assert visible == "Hello\n"
+    assert chat_hold_rest(hold.clone()).starts_with("<function name=\"")
+    let parsed = chat_template_parse_calls(.MiniCpm5, hold.text.clone(), Vec.new())
+    assert parsed is .Some(_)
+    if parsed is .Some((content, calls)) {
+        visible = "${visible}${chat_hold_rest_of(hold.clone(), content.clone())}"
+        assert visible == content
+        assert calls[0].0 == "run"
+    }
+}
+
+test "chat minicpm5_keeps_prose_around_completed_calls" {
+    let reply = "before\n<function name=\"first\"></function>\nmiddle\n<function name=\"second\"></function>\nafter"
+    let parsed = chat_template_parse_calls(.MiniCpm5, reply.clone(), Vec.new())
+    assert parsed is .Some(_)
+    if parsed is .Some((content, calls)) {
+        assert content == "before\n\nmiddle\n\nafter"
+        let want: Vec<(str, str)> = [("first", "{}"), ("second", "{}")]
+        assert chat_calls_eq(calls.clone(), want.clone())
+        let hold = chat_hold_new(true, Vec.new())
+        chat_hold_tagged(mut hold, chat_template_call_tag(.MiniCpm5))
+        assert chat_hold_push(mut hold, reply.clone()) == "before\n"
+        assert chat_hold_rest_of(hold.clone(), content.clone()) == "\nmiddle\n\nafter"
+        let partial = chat_template_partial_calls(.MiniCpm5, hold.text.clone(), Vec.new())
+        assert chat_calls_eq(partial.clone(), calls.clone())
+    }
+}
+
+test "chat minicpm5_retains_finished_call_when_next_cdata_is_cut_off" {
+    let reply = "<function name=\"first\"></function>\nlook\n<function name=\"second\"><param name=\"code\"><![CDATA[</function>"
+    assert chat_template_parse_calls(.MiniCpm5, reply.clone(), Vec.new()) is .None
+    let fin = chat_template_finished_calls(.MiniCpm5, reply.clone(), Vec.new())
+    assert fin is .Some(_)
+    if fin is .Some((content, calls)) {
+        assert content == "\nlook\n"
+        let want: Vec<(str, str)> = [("first", "{}")]
+        assert chat_calls_eq(calls.clone(), want.clone())
+        let partial = chat_template_partial_calls(.MiniCpm5, reply.clone(), Vec.new())
+        assert chat_calls_eq(partial.clone(), calls.clone())
+    }
+}
+
+test "chat flint_plain_chat" {
+    let m: Vec<ChatMsg> = [chat_m("system", "You are helpful."), chat_m("user", "Hi <|user|>")]
+    assert chat_template_render(.Flint, m.clone(), Vec.new(), false, false, true) == "<|system|>You are helpful.<|user|>Hi &lt;|user|&gt;<|assistant|>"
+    let a = chat_m("assistant", "Hello")
+    a.reasoning = .Some("think")
+    let m2: Vec<ChatMsg> = [chat_m("user", "Hi"), a.clone(), chat_m("user", "Bye")]
+    assert chat_template_render(.Flint, m2.clone(), Vec.new(), false, false, true) == "<|user|>Hi<|assistant|> thinkingthink</think>Hello<|user|>Bye<|assistant|>"
+}
+
+test "chat flint_tools" {
+    let tools = chat_tools_of("{\"name\":\"calc\",\"description\":\"do math\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}")
+    let m: Vec<ChatMsg> = [chat_m("user", "What is 2+2?")]
+    assert chat_template_render(.Flint, m.clone(), tools.clone(), false, false, true) == "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>{\"name\": \"calc\", \"description\": \"do math\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}}}}</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call><|user|>What is 2+2?<|assistant|>"
+}
+
+test "chat flint_parses_calls" {
+    let t = "Hel<tool_call>calc<arg_key>x</arg_key><arg_value>2</arg_value></tool_call>"
+    let parsed = chat_template_parse_calls(.Flint, t.clone(), Vec.new())
+    assert parsed is .Some(_)
+    if parsed is .Some((txt, calls)) {
+        assert txt == "Hel"
+        let want: Vec<(str, str)> = [("calc", "{\"x\":2}")]
+        assert chat_calls_eq(calls.clone(), want.clone())
+    }
+    assert chat_template_parse_calls(.Flint, "plain", Vec.new()) is .None
+}
+
+priv fn chat_qwen4_render(effort: str, think: Option<bool>) -> str {
+    let t: ChatTemplate = .Qwen4 { effort: .None }
+    let (t2, th) = chat_template_with_effort(t.clone(), .Some(effort.clone()), think)
+    let use_think = if th is .Some(b) { b } else { true }
+    let u: Vec<ChatMsg> = [chat_m("user", "Hi")]
+    chat_template_render(t2.clone(), u.clone(), Vec.new(), use_think, false, true)
+}
+
+priv fn chat_qwen4_want(e: str, open: str) -> str {
+    "<|im_start|>system\nReasoning effort is set to ${e}.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n${open}"
+}
+
+test "chat qwen4_plain_chat" {
+    let t: ChatTemplate = .Qwen4 { effort: .None }
+    let sys_high = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+    let u: Vec<ChatMsg> = [chat_m("user", "Hi")]
+    assert chat_template_render(t.clone(), u.clone(), Vec.new(), true, false, true) == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+    assert chat_template_render(t.clone(), u.clone(), Vec.new(), false, false, true) == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    let a = chat_m("assistant", "Hello.")
+    a.reasoning = .Some("greet")
+    let m: Vec<ChatMsg> = [chat_m("system", "Be brief."), chat_m("user", "Hi"), a.clone(), chat_m("user", "Bye")]
+    assert chat_template_render(t.clone(), m.clone(), Vec.new(), true, false, true) == "${sys_high}<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"
+    assert chat_template_render(t.clone(), m.clone(), Vec.new(), true, true, true) == "${sys_high}<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"
+    let m2: Vec<ChatMsg> = [chat_m("user", "Hi"), chat_m("assistant", "<think>\ngreet\n</think>\n\nHello.\n")]
+    assert chat_template_render(t.clone(), m2.clone(), Vec.new(), true, false, false) == "${sys_high}<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n"
+}
+
+test "chat qwen4_tools" {
+    let tool = chat_json_of("{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"},\"days\":{\"type\":\"integer\",\"description\":\"Days ahead\"}},\"required\":[\"city\"]}}}")
+    let td = chat_tool_def(tool.clone())?
+    let a = chat_m("assistant", "")
+    a.calls.push(ChatCall { name: "get_weather", args: chat_json_of("{\"city\":\"Paris\",\"days\":3}") })
+    let m: Vec<ChatMsg> = [chat_m("user", "Weather in Paris?"), a.clone(), chat_m("tool", "Sunny, 21C")]
+    let tools: Vec<ChatJson> = [td.clone()]
+    let t: ChatTemplate = .Qwen4 { effort: .None }
+    assert chat_template_render(t.clone(), m.clone(), tools.clone(), true, false, true) == "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>"
+}
+
+test "chat qwen4_detect" {
+    // The oracle test's first assertion reads the
+    // author's tools/qwen4_ref/template.jinja and
+    // stays Rust-side; the two inline-source
+    // assertions port.
+    let q4_km = "{# Qwen4 GGUF variant #}\n{{- 'Reasoning effort is set to ' + effort + '.' -}}\n{{- '<|im_start|>assistant\\n<think>' -}}\n{{- think_completion + content -}}"
+    assert chat_template_detect(.Some(q4_km.clone())) is .Qwen4 { effort: .None }
+    assert chat_template_detect(.Some("{{ 'Reasoning effort is set to high' }}")) is .Xml
+}
+
+test "chat qwen4_effort" {
+    assert chat_qwen4_render("low", .None) == chat_qwen4_want("low", "<think>")
+    assert chat_qwen4_render("xhigh", .Some(true)) == chat_qwen4_want("xhigh", "<think>")
+    assert chat_qwen4_render("off", .None) == chat_qwen4_want("off", "<think></think>")
+    assert chat_qwen4_render("none", .None) == chat_qwen4_want("off", "<think></think>")
+    assert chat_qwen4_render("off", .Some(false)) == chat_qwen4_want("off", "<think></think>")
+    assert chat_qwen4_render("medium", .None) == chat_qwen4_want("high", "<think>")
+    assert chat_qwen4_render("minimal", .None) == chat_qwen4_want("low", "<think>")
+    assert chat_qwen4_render("max", .None) == chat_qwen4_want("xhigh", "<think>")
+    assert chat_qwen4_render("off", .Some(true)) == chat_qwen4_want("off", "<think></think>")
+    assert chat_qwen4_render("low", .Some(false)) == chat_qwen4_want("off", "<think></think>")
+    assert chat_qwen4_render("7", .None) == chat_qwen4_want("high", "<think>")
+    assert chat_qwen4_render("7", .Some(false)) == chat_qwen4_want("off", "<think></think>")
+    let (tx, thx) = chat_template_with_effort(.Xml, .Some("medium"), .None)
+    assert tx is .Xml
+    assert thx is .None
+}
+
+test "chat qwen4_reply_split" {
+    let t: ChatTemplate = .Qwen4 { effort: .None }
+    let u: Vec<ChatMsg> = [chat_m("user", "Hi")]
+    let on = chat_template_render(t.clone(), u.clone(), Vec.new(), true, false, true)
+    let off = chat_template_render(t.clone(), u.clone(), Vec.new(), false, false, true)
+    assert chat_trim_end(on.clone()).ends_with("<think>")
+    assert !chat_trim_end(off.clone()).ends_with("<think>")
+    let p1: Vec<str> = ["hm ok", "</think>", "Hi!"]
+    let (r, a) = chat_run_think(true, p1.clone())
+    assert r == "hm ok"
+    assert a == "Hi!"
+    let p2: Vec<str> = ["Hi!", " there"]
+    let (r, a) = chat_run_think(false, p2.clone())
+    assert r == ""
+    assert a == "Hi! there"
+}
+
+test "chat num_dump_and_tool_args_forms" {
+    let v = chat_json_of("{\"a\": 100.0}")
+    assert chat_json_dump(v.clone()) == "{\"a\": 100}"
+    assert chat_json_tool_args(v.clone()) == "{\"a\": 100.0}"
+    let nz = chat_json_of("-0")
+    assert chat_json_dump(nz.clone()) == "-0"
+    assert chat_json_tool_args(nz.clone()) == "-0.0"
+    let big = chat_json_of("1234567.0")
+    assert chat_json_dump(big.clone()) == "1.23457e+06"
+    let small = chat_json_of("0.0001")
+    assert chat_json_dump(small.clone()) == "0.0001"
+    let e19 = chat_json_of("1e19")
+    assert chat_json_dump(e19.clone()) == "1e+19"
+}
+
+test "chat json_duplicate_keys_keep_first_place_last_value" {
+    let v = chat_json_of("{\"a\":1,\"b\":2,\"a\":3}")
+    assert chat_json_dump(v.clone()) == "{\"a\": 3, \"b\": 2}"
+}
+
+test "chat no_generation_rewrites_generation_tags" {
+    assert chat_no_generation("{% generation %}x{% endgeneration %}") == "{% if true %}x{% endif %}"
+    assert chat_no_generation("{%- generation -%}") == "{%- if true -%}"
+    assert chat_no_generation("{% if x %}y{% endif %}") == "{% if x %}y{% endif %}"
+}
+
+test "chat strftime_formats_supplied_time" {
+    assert chat_strftime("%Y-%m-%d %H:%M:%S", 1767225600) == "2026-01-01 00:00:00"
+    assert chat_strftime("%Y-%m-%d %H:%M:%S", 1767229261) == "2026-01-01 01:01:01"
+    assert chat_strftime("%e %b %B", 1767225600) == " 1 Jan January"
+    assert chat_strftime("%Y-%m-%d", 0) == "1970-01-01"
+    assert chat_strftime("100%%", 0) == "100%"
+}
+
+test "chat template_detect_basics" {
+    assert chat_template_detect(.None) is .Xml
+    assert chat_template_detect(.Some("<｜DSML｜ calls>")) is .Ds
+    assert chat_template_detect(.Some("text <tool_call> and <function= in it")) is .Xml
+    assert chat_template_detect(.Some("x <tool_call> y")) is .Json { reasoning: false, hybrid: false }
+}
