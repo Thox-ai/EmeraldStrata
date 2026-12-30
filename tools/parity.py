@@ -118,7 +118,8 @@ def main():
             failed += not ok
             print(f"{'PASS' if ok else 'FAIL'}  {pathlib.Path(m).name}: {note}", flush=True)
             continue
-        ids = tokens(args.oracle, m, "The quick brown fox jumps over the lazy dog. In 1969, people walked on the Moon")
+        # Long enough for several of the engine's prompt batches, with a partial one.
+        ids = tokens(args.oracle, m, "The quick brown fox jumps over the lazy dog. In 1969, people walked on the Moon. " * 4)
         ok, note = compare(args, m, ids[:-6], ids[-6:])
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {pathlib.Path(m).name}: {note}", flush=True)
@@ -127,7 +128,7 @@ def main():
         import synthetic
         with tempfile.TemporaryDirectory() as d:
             for name, path, vocab in synthetic.write_all(d):
-                prompt = [(7 * i + 3) % vocab for i in range(12)]
+                prompt = [(7 * i * i + 3) % vocab for i in range(75)]
                 cont = [(11 * i + 5) % vocab for i in range(12)]
                 ok, note = compare(args, path, prompt, cont, texts=False)
                 failed += not ok

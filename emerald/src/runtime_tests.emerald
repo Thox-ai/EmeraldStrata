@@ -144,6 +144,12 @@ test "prefill equals stepping, and a fresh state starts over" {
         assert all == last
         assert rt_prefill(m, mut s1, []).len() == 0
         assert s1.pos == 4
+        // Longer than one batch, from the middle of a conversation.
+        let more: Vec<u64> = [(i * 7 + 2) % 12 for i in 0u64..40]
+        all = rt_prefill(m, mut s1, more)
+        for t in more { last = rt_step(m, mut s2, t) }
+        assert all == last
+        assert s1.pos == 44
     }
 }
 

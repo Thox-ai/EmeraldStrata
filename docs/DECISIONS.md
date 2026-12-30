@@ -8,6 +8,7 @@ Tommy Xaypanya asked for the next steps: the queue items that need no GPU, and a
 
 - **A new version, not new files under 0.1.0.** People may hold the published checksums.
 - **Unicode tables printed from the library the original uses.** It normalizes with an older set of Unicode data. A newer table would be more correct and would give different tokens.
+- **One forward pass for batches and single tokens.** A batch of 32 adds one weight row to 32 sums at once, each in index order, so the bits do not depend on the batch size.
 - **Spark's tokenizer is read in the one shape its files use.** Any other setting is refused. A general reader for that format would be mostly untested code.
 - **The unused command types were deleted from `main.emerald`.** They described RustingStrata's options and ran nothing. The Rust branch has them, and each command gets its own when it is ported.
 

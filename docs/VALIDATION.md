@@ -14,7 +14,7 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 
 ## Logits and tokens
 
-`tools/parity.py` gives both engines the same file and token ids, and compares every bit of every logit, once with a 32-bit KV cache and once with a 16-bit one. Rust ran its default CPU path. Each real model saw a prompt and six scored positions; each synthetic one saw 12 and 12.
+`tools/parity.py` gives both engines the same file and token ids, and compares every bit of every logit, once with a 32-bit KV cache and once with a 16-bit one. Rust ran its default CPU path. Each real model saw a prompt of about 80 tokens and six scored positions; each synthetic one saw 75 and 12. For 0.1.0 the prompts were 12 to 18 tokens.
 
 | Model | Formats in the file | Tokens | Logits compared | Bits that differ |
 |---|---|---|---|---|
@@ -34,6 +34,8 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 The synthetic models are small and random. They show that the arithmetic agrees, including expert routing, and say nothing about the quality of a real model of that kind.
 
 The 16 texts cover accents, eight scripts, emoji, code, runs of spaces and line breaks, digits, contractions and chat markers.
+
+Two longer runs with six scored positions each, for 0.1.1: Qwen3-0.6B Q4_K_M after 1,500 tokens (911,616 logits) and Qwen3.5-0.8B Q4_K_M after 400 (1,489,920). No bit differed. They are not in the totals above.
 
 ### Tokenizers
 
@@ -87,6 +89,15 @@ Generation of 40 tokens, greedy, in tokens per second. One run each, on two shar
 
 The Mac gave 1.79 on the first model while busy with other work, so it says little.
 
+Reading a prompt is faster since 0.1.1, because 32 tokens go through each layer together. The same 201-token prompt, one run each on the same machine:
+
+| Model | One token at a time, as in 0.1.0 | In batches |
+|---|---|---|
+| Qwen3-0.6B Q8_0 | 5.35 | 22.36 |
+| Qwen3-0.6B Q4_K_M | 3.00 | 20.85 |
+| Qwen3-0.6B UD-IQ1_S | 2.19 | 19.93 |
+| Qwen3.5-0.8B Q4_K_M | 2.57 | 16.37 |
+
 This is the accurate path in both. The Rust engine's `--fast-cpu` and `--gpu` modes are what its users run for speed. They were not measured here, and Emerald has no counterpart yet.
 
 ## Setup
@@ -117,7 +128,7 @@ To repeat it, follow [Compare with the Rust engine](DEVELOPMENT.md#compare-with-
 
 - **No GPU code runs**, so nothing here is evidence about CUDA, Vulkan or HIP.
 - **No real mixture-of-experts model was run.** Routing was compared on synthetic models only.
-- **Long contexts were not compared.** The longest comparison was about 24 tokens.
+- **Long contexts were compared once each.** 1,500 tokens on Qwen3-0.6B Q4_K_M and 400 on Qwen3.5-0.8B Q4_K_M, both with a 32-bit cache. Nothing longer was tried.
 - **Sampling with a temperature was not compared.** The parity runs are on logits and greedy text.
 - **Six tokenizer kinds were compared on real vocabularies**: Qwen, Gemma 4, Raon, Mellum 2 and both Sparks. The other split patterns load, but no file that uses them was checked.
 - **20 of the 38 weight formats were not in any file compared.** Their decoders pass the tests ported from Rust.
