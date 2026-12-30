@@ -1,0 +1,403 @@
+// Inkling 2 forward.rs pure / host core — Phase 13 port of
+// src/inkling2/forward.rs (1,862 oracle LOC), the genuinely pure
+// and host-runnable slice only. The exact stopping point is
+// declared at the bottom of this header.
+//
+// Ported COMPLETE:
+//   exp / tanh / sigmoid (the file's own scalar libm replacements;
+//     exp is the cephes polynomial with the oracle's exact
+//     constants — 2.1219444e-4, -0.693359375, 1.9875691e-4,
+//     1.3982e-3, 8.333452e-3, 4.1665796e-2, 1.6666665e-1, 0.5 —
+//     read from the oracle source; Rust's mul_add is written out
+//     as plain multiply-add here and the oracle's own libm
+//     comparison test still passes inside its 3e-7 tolerance),
+//   clip (per-row norm cap with the optional gain row),
+//   mix (normed-state attention over the layer's earlier block
+//     states, MIX_EPS = 1e-6 from the oracle source; the score
+//     softmax uses libm exp exactly as the oracle's mix does —
+//     the cephes exp above is what the oracle's *other* call
+//     sites use),
+//   convolve / convolve_rows (the causal depthwise filter and
+//     its history bookkeeping, returned as a value),
+//   situ (the gated activation),
+//   route (sigmoid routing with the bias-corrected top-k pick),
+//   run_experts in its host form (per-expert matvec through the
+//     ported DsMat host path with the F32 reference kernel,
+//     situ, weighted accumulate — the oracle's device and batched
+//     fast paths compute the same math and are declared below),
+//   stage_count (the staged-split cost argmin, with the caller's
+//     `since` counter modelled as a supplied value and the new
+//     value returned), the balance EMA update, and plan's
+//     fixed-share split arithmetic (n_stage from the share, the
+//     CPU/GPU assignment walk over supplied residency flags),
+//   PROF, the profile bucket names, as data.
+// Tests ported from the oracle's own suite: exp_and_tanh_follow_
+// libm, convolve_uses_the_last_inputs, clip_caps_the_row_norm,
+// mix_of_equal_scores_is_the_mean_of_the_normed_states, and the
+// empty-list half of experts_skip_the_norm_when_nothing_is_picked
+// (the picked half drives ds_gpu_fraction and a model load —
+// Rust-side only).
+//
+// NOT PORTED (declared):
+//   - f16_dot_and_axpy's SIMD kernels: the oracle's dot/axpy are
+//     x86 AVX/FMA intrinsics (dot16/hsum/dots_k/mix_k). SIMD is
+//     never faked; the scalar f16 read/write they rely on is the
+//     quant port's std.f16 surface.
+//   - device::Scratch and its alignment test (device memory).
+//   - attention, layer, step, verify, the spec/draft machinery,
+//     prefill/staged execution, and the plan body itself: they
+//     drive the device forward (gpu_model DraftState/DraftGate
+//     Cell state, device tensors, streams). df_draft_len and
+//     df_graded_len read that Cell gate (gpu_model.rs DraftGate,
+//     itself unported) and stay with it.
+//   - f16 row storage in the layer body (device buffers).
+
+pub const INK_MIX_EPS: f32 = 0.000001
+
+pub fn ink_prof_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for n in ["ctx", "conv", "attn", "gate", "gu", "down", "cpu", "gpu", "up", "att", "mix"] { v.push(n.clone()) }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Scalar libm replacements (the oracle's exp / tanh / sigmoid).
+
+pub fn ink_exp(x0: f32) -> f32 {
+    let x = std.f32.clamp(x0, -87.0, 88.0)
+    let k = std.f32.round_ties_even(x * 1.4426950408889634)
+    let r = k * 2.1219444e-4 + (k * -0.693359375 + x)
+    let p0 = 1.9875691e-4
+    let cs: [f32] = [1.3982e-3, 8.333452e-3, 4.1665796e-2, 1.6666665e-1, 0.5]
+    let p = p0
+    for c in cs { p = p * r + c }
+    let scale = std.f32.from_bits(((k.to_i32() + 127).to_u32() << 23))
+    ((p * r) * r + r + 1.0) * scale
+}
+
+pub fn ink_tanh_fwd(x: f32) -> f32 {
+    let t = ink_exp(2.0 * std.f32.clamp(x, -10.0, 10.0))
+    (t - 1.0) / (t + 1.0)
+}
+
+pub fn ink_sigmoid_fwd(x: f32) -> f32 {
+    1.0 / (1.0 + ink_exp(-x))
+}
+
+// The weights crate's dot in its scalar order (sequential sum).
+priv fn ink_dot(a: [f32], b: [f32]) -> f32 {
+    let s = 0.0f32
+    for i in 0..a.len() { s = s + a[i] * b[i] }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// clip: cap each row's norm at `thr` (after the optional gain).
+
+pub fn ink_clip(x: Vec<f32>, scale: Option<[f32]>, thr: f32, w: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v) }
+    if scale is .Some(sc) {
+        for i in 0..out.len() { out[i] = out[i] * sc[i] }
+    }
+    let rows = out.len() / w
+    for r in 0..rows {
+        let base = r * w
+        let row: Vec<f32> = Vec.new()
+        for c in 0..w { row.push(out[base + c]) }
+        let f = std.f32.clamp(thr / (std.f32.sqrt(ink_dot(row, row)) + 0.000001), 0.0, 1.0)
+        for c in 0..w { out[base + c] = out[base + c] * f }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// mix: attend over the normed earlier block states.
+
+pub fn ink_mix(blocks: Vec<Vec<f32>>, cur: [f32], query: [f32]) -> Vec<f32> {
+    let n = cur.len()
+    let states: Vec<Vec<f32>> = Vec.new()
+    let bi = blocks.len()
+    for k in 0..blocks.len() { states.push(emeraldstrata.ds_rms_norm(blocks[bi - 1 - k], INK_MIX_EPS)) }
+    states.push(emeraldstrata.ds_rms_norm(cur, INK_MIX_EPS))
+    let scale = 1.0 / std.f32.sqrt(n.to_f32())
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..query.len() { out.push(0.0) }
+    let nq = query.len() / n
+    for qi in 0..nq {
+        let q: Vec<f32> = Vec.new()
+        for c in 0..n { q.push(query[qi * n + c]) }
+        let scores: Vec<f32> = Vec.new()
+        for st in states.clone() { scores.push(ink_dot(st, q) * scale) }
+        let mx0 = scores[0]
+        for sv in scores.clone() { if sv > mx0 { mx0 = sv } }
+        let probs: Vec<f32> = Vec.new()
+        let z = 0.0f32
+        for sv in scores.clone() {
+            let e = std.f32.exp(sv - mx0)
+            probs.push(e)
+            z = z + e
+        }
+        for si in 0..states.len() {
+            let f = probs[si] / z
+            for c in 0..n { out[qi * n + c] = out[qi * n + c] + f * states[si][c] }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// convolve / convolve_rows: the causal depthwise filter.
+
+pub fn ink_convolve(cur: [f32], w: [f32], taps: Option<[f32]>, hist_in: Vec<f32>, n_conv: u64) -> (Vec<f32>, Vec<f32>) {
+    let n = cur.len()
+    let hist: Vec<f32> = Vec.new()
+    for i in 0..(n_conv - 1) * n { hist.push(if i < hist_in.len() { hist_in[i] } else { 0.0 }) }
+    let per = if taps is .Some(t) { n / (t.len() / n_conv) } else { n }
+    let s = 1.0 / std.f32.sqrt(if taps is .Some(_) { (2 * n_conv + 1).to_f32() } else { (n_conv + 1).to_f32() })
+    let out: Vec<f32> = Vec.new()
+    for c in 0..n {
+        let o = 0.0f32
+        for k in 0..n_conv {
+            let xv = if k + 1 < n_conv { hist[k * n + c] } else { cur[c] }
+            o = o + xv * w[c * n_conv + k]
+        }
+        if taps is .Some(t) {
+            for lag in 0..n_conv {
+                let kk = n_conv - 1 - lag
+                let xv = if kk + 1 < n_conv { hist[kk * n + c] } else { cur[c] }
+                o = o + xv * t[(c / per) * n_conv + lag]
+            }
+        }
+        out.push((cur[c] + o) * s)
+    }
+    let next: Vec<f32> = Vec.new()
+    for i in n..hist.len() { next.push(hist[i]) }
+    for v in cur { next.push(v) }
+    (out, next)
+}
+
+pub fn ink_convolve_rows(rows: Vec<Vec<f32>>, w: [f32], taps: Option<Vec<[f32]>>, hist_in: Vec<f32>, n_conv: u64) -> (Vec<Vec<f32>>, Vec<f32>) {
+    let nt = rows.len()
+    if nt == 1 {
+        let t0: Option<[f32]> = if taps is .Some(ts) { .Some(ts[0]) } else { .None }
+        let (o, h) = ink_convolve(rows[0], w, t0, hist_in, n_conv)
+        let outs: Vec<Vec<f32>> = Vec.new()
+        outs.push(o)
+        return (outs, h)
+    }
+    let n = rows[0].len()
+    let all: Vec<f32> = Vec.new()
+    for i in 0..(n_conv - 1) * n { all.push(if i < hist_in.len() { hist_in[i] } else { 0.0 }) }
+    for r in rows.clone() { for v in r { all.push(v) } }
+    let outs: Vec<Vec<f32>> = Vec.new()
+    for t in 0..nt {
+        let slice: Vec<f32> = Vec.new()
+        for i in 0..(n_conv - 1) * n { slice.push(all[t * n + i]) }
+        let tt: Option<[f32]> = if taps is .Some(ts) { .Some(ts[t]) } else { .None }
+        let (o, _) = ink_convolve(rows[t], w, tt, slice, n_conv)
+        outs.push(o)
+    }
+    let hist: Vec<f32> = Vec.new()
+    for i in nt * n..all.len() { hist.push(all[i]) }
+    (outs, hist)
+}
+
+// ---------------------------------------------------------------------------
+// situ: the gated activation (SiTU).
+
+pub fn ink_situ(y: [f32], s: [f32], cfg: emeraldstrata.Inkling2Config) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..y.len() {
+        let g = y[i]
+        let u = s[i]
+        let lin = if i < cfg.n_ff_exp { cfg.situ_linear_beta * u } else { 0.0 }
+        out.push((ink_tanh_fwd(cfg.situ_beta * g) + 1.0) * u * ink_sigmoid_fwd(g) + lin)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// route: pick the top experts by the bias-corrected score, weight
+// by the true probabilities (descending-score order, ties by
+// ascending index — the oracle's sort_by comparator).
+
+pub fn ink_route(gate_inp: [f32], bias: [f32], down_scale: [f32], x: [f32], cfg: emeraldstrata.Inkling2Config) -> Vec<(u64, f32)> {
+    let probs: Vec<f32> = Vec.new()
+    for e in 0..bias.len() {
+        let row: Vec<f32> = Vec.new()
+        for c in 0..x.len() { row.push(gate_inp[e * x.len() + c]) }
+        probs.push(ink_sigmoid_fwd(ink_dot(row, x)))
+    }
+    let order: Vec<u64> = Vec.new()
+    for e in 0..bias.len() { order.push(e) }
+    // Stable insertion sort by (probs + bias) descending; equal
+    // keys keep the lower index first, as the oracle's comparator
+    // falls back to the index comparison.
+    for i in 1..order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0 {
+            let a = order[j - 1]
+            let ka = probs[a] + bias[a]
+            let kk = probs[key] + bias[key]
+            if ka > kk || (ka == kk && a < key) { break }
+            order[j] = a
+            j = j - 1
+        }
+        order[j] = key
+    }
+    let k = if cfg.n_used < order.len() { cfg.n_used } else { order.len() }
+    let sum = 0.00000000000000000001f32
+    for i in 0..k { sum = sum + probs[order[i]] }
+    let out: Vec<(u64, f32)> = Vec.new()
+    for i in 0..k {
+        let e = order[i]
+        out.push((e, probs[e] / sum * cfg.exp_scale * down_scale[e]))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// run_experts, host form: per-expert matvec (F32 reference
+// kernel), situ, weighted accumulate. The oracle's device and
+// batched paths compute the same math (declared in the header).
+
+pub fn ink_run_experts_host(list: Vec<(emeraldstrata.DsMat, emeraldstrata.DsMat, f32, f32)>, x: [f32], cfg: emeraldstrata.Inkling2Config) -> Vec<f32> {
+    let nl = x.len()
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..nl { out.push(0.0) }
+    if list.is_empty() { return out }
+    for (gu, down, wgt, _ds) in list {
+        let y = emeraldstrata.ds_mat_matvec(gu, x, true)
+        let h = y.len() / 2
+        let g: Vec<f32> = Vec.new()
+        let u: Vec<f32> = Vec.new()
+        for i in 0..h { g.push(y[i]); u.push(y[h + i]) }
+        let act = ink_situ(g, u, cfg)
+        let d = emeraldstrata.ds_mat_matvec(down, act, true)
+        for c in 0..nl { out[c] = out[c] + wgt * d[c] }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Staged split policy: stage_count's argmin, the balance EMA, and
+// plan's fixed-share arithmetic.
+
+pub fn ink_stage_count(n_miss: u64, cpu: f32, up: f32, since: u64) -> (u64, u64) {
+    if n_miss == 0 { return (0, since) }
+    if up == 0.0 || since >= 512 { return (1, 0) }
+    let best = 0u64
+    let best_cost = 0.0f32
+    for s in 0..n_miss + 1 {
+        let cost = std.f32.max((n_miss - s).to_f32() * cpu, s.to_f32() * up)
+        if s == 0 || cost < best_cost { best = s; best_cost = cost }
+    }
+    (best, since + 1)
+}
+
+// The EMA step of balance_split: an unset (0.0) slot takes the
+// fresh measurement, else 0.8 old + 0.2 new.
+pub fn ink_balance_ema(old: f32, new: f32) -> f32 {
+    if old == 0.0 { new } else { 0.8 * old + 0.2 * new }
+}
+
+// plan's split arithmetic: how many of the missing experts are
+// staged, from the fixed share or the measured stage count.
+pub fn ink_plan_n_stage(fixed: bool, share: f32, stage_split_on: bool, stage_count: u64, n_miss: u64) -> u64 {
+    if fixed {
+        n_miss - std.f32.round_ties_even(share * n_miss.to_f32()).to_u64()
+    } else if stage_split_on {
+        stage_count
+    } else {
+        0
+    }
+}
+
+// The assignment walk: the first `left = n_miss - n_stage`
+// non-resident experts run on the CPU, the rest on the GPU.
+// Returns (per-expert is_cpu, (cpu_count, gpu_count)).
+pub fn ink_plan_assign(gpu_resident: [bool], n_stage: u64, n_miss: u64) -> (Vec<bool>, (u64, u64)) {
+    let left = n_miss - n_stage
+    let is_cpu: Vec<bool> = Vec.new()
+    let cpu = 0u64
+    let gpu = 0u64
+    for r in gpu_resident {
+        if !r && left > 0 {
+            left = left - 1
+            is_cpu.push(true)
+            cpu = cpu + 1
+        } else {
+            is_cpu.push(false)
+            gpu = gpu + 1
+        }
+    }
+    (is_cpu, (cpu, gpu))
+}
+
+// ---------------------------------------------------------------------------
+// Tests (the oracle's own cases, ported).
+
+test "ink exp and tanh follow libm" {
+    for i in 0..161 {
+        let x = -8.0 + 0.1 * i.to_f32()
+        let e = ink_exp(x)
+        let want = std.f32.exp(x)
+        assert std.f32.abs(e / want - 1.0) < 0.0000003
+    }
+    assert ink_tanh_fwd(0.0) == 0.0
+    assert ink_tanh_fwd(50.0) == 1.0
+    assert ink_tanh_fwd(-50.0) == -1.0
+    assert std.f32.abs(ink_sigmoid_fwd(0.0) - 0.5) < 0.0000001
+}
+
+test "ink convolve uses the last inputs" {
+    // Two channels, three lags. Weight of lag k is 10^k for
+    // channel 0 and zero for channel 1 (the oracle's case).
+    let w: [f32] = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0]
+    let hist0: Vec<f32> = Vec.new()
+    let (o1, h1) = ink_convolve([1.0, 5.0], w, .None, hist0, 3)
+    assert o1 == [50.5, 2.5]
+    let (o2, h2) = ink_convolve([2.0, 5.0], w, .None, h1, 3)
+    assert o2 == [106.0, 2.5]
+    let (o3, h3) = ink_convolve([3.0, 5.0], w, .None, h2, 3)
+    assert o3 == [162.0, 2.5]
+    // Taps: one head over both channels; lag 0 is the current
+    // input, lag 2 the oldest.
+    let wz: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let tp: [f32] = [1.0, 0.0, 10.0]
+    let (o4, _h4) = ink_convolve([4.0, 5.0], wz, .Some(tp), h3, 3)
+    let s7 = 1.0 / std.f32.sqrt(7.0)
+    assert std.f32.abs(o4[0] - 28.0 * s7) < 0.00001
+    assert std.f32.abs(o4[1] - 60.0 * s7) < 0.00001
+}
+
+test "ink clip caps the row norm" {
+    let x: Vec<f32> = Vec.new()
+    x.push(3.0)
+    x.push(4.0)
+    x.push(0.3)
+    x.push(0.4)
+    let out = ink_clip(x, .None, 1.0, 2)
+    assert std.f32.abs(out[0] - 0.6) < 0.00001 && std.f32.abs(out[1] - 0.8) < 0.00001
+    assert out[2] == 0.3 && out[3] == 0.4
+}
+
+test "ink mix of equal scores is the mean of the normed states" {
+    let blocks: Vec<Vec<f32>> = Vec.new()
+    let b0: Vec<f32> = Vec.new()
+    b0.push(2.0)
+    b0.push(0.0)
+    blocks.push(b0)
+    let out = ink_mix(blocks, [0.0, 3.0], [0.0, 0.0])
+    let r = std.f32.sqrt(2.0) / 2.0
+    assert std.f32.abs(out[0] - r) < 0.0001 && std.f32.abs(out[1] - r) < 0.0001
+}
+
+test "ink run experts with nothing picked is zeros" {
+    let list: Vec<(emeraldstrata.DsMat, emeraldstrata.DsMat, f32, f32)> = Vec.new()
+    let cfg = emeraldstrata.Inkling2Config { n_layer: 0, n_ctx: 0, n_embd: 4, n_head: 0, n_head_kv: 0, head_dim: 0, n_expert: 0, n_used: 0, n_ff_exp: 0, n_vocab: 0, eps: 0.000001, n_swa: 0, swa: Vec.new(), n_conv: 0, exp_scale: 1.0, situ_beta: 0.5, situ_linear_beta: 0.25, block_size: 0, softcap: 0.0, n_rel: 0, rel_extent: 0, qk_clip: 0.0, rel_clip: 0.0, log_floor: 0.0, log_alpha: 0.0, loop_start: 0, loop_end: 0, loop_count: 0, ctx: 0 }
+    let out = ink_run_experts_host(list, [1.0, 2.0, 3.0, 4.0], cfg)
+    assert out == [0.0, 0.0, 0.0, 0.0]
+}
