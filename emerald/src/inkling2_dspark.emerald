@@ -1,0 +1,686 @@
+// EmeraldStrata — emerald/src/inkling2_dspark.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/inkling2/dspark.rs (1,489 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 13): the pure/host core is ported —
+//   - q8_0_to_q4_0 and q8_0_to_q5_0 COMPLETE: the MSE-refined
+//     re-quantizers, scalar (the oracle's rayon row parallelism
+//     does not change values), with the oracle's own test
+//     ported below (both halves: Q4_0 rel RMSE < 0.08 and Q5_0
+//     rel RMSE < 0.04 against the Q8_0 dequant, on the oracle's
+//     own xorshift fixture);
+//   - open's metadata derivation (ink_dspark_spec_from_gguf):
+//     the "dflash" arch check, every dflash.* key with the
+//     oracle's defaults (rope_theta 1e6, eps 1e-6, block_size
+//     8, n_swa 1024), the sliding-window pattern (Bool entries
+//     read as bools, others as u64 != 0), its length check, and
+//     the 4-entry target_layers check, with the oracle's error
+//     strings (the arch message's path prefix is the caller's
+//     file path in the oracle; the port carries the got-arch
+//     half, declared here);
+//   - open's tensor-side decisions over supplied values: the
+//     fuse assembly (flat dspark_fuse.weight length check, or
+//     the per-layer ctx_mix rows + markov_ctx_mix row, each
+//     checked at 4), the mask_embd row check, the Markov head
+//     choice (markov_w2 present -> Logits, with its column and
+//     bias checks against markov_w1's rank; else HiddenOut),
+//     the norm fallbacks (dspark_norm else markov_ctx_norm,
+//     dflare_norm else ctx_norm per layer), and the Q4 mode
+//     table (STRATA_DSPARK_Q4 modes 1..4 -> (attn, ffn) types);
+//   - the host tensor readers (ink_dspark_host_mat /
+//     ink_dspark_f32s): host_mat's rows/cols derivation over a
+//     supplied Gguf, f32s by per-row dequant_row (the oracle's
+//     Mat::row_into);
+//   - mix_features COMPLETE (fuse-row softmax, the 4-feature
+//     mix, ds_rms_norm_w per token);
+//   - inject_subset's host form COMPLETE over DsMat values:
+//     truncate to pos0, per layer the ctx mix, the K/V
+//     projections (per-row ds_mat_matvec in its cpu_ref form
+//     — the f32 reference dots; the oracle's matvec_rows_sets
+//     computes the same per-row dots), the K
+//     norm + rope_neox per KV head, the cache appends, and the
+//     committed-context mix at row n_layer;
+//   - reset / truncate COMPLETE over the host caches.
+//
+// NOT PORTED (declared, device runtime):
+//   - Everything GPU: ensure_gpu / prepare_gpu /
+//     ensure_gpu_cap / inject_subset_gpu / draft_gpu and the
+//     whole DsparkGpu state (lines ~486-1138 of the oracle) —
+//     backend buffers, kernel launches, the dynamic short-id
+//     table over device memory.
+//   - draft (lines ~1217-1434): the block forward runs over
+//     Inkling2Model (embed / lm_head / lm_head_batch on the
+//     target model, itself only core-ported) — its Markov step
+//     math rides on that model's mats and stays with the
+//     forward. The step's inputs (ctx_cache, fuse, caches) are
+//     the state this port maintains.
+//   - load_dspark_mat's upload branch (dev::get + upload_on):
+//     the re-quantizers it feeds are ported; its decision
+//     (Q8_0 source + cols % 32 == 0 + a requested Q4_0/Q5_0
+//     target) is ink_dspark_requant_target.
+//   - open's file open and the 'static mmap lifetime trick,
+//     and the STRATA_DSPARK_Q4 env read (the mode table it
+//     feeds is ported over a supplied mode).
+
+namespace emeraldstrata
+
+// host_mat's value: the deepseek_mat port's DsMat with
+// cpu = true and scale = 1 (host_mat sets both
+// unconditionally, where ds_mat_load_host derives cpu from
+// the tensor name).
+pub fn ink_dspark_host_mat(g: Gguf, name: str) -> DsMat fails { InkError } {
+    if g.tensors.lookup(name) is .Some(t) {
+        let ty_opt: Option<GgmlType> = try { .Some(ggml_from_u32(t.ty.to_u64())?) } catch { _ => .None }
+        let ty = if ty_opt is .Some(x) { x } else { fail .Msg { msg: "unsupported tensor type" } }
+        let cols = t.dims[0]
+        let rows = 1u64
+        for i in 1..t.dims.len() { rows = rows * t.dims[i] }
+        let data_opt: Option<Vec<u8>> = try { .Some(gguf_bytes(g, t)?) } catch { _ => .None }
+        let data = if data_opt is .Some(b) { b } else { fail .Msg { msg: "tensor bytes out of range" } }
+        DsMat { data: data, ty: ty, rows: rows, cols: cols, cpu: true, gpu: .None, scale: 1.0 }
+    } else {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark: missing tensor ")
+        parts.push(name.clone())
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+}
+
+pub fn ink_dspark_f32s(g: Gguf, name: str) -> Vec<f32> fails { InkError } {
+    let m = ink_dspark_host_mat(g, name)?
+    let rb = ggml_row_bytes(m.ty, m.cols)
+    let out: Vec<f32> = Vec.new()
+    for r in 0..m.rows {
+        let row = dequant_row(m.ty, m.data[r * rb..(r + 1) * rb].to_vec(), m.cols)
+        for v in row { out.push(v) }
+    }
+    out
+}
+
+priv fn ink_i8(b: u8) -> f32 {
+    if b >= 128 { (b.to_i32() - 256).to_f32() } else { b.to_i32().to_f32() }
+}
+
+priv fn ink_f16_at(b: [u8], o: u64) -> f32 {
+    let bits: u16 = b[o].to_u16() | (b[o + 1].to_u16() << 8)
+    std.f16.from_bits(bits).to_f32()
+}
+
+priv fn ink_put_f16(mut db: Vec<u8>, o: u64, v: f32) {
+    let bits = std.f32.to_f16(v).to_bits().to_u32()
+    db[o] = (bits & 255).to_u8()
+    db[o + 1] = ((bits >> 8) & 255).to_u8()
+}
+
+// Re-quantize a Q8_0 matrix (34 B / 32 elems) to MSE-refined
+// Q4_0 (18 B / 32 elems): start from the ggml scale
+// (max_v / -8), then 2 steps of alternating least squares.
+pub fn ink_q8_0_to_q4_0(src: [u8], rows: u64, cols: u64) -> Vec<u8> {
+    let nb = cols / 32
+    let src_rb = nb * 34
+    let dst_rb = nb * 18
+    let out: Vec<u8> = Vec.filled(rows * dst_rb, 0)
+    for r in 0..rows {
+        for b in 0..nb {
+            let sb = r * src_rb + b * 34
+            let db = r * dst_rb + b * 18
+            let d8 = ink_f16_at(src, sb)
+            let x: Vec<f32> = Vec.filled(32, 0.0)
+            let amax = 0.0f32
+            let max_v = 0.0f32
+            for i in 0..32 {
+                let v = ink_i8(src[sb + 2 + i])
+                x[i] = v
+                let av = std.f32.abs(v)
+                if av > amax { amax = av; max_v = v }
+            }
+            if amax == 0.0 || d8 == 0.0 {
+                out[db] = 0
+                out[db + 1] = 0
+                for j in 2..18 { out[db + j] = 0x88 }
+                continue
+            }
+            let s = max_v / -8.0
+            let q: Vec<i64> = Vec.filled(32, 8)
+            for _ in 0..2 {
+                let inv_s = 1.0 / s
+                let num = 0.0f32
+                let den = 0.0f32
+                for i in 0..32 {
+                    let raw = std.f32.floor(x[i] * inv_s + 8.5).to_i64()
+                    let qi = if raw < 0 { 0 } else { if raw > 15 { 15 } else { raw } }
+                    q[i] = qi
+                    let w = (qi - 8).to_f32()
+                    num = num + x[i] * w
+                    den = den + w * w
+                }
+                if den > 0.0 && num != 0.0 { s = num / den } else { break }
+            }
+            ink_put_f16(mut out, db, d8 * s)
+            for j in 0..16 {
+                out[db + 2 + j] = (q[j].to_u8() | (q[j + 16].to_u8() << 4))
+            }
+        }
+    }
+    out
+}
+
+// Re-quantize a Q8_0 matrix to MSE-refined Q5_0 (22 B / 32
+// elems): scale from max_v / -16, the same 2 LS steps, codes
+// 0..31 packed as low nibbles + a high-bit word.
+pub fn ink_q8_0_to_q5_0(src: [u8], rows: u64, cols: u64) -> Vec<u8> {
+    let nb = cols / 32
+    let src_rb = nb * 34
+    let dst_rb = nb * 22
+    let out: Vec<u8> = Vec.filled(rows * dst_rb, 0)
+    for r in 0..rows {
+        for b in 0..nb {
+            let sb = r * src_rb + b * 34
+            let db = r * dst_rb + b * 22
+            let d8 = ink_f16_at(src, sb)
+            let x: Vec<f32> = Vec.filled(32, 0.0)
+            let amax = 0.0f32
+            let max_v = 0.0f32
+            for i in 0..32 {
+                let v = ink_i8(src[sb + 2 + i])
+                x[i] = v
+                let av = std.f32.abs(v)
+                if av > amax { amax = av; max_v = v }
+            }
+            if amax == 0.0 || d8 == 0.0 {
+                for j in 0..22 { out[db + j] = 0 }
+                // Zero maps to code 16: low nibble 0, high bit 1
+                // for all 32 elements (the 0xFFFFFFFF word).
+                for j in 2..6 { out[db + j] = 255 }
+                continue
+            }
+            let s = max_v / -16.0
+            let q: Vec<i64> = Vec.filled(32, 16)
+            for _ in 0..2 {
+                let inv_s = 1.0 / s
+                let num = 0.0f32
+                let den = 0.0f32
+                for i in 0..32 {
+                    let raw = std.f32.floor(x[i] * inv_s + 16.5).to_i64()
+                    let qi = if raw < 0 { 0 } else { if raw > 31 { 31 } else { raw } }
+                    q[i] = qi
+                    let w = (qi - 16).to_f32()
+                    num = num + x[i] * w
+                    den = den + w * w
+                }
+                if den > 0.0 && num != 0.0 { s = num / den } else { break }
+            }
+            ink_put_f16(mut out, db, d8 * s)
+            let qh = 0u64
+            for j in 0..16 {
+                let q0 = q[j].to_u64()
+                let q1 = q[j + 16].to_u64()
+                out[db + 6 + j] = ((q0 & 15) | ((q1 & 15) << 4)).to_u8()
+                qh = qh | (((q0 >> 4) & 1) << j)
+                qh = qh | (((q1 >> 4) & 1) << (j + 16))
+            }
+            for j in 0..4 { out[db + 2 + j] = ((qh >> (8 * j)) & 255).to_u8() }
+        }
+    }
+    out
+}
+
+// load_dspark_mat's decision: a re-quantization happens only
+// for a Q8_0 source with cols % 32 == 0 and a Q4_0/Q5_0
+// target. Returns the target to convert to, if any (the
+// conversion itself is the two functions above; the upload
+// that follows in the oracle is NOT PORTED, see the header).
+pub fn ink_dspark_requant_target(src_ty: GgmlType, cols: u64, want: Option<GgmlType>) -> Option<GgmlType> {
+    if want is .Some(t) {
+        if src_ty == .Q8_0 && cols % 32 == 0 && (t == .Q4_0 || t == .Q5_0) { return .Some(t) }
+    }
+    .None
+}
+
+// The STRATA_DSPARK_Q4 mode table of open: (attn, ffn)
+// re-quantization targets per mode; any other mode is off.
+pub fn ink_dspark_q4_mode(mode: u64) -> (Option<GgmlType>, Option<GgmlType>) {
+    if mode == 1 { (.None, .Some(.Q4_0)) }
+    else { if mode == 2 { (.Some(.Q4_0), .Some(.Q4_0)) }
+    else { if mode == 3 { (.Some(.Q5_0), .Some(.Q5_0)) }
+    else { if mode == 4 { (.Some(.Q5_0), .Some(.Q4_0)) }
+    else { (.None, .None) } } } }
+}
+
+// open's metadata value: everything the dflash.* keys decide,
+// with the tensor-side facts carried as presence flags.
+@derive(Show)
+pub struct DsparkSpec {
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_ff: u64,
+    pub block_size: u64,
+    pub n_swa: u64,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub swa: Vec<bool>,
+    pub target_layers: [u64; 4],
+}
+
+priv fn ink_dsp_u(g: Gguf, key: str) -> u64 fails { InkError } {
+    if g.meta.lookup(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key.clone() } }
+    } else { fail .Msg { msg: key.clone() } }
+}
+
+priv fn ink_dsp_u_or(g: Gguf, key: str, def: u64) -> u64 {
+    if g.meta.lookup(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { def }
+    } else { def }
+}
+
+priv fn ink_dsp_f_or(g: Gguf, key: str, def: f32) -> f32 {
+    if g.meta.lookup(key) is .Some(v) {
+        if v.as_f32() is .Some(n) { n } else { def }
+    } else { def }
+}
+
+pub fn ink_dspark_spec_from_gguf(g: Gguf) -> DsparkSpec fails { InkError } {
+    let arch = if g.meta.lookup("general.architecture") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if arch != "dflash" {
+        let parts: Vec<str> = Vec.new()
+        parts.push("expected architecture 'dflash', got '")
+        parts.push(arch.clone())
+        parts.push("'")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    let n_layer = ink_dsp_u(g, "dflash.block_count")?
+    let swa: Vec<bool> = Vec.new()
+    if g.meta.lookup("dflash.attention.sliding_window_pattern") is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            for x in a {
+                if x is .Bool(b) { swa.push(b) } else { swa.push((x.as_u64() ?? 0) != 0) }
+            }
+        } else { fail .Msg { msg: "dflash.attention.sliding_window_pattern" } }
+    } else { fail .Msg { msg: "dflash.attention.sliding_window_pattern" } }
+    if swa.len() != n_layer {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark: sliding_window_pattern len ")
+        parts.push(std.text.show(swa.len()))
+        parts.push(" != ")
+        parts.push(std.text.show(n_layer))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    let tl_vals: Vec<u64> = Vec.new()
+    if g.meta.lookup("dflash.target_layers") is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            for x in a {
+                if x.as_u64() is .Some(n) { tl_vals.push(n) } else { fail .Msg { msg: "dflash.target_layers entry" } }
+            }
+        } else { fail .Msg { msg: "dflash.target_layers" } }
+    } else { fail .Msg { msg: "dflash.target_layers" } }
+    if tl_vals.len() != 4 {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark: expected 4 target_layers, got ")
+        parts.push(std.text.show(tl_vals.len()))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    let target_layers: [u64; 4] = [tl_vals[0], tl_vals[1], tl_vals[2], tl_vals[3]]
+    DsparkSpec {
+        n_layer: n_layer,
+        n_embd: ink_dsp_u(g, "dflash.embedding_length")?,
+        n_head: ink_dsp_u(g, "dflash.attention.head_count")?,
+        n_head_kv: ink_dsp_u(g, "dflash.attention.head_count_kv")?,
+        head_dim: ink_dsp_u(g, "dflash.attention.key_length")?,
+        n_ff: ink_dsp_u(g, "dflash.feed_forward_length")?,
+        block_size: ink_dsp_u_or(g, "dflash.block_size", 8),
+        n_swa: ink_dsp_u_or(g, "dflash.attention.sliding_window", 1024),
+        eps: ink_dsp_f_or(g, "dflash.attention.layer_norm_rms_epsilon", 0.000001),
+        rope_theta: ink_dsp_f_or(g, "dflash.rope.freq_base", 1000000.0),
+        swa: swa,
+        target_layers: target_layers,
+    }
+}
+
+// The fuse assembly of open, flat form: the flat tensor must
+// hold 4 * (n_layer + 1) values.
+pub fn ink_dspark_check_fuse_flat(len: u64, n_layer: u64) -> bool fails { InkError } {
+    if len != 4 * (n_layer + 1) {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark_fuse.weight len ")
+        parts.push(std.text.show(len))
+        parts.push(" != ")
+        parts.push(std.text.show(4 * (n_layer + 1)))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    true
+}
+
+// The fuse assembly of open, per-layer form: each layer's
+// ctx_mix row and the markov_ctx_mix row, 4 values each,
+// concatenated in layer order with the markov row last.
+pub fn ink_dspark_fuse_from_rows(rows: Vec<Vec<f32>>, markov_row: Vec<f32>) -> Vec<f32> fails { InkError } {
+    let out: Vec<f32> = Vec.new()
+    for il in 0..rows.len() {
+        if rows[il].len() != 4 {
+            let parts: Vec<str> = Vec.new()
+            parts.push("blk.")
+            parts.push(std.text.show(il))
+            parts.push(".ctx_mix.weight len ")
+            parts.push(std.text.show(rows[il].len()))
+            parts.push(" != 4")
+            fail .Msg { msg: std.text.join(parts, "") }
+        }
+        for v in rows[il] { out.push(v) }
+    }
+    if markov_row.len() != 4 {
+        let parts: Vec<str> = Vec.new()
+        parts.push("markov_ctx_mix.weight len ")
+        parts.push(std.text.show(markov_row.len()))
+        parts.push(" != 4")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    for v in markov_row { out.push(v) }
+    out
+}
+
+// open's mask check: the mask holds whole rows of n_embd.
+pub fn ink_dspark_check_mask(len: u64, n_embd: u64) -> bool fails { InkError } {
+    if !(len >= n_embd && len % n_embd == 0) {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark: mask_embd.weight len ")
+        parts.push(std.text.show(len))
+        parts.push(" is not rows of ")
+        parts.push(std.text.show(n_embd))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    true
+}
+
+// open's Markov head checks for the Logits form: markov_w2's
+// columns are markov_w1's rank, its bias covers its rows.
+// (HiddenOut carries no checks in the oracle.)
+pub fn ink_dspark_check_markov(w2_cols: u64, rank: u64, bias_len: u64, w2_rows: u64) -> bool fails { InkError } {
+    if w2_cols != rank {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark: markov_w2.weight has ")
+        parts.push(std.text.show(w2_cols))
+        parts.push(" columns, markov_w1 gives rank ")
+        parts.push(std.text.show(rank))
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    if bias_len != w2_rows {
+        let parts: Vec<str> = Vec.new()
+        parts.push("dspark: markov_w2.bias len ")
+        parts.push(std.text.show(bias_len))
+        parts.push(" != ")
+        parts.push(std.text.show(w2_rows))
+        parts.push(" rows of markov_w2.weight")
+        fail .Msg { msg: std.text.join(parts, "") }
+    }
+    true
+}
+
+// The norm-name fallbacks of open: the committed-context norm
+// and a layer's dflare norm, each with its legacy name.
+pub fn ink_dspark_norm_name(has_dspark_norm: bool) -> str {
+    if has_dspark_norm { "dspark_norm.weight" } else { "markov_ctx_norm.weight" }
+}
+
+pub fn ink_dspark_layer_norm_name(has_dflare: bool) -> str {
+    if has_dflare { "dflare_norm.weight" } else { "ctx_norm.weight" }
+}
+
+// One draft layer's host side, as inject_subset reads it.
+@derive(Show)
+pub struct DsparkLayerHost {
+    pub dflare_norm: Vec<f32>,
+    pub attn_k_ctx: DsMat,
+    pub attn_v_ctx: DsMat,
+    pub attn_k_ctx_norm: Vec<f32>,
+}
+
+// The drafter's host state: the spec fields inject and the
+// caches read, plus the caches themselves.
+@derive(Show)
+pub struct DsparkHost {
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub fuse: Vec<f32>,
+    pub dspark_norm: Vec<f32>,
+    pub layers: Vec<DsparkLayerHost>,
+    pub k_cache: Vec<Vec<f32>>,
+    pub v_cache: Vec<Vec<f32>>,
+    pub ctx_cache: Vec<f32>,
+    pub kv_len: u64,
+}
+
+// mix_features: the 4 target features for `keep` tokens,
+// mixed by row `row` of the fuse (softmaxed) and RMS-normed
+// with norm_w. target_feats is [4][nt][n_embd].
+pub fn ink_dspark_mix_features(d: DsparkHost, keep: u64, nt: u64, target_feats: [f32], row: u64, norm_w: [f32]) -> Vec<f32> {
+    let n = d.n_embd
+    let w: Vec<f32> = Vec.new()
+    for i in 0..4 { w.push(d.fuse[row * 4 + i]) }
+    softmax(mut w)
+    let out: Vec<f32> = Vec.new()
+    for t in 0..keep {
+        let mixed: Vec<f32> = Vec.filled(n, 0.0)
+        for k in 0..4 {
+            for c in 0..n { mixed[c] = mixed[c] + w[k] * target_feats[(k * nt + t) * n + c] }
+        }
+        let normed = ds_rms_norm_w(mixed, norm_w, d.eps)
+        for v in normed { out.push(v) }
+    }
+    out
+}
+
+// truncate: drop the caches past `len` positions (the GPU
+// dynamic-table reset at len 0 is device state, NOT PORTED —
+// see the header; the host caches are the whole host effect).
+pub fn ink_dspark_truncate(move d: DsparkHost, len: u64) -> DsparkHost {
+    if len < d.kv_len {
+        let kw = d.n_head_kv * d.head_dim
+        for il in 0..d.n_layer {
+            if !d.k_cache[il].is_empty() {
+                d.k_cache[il] = d.k_cache[il][..len * kw].to_vec()
+                d.v_cache[il] = d.v_cache[il][..len * kw].to_vec()
+            }
+        }
+        if !d.ctx_cache.is_empty() {
+            d.ctx_cache = d.ctx_cache[..len * d.n_embd].to_vec()
+        }
+        d.kv_len = len
+    }
+    d
+}
+
+pub fn ink_dspark_reset(move d: DsparkHost) -> DsparkHost {
+    ink_dspark_truncate(d, 0)
+}
+
+// inject_subset's host form: inject the first `keep` tokens
+// of a target batch into the draft KV and committed context.
+pub fn ink_dspark_inject_subset(move d: DsparkHost, pos0: u64, keep: u64, nt: u64, target_feats: [f32]) -> DsparkHost {
+    if keep == 0 { return d }
+    let n = d.n_embd
+    let kw = d.n_head_kv * d.head_dim
+    let hd = d.head_dim
+    let nkv = d.n_head_kv
+    d = ink_dspark_truncate(d, pos0)
+    for il in 0..d.n_layer {
+        let ctx = ink_dspark_mix_features(d, keep, nt, target_feats, il, d.layers[il].dflare_norm.clone())
+        let l = d.layers[il]
+        for t in 0..keep {
+            let row_in = ctx[t * n..(t + 1) * n].to_vec()
+            let k_row = ds_mat_matvec(l.attn_k_ctx, row_in.clone(), true)
+            let v_row = ds_mat_matvec(l.attn_v_ctx, row_in, true)
+            let pos = pos0 + t
+            for kh in 0..nkv {
+                let head: Vec<f32> = Vec.new()
+                for i in 0..hd { head.push(k_row[kh * hd + i]) }
+                let normed = ds_rms_norm_w(head, l.attn_k_ctx_norm.clone(), d.eps)
+                rope_neox(mut normed, hd, pos, d.rope_theta)
+                for i in 0..hd { k_row[kh * hd + i] = normed[i] }
+            }
+            for v in k_row { d.k_cache[il].push(v) }
+            for v in v_row { d.v_cache[il].push(v) }
+        }
+    }
+    let committed = ink_dspark_mix_features(d, keep, nt, target_feats, d.n_layer, d.dspark_norm.clone())
+    for v in committed { d.ctx_cache.push(v) }
+    d.kv_len = pos0 + keep
+    d
+}
+
+test "ink dspark q8 requantizers match dequant" {
+    // The oracle's own test fixture and bounds, both halves.
+    let (rows, cols) = (4u64, 128u64)
+    let nb = cols / 32
+    let q8: Vec<u8> = Vec.filled(rows * nb * 34, 0)
+    let s = 0x123456789abcdef0u64
+    for r in 0..rows {
+        for b in 0..nb {
+            let off = (r * nb + b) * 34
+            let dv = 0.015 * (1 + (r + b) % 5).to_f32()
+            ink_put_f16(mut q8, off, dv)
+            for i in 0..32 {
+                s = s ^ (s << 13)
+                s = s ^ (s >> 7)
+                s = s ^ (s << 17)
+                let top = (s >> 56).to_i64()
+                let v = if top > 127 { top - 256 } else { top }
+                let cl = if v < -120 { -120 } else { if v > 120 { 120 } else { v } }
+                q8[off + 2 + i] = if cl < 0 { (cl + 256).to_u8() } else { cl.to_u8() }
+            }
+        }
+    }
+    let (err2, ref2) = (0.0f64, 0.0f64)
+    let q4 = ink_q8_0_to_q4_0(q8.clone(), rows, cols)
+    assert q4.len() == rows * nb * 18
+    for r in 0..rows {
+        let y8 = dequant_row(.Q8_0, q8[r * nb * 34..(r + 1) * nb * 34].to_vec(), cols)
+        let y4 = dequant_row(.Q4_0, q4[r * nb * 18..(r + 1) * nb * 18].to_vec(), cols)
+        for i in 0..cols {
+            let dd = y8[i].to_f64() - y4[i].to_f64()
+            err2 = err2 + dd * dd
+            ref2 = ref2 + y8[i].to_f64() * y8[i].to_f64()
+        }
+    }
+    let rel4 = std.f64.sqrt(err2 / ref2)
+    assert rel4 < 0.08
+    let q5 = ink_q8_0_to_q5_0(q8.clone(), rows, cols)
+    assert q5.len() == rows * nb * 22
+    let err5 = 0.0f64
+    for r in 0..rows {
+        let y8 = dequant_row(.Q8_0, q8[r * nb * 34..(r + 1) * nb * 34].to_vec(), cols)
+        let y5 = dequant_row(.Q5_0, q5[r * nb * 22..(r + 1) * nb * 22].to_vec(), cols)
+        for i in 0..cols {
+            let dd = y8[i].to_f64() - y5[i].to_f64()
+            err5 = err5 + dd * dd
+        }
+    }
+    let rel5 = std.f64.sqrt(err5 / ref2)
+    assert rel5 < 0.04
+}
+
+test "ink dspark spec derivation and checks" {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("dflash"))
+    meta.insert("dflash.block_count", .U64(3))
+    meta.insert("dflash.embedding_length", .U64(64))
+    meta.insert("dflash.attention.head_count", .U64(4))
+    meta.insert("dflash.attention.head_count_kv", .U64(2))
+    meta.insert("dflash.attention.key_length", .U64(16))
+    meta.insert("dflash.feed_forward_length", .U64(128))
+    let pat: Vec<Value> = Vec.new()
+    pat.push(.Bool(true))
+    pat.push(.U64(0))
+    pat.push(.Bool(true))
+    meta.insert("dflash.attention.sliding_window_pattern", .Arr(pat))
+    let tl: Vec<Value> = Vec.new()
+    for x in [5u64, 23, 41, 48] { tl.push(.U64(x)) }
+    meta.insert("dflash.target_layers", .Arr(tl))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    let g = Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+    let spec = ink_dspark_spec_from_gguf(g)?
+    assert spec.n_layer == 3 && spec.n_embd == 64 && spec.block_size == 8 && spec.n_swa == 1024
+    assert spec.eps == 0.000001 && spec.rope_theta == 1000000.0
+    assert spec.swa == [true, false, true]
+    assert spec.target_layers == [5, 23, 41, 48]
+    assert ink_dspark_check_fuse_flat(16, 3)?
+    let bad = try { ink_dspark_check_fuse_flat(15, 3)?; false } catch { _ => true }
+    assert bad
+    let fuse = ink_dspark_fuse_from_rows([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], [9.0, 10.0, 11.0, 12.0])?
+    assert fuse.len() == 12 && fuse[8] == 9.0
+    assert ink_dspark_check_mask(128, 64)?
+    assert ink_dspark_check_markov(8, 8, 16, 16)?
+    let bad2 = try { ink_dspark_check_markov(7, 8, 16, 16)?; false } catch { _ => true }
+    assert bad2
+    assert ink_dspark_norm_name(true) == "dspark_norm.weight" && ink_dspark_norm_name(false) == "markov_ctx_norm.weight"
+    assert ink_dspark_layer_norm_name(false) == "ctx_norm.weight"
+    let (a1, f1) = ink_dspark_q4_mode(2)
+    assert a1 == .Some(.Q4_0) && f1 == .Some(.Q4_0)
+    let (a4, f4) = ink_dspark_q4_mode(4)
+    assert a4 == .Some(.Q5_0) && f4 == .Some(.Q4_0)
+    let (a0, f0) = ink_dspark_q4_mode(0)
+    assert a0 is .None && f0 is .None
+    assert ink_dspark_requant_target(.Q8_0, 64, .Some(.Q4_0)) == .Some(.Q4_0)
+    assert ink_dspark_requant_target(.Q8_0, 48, .Some(.Q4_0)) is .None
+    assert ink_dspark_requant_target(.F32, 64, .Some(.Q4_0)) is .None
+}
+
+test "ink dspark inject and truncate on host caches" {
+    // Identity K projection, doubled V projection, F32 mats.
+    let ident: Vec<u8> = Vec.new()
+    let dbl: Vec<u8> = Vec.new()
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = if r == c { 1.0 } else { 0.0 }
+            let bits = std.f32.to_bits(v)
+            ident.push((bits & 255).to_u8())
+            ident.push(((bits >> 8) & 255).to_u8())
+            ident.push(((bits >> 16) & 255).to_u8())
+            ident.push(((bits >> 24) & 255).to_u8())
+            let bits2 = std.f32.to_bits(2.0 * v)
+            dbl.push((bits2 & 255).to_u8())
+            dbl.push(((bits2 >> 8) & 255).to_u8())
+            dbl.push(((bits2 >> 16) & 255).to_u8())
+            dbl.push(((bits2 >> 24) & 255).to_u8())
+        }
+    }
+    let layer = DsparkLayerHost {
+        dflare_norm: [1.0, 1.0, 1.0, 1.0],
+        attn_k_ctx: DsMat { data: ident, ty: .F32, rows: 4, cols: 4, cpu: true, gpu: .None, scale: 1.0 },
+        attn_v_ctx: DsMat { data: dbl, ty: .F32, rows: 4, cols: 4, cpu: true, gpu: .None, scale: 1.0 },
+        attn_k_ctx_norm: [1.0, 1.0, 1.0, 1.0],
+    }
+    let kc: Vec<Vec<f32>> = Vec.new()
+    kc.push(Vec.new())
+    let vc: Vec<Vec<f32>> = Vec.new()
+    vc.push(Vec.new())
+    let d = DsparkHost {
+        n_layer: 1, n_embd: 4, n_head_kv: 1, head_dim: 4, eps: 0.000001, rope_theta: 1000000.0,
+        fuse: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dspark_norm: [1.0, 1.0, 1.0, 1.0],
+        layers: [layer], k_cache: kc, v_cache: vc, ctx_cache: Vec.new(), kv_len: 0,
+    }
+    // feats[k][0][c] = k + 1 for every channel: the fuse mix is
+    // 2.5 per channel, normed to ~1.
+    let feats: Vec<f32> = Vec.new()
+    for k in 0..4 { for _ in 0..4 { feats.push((k + 1).to_f32()) } }
+    let d = ink_dspark_inject_subset(d, 0, 1, 1, feats)
+    assert d.kv_len == 1
+    assert d.k_cache[0].len() == 4 && d.v_cache[0].len() == 4 && d.ctx_cache.len() == 4
+    for i in 0..4 {
+        assert std.f32.abs(d.k_cache[0][i] - 1.0) < 0.001
+        assert std.f32.abs(d.v_cache[0][i] - 2.0) < 0.001
+        assert std.f32.abs(d.ctx_cache[i] - 1.0) < 0.001
+    }
+    let d = ink_dspark_truncate(d, 0)
+    assert d.kv_len == 0 && d.k_cache[0].is_empty() && d.ctx_cache.is_empty()
+}
