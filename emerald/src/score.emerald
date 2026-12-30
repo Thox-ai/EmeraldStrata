@@ -1,0 +1,266 @@
+// Port of src/score.rs (256 lines) - the `score` subcommand's
+// input parsing, logit recording and full-logits writer decisions.
+//
+// Ported completely: parse_score_input over supplied text (JSON via
+// the chat port's ChatJson; the id rule is serde's as_u64 plus the
+// u32 range check), write_logits_f32_le as a byte builder,
+// record_score_position over a supplied byte sink (the width check,
+// the log-sum-exp in the oracle's order, argmax and top-5 through
+// the ops port), and the ScoreWriter preflight / create decisions
+// over supplied existence facts.
+//
+// NOT PORTED, declared: read_score_input's stdin/file read (the
+// parse is ported), ScoreWriter's file creation and flush mechanics
+// (a write to the supplied byte sink cannot fail, so the oracle's
+// "writing --full-logits" / "flushing --full-logits" failure
+// contexts have no counterpart here), and the anyhow error chain
+// (the port carries the oracle's message texts).
+
+namespace emeraldstrata
+
+pub enum ScoreError { Msg { msg: str } }
+
+pub struct ScoreInput {
+    pub prompt: Vec<u32>,
+    pub continuation: Vec<u32>,
+}
+
+priv fn score_ids(v: ChatJson, k: str) -> Vec<u32> fails { ScoreError } {
+    let a = chat_json_get(v, k)
+    if a is .Arr(items) {
+        let out: Vec<u32> = Vec.new()
+        for x in items {
+            if sbx_json_u64(x.clone()) is .Some(n) {
+                if n > 4294967295 {
+                    fail .Msg { msg: "bad id" }
+                }
+                out.push(n.to_u32())
+            } else {
+                fail .Msg { msg: "bad id" }
+            }
+        }
+        return out
+    }
+    fail .Msg { msg: "missing ${k}" }
+}
+
+pub fn score_parse_input(text: str) -> ScoreInput fails { ScoreError } {
+    let parsed = chat_json_parse(text.clone())
+    if parsed is .None {
+        fail .Msg { msg: "parsing score --input JSON" }
+    }
+    let v = parsed ?? .Null
+    let prompt = score_ids(v.clone(), "prompt")?
+    let continuation = score_ids(v, "continuation")?
+    if prompt.is_empty() || continuation.is_empty() {
+        fail .Msg { msg: "empty prompt or continuation" }
+    }
+    ScoreInput { prompt: prompt, continuation: continuation }
+}
+
+pub fn score_write_logits_f32_le(logits: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for v in logits {
+        let bits = std.f32.to_bits(v)
+        out.push((bits & 255).to_u8())
+        out.push(((bits >> 8) & 255).to_u8())
+        out.push(((bits >> 16) & 255).to_u8())
+        out.push(((bits >> 24) & 255).to_u8())
+    }
+    out
+}
+
+// The --full-logits sink as data: whether a writer is attached, its
+// path (for messages), the width it has seen, and the bytes so far.
+pub struct ScoreSink {
+    pub enabled: bool,
+    pub path: Option<str>,
+    pub expected: Option<u64>,
+    pub bytes: Vec<u8>,
+}
+
+pub fn score_sink_none() -> ScoreSink {
+    ScoreSink { enabled: false, path: .None, expected: .None, bytes: Vec.new() }
+}
+
+pub fn score_sink_new(path: Option<str>) -> ScoreSink {
+    ScoreSink { enabled: true, path: path.clone(), expected: .None, bytes: Vec.new() }
+}
+
+// record_score_position: (the sink after, this row's argmax, this
+// row's top-5 of (index, logprob)).
+pub fn score_record(sink: ScoreSink, logits: [f32]) -> (ScoreSink, u64, Vec<(u64, f32)>) fails { ScoreError } {
+    if logits.is_empty() {
+        fail .Msg { msg: "score received an empty logit vector" }
+    }
+    let bytes = sink.bytes.clone()
+    let expected = sink.expected
+    if sink.enabled {
+        if expected is .Some(v) {
+            if logits.len() != v {
+                fail .Msg { msg: "inconsistent logit width: expected ${v}, got ${logits.len()}" }
+            }
+        }
+        let row = score_write_logits_f32_le(logits)
+        for b in row { bytes.push(b) }
+    }
+    let new_expected: Option<u64> = if sink.enabled {
+        if expected is .Some(v) { .Some(v) } else { .Some(logits.len()) }
+    } else {
+        expected
+    }
+    let max = logits[0]
+    for x in logits {
+        if x > max { max = x }
+    }
+    let sum: f32 = 0.0
+    for x in logits {
+        sum = sum + std.f32.exp(x - max)
+    }
+    let lse = max + std.f32.ln(sum)
+    let am = argmax(logits)
+    let top: Vec<(u64, f32)> = Vec.new()
+    for j in top_k(logits, 5) {
+        top.push((j, logits[j] - lse))
+    }
+    (ScoreSink { enabled: sink.enabled, path: sink.path.clone(), expected: new_expected, bytes: bytes }, am, top)
+}
+
+// ScoreWriter::preflight as a decision over a supplied existence
+// fact (the try_exists error context is declared not reproduced).
+pub fn score_preflight(path: Option<str>, exists: bool) -> () fails { ScoreError } {
+    if path is .Some(p) {
+        if exists {
+            fail .Msg { msg: "creating --full-logits ${p}: file already exists (refusing to overwrite)" }
+        }
+    }
+}
+
+// ScoreWriter::create as a decision: create_new fails when the
+// file is there; no path, no file.
+pub fn score_create(path: Option<str>, exists: bool) -> ScoreSink fails { ScoreError } {
+    if path is .Some(p) {
+        if exists {
+            fail .Msg { msg: "creating --full-logits ${p}" }
+        }
+    }
+    if path is .None { return score_sink_none() }
+    score_sink_new(path)
+}
+
+// ---- tests ----
+
+priv fn score_err_text(e: ScoreError) -> str {
+    if e is .Msg { msg } { return msg.clone() }
+    ""
+}
+
+priv fn score_f32s(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in vals { out.push(v) }
+    out
+}
+
+test "score parse input validates fields and non empty" {
+    // Ported verbatim from the oracle's
+    // parse_score_input_validates_fields_and_non_empty.
+    let ok = score_parse_input("{\"prompt\":[1,2],\"continuation\":[3,4]}")?
+    assert ok.prompt == sbx_u32s(1, 2) && ok.continuation == sbx_u32s(3, 4)
+    assert (try { score_parse_input("{bad json")?; false } catch { _ => true })
+    assert (try { score_parse_input("{\"continuation\":[1]}")?; false } catch { _ => true })
+    assert (try { score_parse_input("{\"prompt\":[],\"continuation\":[1]}")?; false } catch { _ => true })
+    assert (try { score_parse_input("{\"prompt\":[1],\"continuation\":[]}")?; false } catch { _ => true })
+    // The oracle's texts, in its evaluation order.
+    let missing = try { score_parse_input("{\"continuation\":[1]}")?; "ok" } catch { e => score_err_text(e) }
+    assert missing == "missing prompt"
+    let badid = try { score_parse_input("{\"prompt\":[1.5],\"continuation\":[1]}")?; "ok" } catch { e => score_err_text(e) }
+    assert badid == "bad id"
+    let empty = try { score_parse_input("{\"prompt\":[],\"continuation\":[1]}")?; "ok" } catch { e => score_err_text(e) }
+    assert empty == "empty prompt or continuation"
+}
+
+priv fn sbx_u32s(a: u32, b: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    out.push(a)
+    out.push(b)
+    out
+}
+
+test "score write logits f32 le encodes little endian rows" {
+    // Ported verbatim from the oracle's
+    // write_logits_f32_le_encodes_little_endian_rows (compared at
+    // the bit level, as the oracle does).
+    let row0 = score_f32s([0.0, -1.5, 3.25])
+    let row1 = score_f32s([std.f32.from_bits(1056964608), -0.0, 42.0])
+    let buf = score_write_logits_f32_le(row0.view_of())
+    for b in score_write_logits_f32_le(row1.view_of()) { buf.push(b) }
+    assert buf.len() == 24
+    let want = score_f32s([0.0, -1.5, 3.25, std.f32.from_bits(1056964608), -0.0, 42.0])
+    for i in 0..6 {
+        let bits = buf[i * 4].to_u32() | (buf[i * 4 + 1].to_u32() << 8) | (buf[i * 4 + 2].to_u32() << 16) | (buf[i * 4 + 3].to_u32() << 24)
+        assert bits == std.f32.to_bits(want[i])
+    }
+}
+
+test "score record position matches stats and checks width" {
+    // Ported from the oracle's
+    // record_score_position_matches_json_stats_and_checks_width:
+    // the expectations are recomputed here from the decoded bytes
+    // with the ops port, exactly as the oracle recomputes them.
+    let rows: Vec<Vec<f32>> = Vec.new()
+    rows.push(score_f32s([0.5, -2.0, 3.0, 1.25, -0.5, 2.5, 0.0]))
+    rows.push(score_f32s([-1.0, 4.5, 0.25, 2.0, 1.0, -3.0, 3.5]))
+    let sink = score_sink_new(.None)
+    let argmaxes: Vec<u64> = Vec.new()
+    let tops: Vec<Vec<(u64, f32)>> = Vec.new()
+    for row in rows.view_of() {
+        let (ns, am, top) = score_record(sink, row.view_of())?
+        sink = ns
+        argmaxes.push(am)
+        tops.push(top)
+    }
+    assert sink.expected == .Some(7)
+    assert sink.bytes.len() == 56
+    for pos in 0..2 {
+        let decoded: Vec<f32> = Vec.new()
+        for i in 0..7 {
+            let o = (pos * 7 + i) * 4
+            let bits = sink.bytes[o].to_u32() | (sink.bytes[o + 1].to_u32() << 8) | (sink.bytes[o + 2].to_u32() << 16) | (sink.bytes[o + 3].to_u32() << 24)
+            decoded.push(std.f32.from_bits(bits))
+        }
+        let max = decoded[0]
+        for x in decoded.view_of() { if x > max { max = x } }
+        let sum: f32 = 0.0
+        for x in decoded.view_of() { sum = sum + std.f32.exp(x - max) }
+        let lse = max + std.f32.ln(sum)
+        assert argmax(decoded.view_of()) == argmaxes[pos]
+        let want_top: Vec<(u64, f32)> = Vec.new()
+        for j in top_k(decoded.view_of(), 5) {
+            want_top.push((j, decoded[j] - lse))
+        }
+        assert want_top.len() == tops[pos].len()
+        for ti in 0..want_top.len() {
+            assert want_top[ti].0 == tops[pos][ti].0 && want_top[ti].1 == tops[pos][ti].1
+        }
+    }
+    let err = try { score_record(sink, score_f32s([1.0, 2.0]).view_of())?; "ok" } catch { e => score_err_text(e) }
+    assert err.contains("inconsistent logit width")
+}
+
+test "score writer preflight and create decisions" {
+    // Port's-own: the decision segments of the oracle's two
+    // ScoreWriter filesystem tests (which stay Rust-side).
+    assert (try { score_preflight(.Some("/x/existing.bin"), true)?; false } catch { _ => true })
+    assert (try { score_preflight(.Some("/x/existing.bin"), false)?; true } catch { _ => false })
+    assert (try { score_preflight(.None, true)?; true } catch { _ => false })
+    let msg = try { score_preflight(.Some("/x/existing.bin"), true)?; "ok" } catch { e => score_err_text(e) }
+    assert msg == "creating --full-logits /x/existing.bin: file already exists (refusing to overwrite)"
+    assert (try { score_create(.Some("/x/existing.bin"), true)?; false } catch { _ => true })
+    let created = score_create(.Some("/x/new.bin"), false)?
+    assert created.enabled && created.expected is .None
+    let none_sink = score_create(.None, false)?
+    assert !none_sink.enabled
+    // A record through a created sink lands in its bytes.
+    let (after, am, _) = score_record(created, score_f32s([1.0, 3.0, -2.0]).view_of())?
+    assert am == 1 && after.bytes.len() == 12 && after.expected == .Some(3)
+}
