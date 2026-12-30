@@ -19,7 +19,7 @@ Tommy Xaypanya asked for the next steps: the queue items that need no GPU, and a
 Choices made in carrying it out (Odette Lark):
 
 - **Archives for Linux x86-64 and Apple silicon.** Those are the two platforms that were tested.
-- **The Mac build is not notarized.** The notes say so and give the `curl` route. (Notarized from 0.1.1.)
+- **The Mac build is not notarized.** The notes say so and give the `curl` route. (0.1.1 will be notarized.)
 - **Version numbers start at 0.1.0** although the fork carries upstream's `v1.x` tags. Continuing from 1.9.1 would claim the original's features.
 
 ## 2026-12-30: first runnable engine (Odette Lark)

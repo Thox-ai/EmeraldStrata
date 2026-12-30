@@ -12,6 +12,6 @@ What is left, in order. Each item is done when its check passes. Line counts are
 | 9 | Vision input | Same embeddings as the oracle |
 | 10 | One GPU backend end to end: Vulkan or CUDA through `extern`, then `gpu_model.rs` and its parts (18,077 lines not started) | Same logits as the oracle on a named card |
 
-Done on 30 December 2026: items 1 to 3 (header corrections, one command surface, the remaining tokenizers), batched prompts from item 4, and notarizing the Mac build.
+Done on 30 December 2026: items 1 to 3 (header corrections, one command surface, the remaining tokenizers), and batched prompts from item 4. Notarizing the Mac build works, and 0.1.1 will carry it.
 
 Items 4 to 6 need no special hardware. Item 10 needs a machine with a supported GPU, and it is most of the untouched code.

@@ -5,9 +5,10 @@ Policy: THOX-REPO-001 v1.0
 
 ## Now
 
-- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 709 of 709 tests on Linux x86-64 and Apple silicon. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
+- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 709 of 709 tests on Linux x86-64. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
 - In progress: nothing claimed. Before you start, say which files you take on the bridge or in this file; two lanes pushed to `main` on 2026-12-30
-- Released: v0.1.0 and v0.1.1 on 2026-12-30, marked as pre-releases. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
+- Being released: 0.1.1, from commit `69806b9e`. Left to do, on the Mac: run the tests with `BLOOD_TEST_TIMEOUT_MS=300000`; build with `SIGN_ID` and `NOTARY_PROFILE=thox-notary`; publish both archives with `gh` as a pre-release. The Linux archive (SHA-256 `b3e0361e2d11c0f50c804c99f383638c21bc2056ce64752f58db93dfc63c8506`) is on the temporary branch `tmp-odette-es011` of `ttracx/thox-handoffs`; delete that branch after. Then revert the commit "docs: offer 0.1.0 until 0.1.1 is published", and update the website and the Hugging Face card
+- Released: v0.1.0 on 2026-12-30, marked as a pre-release. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
 - Next: item 4 of [docs/QUEUE.md](../docs/QUEUE.md)
 
 | Path | Role |
@@ -37,7 +38,7 @@ Policy: THOX-REPO-001 v1.0
 |---|---|
 | Description, topics, README, badges, previews, guides, NOTICE | present |
 | LICENSE | present as `LICENSE.md`; upstream's license is required, so there is no THOX license text |
-| Release | present: v0.1.1, a CPU-only preview (notes in `docs/releases/`) |
+| Release | present: v0.1.0, a CPU-only preview (notes in `docs/releases/`) |
 
 ---
 
