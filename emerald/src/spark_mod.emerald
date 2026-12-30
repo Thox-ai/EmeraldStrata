@@ -1,0 +1,456 @@
+// EmeraldStrata — emerald/src/spark_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/spark/mod.rs (551 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 19): CONFIG + HOST surface.
+//   - the arch constants read from the oracle
+//     source: SPARKM_ARCH "kazet", SPARKM_ARCH11
+//     "spark11" (the GGUFs keep the original
+//     architecture ID and metadata namespace),
+//     spark_arch_of / spark_is_arch over a supplied
+//     architecture string, spark_vocab (16384 for
+//     spark11, else VOCAB 8192), spark_default_ctx
+//     (2048, else WINDOW 512), SPARK_MAX_CTX
+//     32768, and both block schedules (SCHEDULE
+//     10 entries, SCHEDULE11 14);
+//   - the host vector core, exactly as the oracle
+//     writes it: spark_dot (the 8-lane
+//     accumulation, summed lane by lane — the
+//     lane order is the oracle's float order,
+//     written scalar; SIMD is never faked),
+//     spark_add, spark_squares, spark_normalize
+//     (the 1e-6 epsilon), spark_sigmoid,
+//     spark_softmax, and the Matrix row/matvec
+//     over supplied data (SparkMatrix);
+//   - Fusion::apply complete over supplied
+//     weights and memory (the query/key norms,
+//     the signed-sqrt gate with its score == 0
+//     case, the gated value add) and Ffn::run
+//     complete (the silu-form SwiGLU:
+//     v * sigmoid(v) * u);
+//   - the load plan as data: spark_fusion_names
+//     (ngram.fusion.{i}.*), spark_ffn_names,
+//     spark_block_plan (the shared width rule —
+//     2208 for v11, the MoE blocks 2 and 3 with
+//     3 router passes and 8 experts of width 256
+//     and the shared FFN at the loader dim, else
+//     640 — with every tensor name), and
+//     spark_new_plan (the block count 10/6, the
+//     fusion indices [1, 3 or 2], 3 depth routers,
+//     8 tables);
+//   - Block::run's MoE routing over supplied
+//     router/expert weights (spark_moe_route:
+//     softmax, the top-2 by total order, the
+//     p/sum weights) — Block::run itself crosses
+//     the Mixer boundary, declared below;
+//   - memory_rows complete (the reversed history
+//     with left padding, the wrapping u64
+//     products, the bi/tri xor, the prime mods),
+//     with the oracle's test ported verbatim;
+//   - the runtime decisions: spark_reuse_prefix
+//     (an exact extension only; a diverging or
+//     equal-length conversation restarts),
+//     spark_prefill_check (the three ensures with
+//     the oracle's messages), spark_pass_plan
+//     (the (start, len, passes) split), spark_gate
+//     (the depth gate: direct on v11's first pass,
+//     else sigmoid(dot) scaled by 0.1 on v11, and
+//     the thresholds rule in spark_active), and
+//     spark_pad (16379 / 8191). new_cuda's ensure
+//     is spark_cuda_check ("CUDA requires
+//     SparkV1.1").
+//
+// NOT PORTED (declared, exact stopping point):
+// the Loader's weight decoding (weights.rs) and
+// every load() body that reads tensors (the plan
+// above names them all), Mixer::run and the GPU
+// forward (mixer.rs / gpu.rs — their own rows),
+// prefill_with's execution loop (the checks, the
+// pass plan and the gate rule above are its pure
+// decisions), and the two #[ignore]d oracle tests
+// (dialog27_reference, chat_reference), which
+// need the author's local Spark GGUF sets and
+// stay Rust-side.
+
+namespace emeraldstrata
+
+pub const SPARKM_ARCH: str = "kazet"
+pub const SPARKM_ARCH11: str = "spark11"
+pub const SPARK_VOCAB: u64 = 8192
+pub const SPARK_WINDOW: u64 = 512
+pub const SPARK_MAX_CTX: u64 = 32768
+
+pub fn spark_schedule11() -> Vec<u64> { [0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6, 7, 8, 9] }
+
+pub fn spark_schedule() -> Vec<u64> { [0, 1, 2, 3, 2, 3, 2, 3, 4, 5] }
+
+pub fn spark_arch_of(arch: str) -> str {
+    if arch == SPARKM_ARCH11 { SPARKM_ARCH11.clone() } else { SPARKM_ARCH.clone() }
+}
+
+pub fn spark_is_arch(arch: str) -> bool {
+    arch == SPARKM_ARCH || arch == SPARKM_ARCH11
+}
+
+pub fn spark_vocab(arch: str) -> u64 {
+    if spark_arch_of(arch) == SPARKM_ARCH11 { 16384 } else { SPARK_VOCAB }
+}
+
+pub fn spark_default_ctx(arch: str) -> u64 {
+    if spark_arch_of(arch) == SPARKM_ARCH11 { 2048 } else { SPARK_WINDOW }
+}
+
+pub fn spark_pad(v11: bool) -> u32 {
+    if v11 { 16379 } else { 8191 }
+}
+
+// ---------------------------------------------------------------------------
+// The host vector core.
+// ---------------------------------------------------------------------------
+
+// The oracle's 8-lane dot: lanes accumulate in
+// chunks of 8 and sum in lane order.
+pub fn spark_dot(a: [f32], b: [f32]) -> f32 {
+    let lanes: Vec<f32> = Vec.new()
+    for _ in 0..8 { lanes.push(0.0) }
+    let n = a.len()
+    let i = 0u64
+    while i + 8 <= n {
+        for j in 0..8u64 { lanes[j] = lanes[j] + a[i + j] * b[i + j] }
+        i = i + 8
+    }
+    let s = 0.0f32
+    for v in lanes { s = s + v }
+    s
+}
+
+pub fn spark_add(x: [f32], y: [f32], scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..x.len() { out.push(x[i] + scale * y[i]) }
+    out
+}
+
+pub fn spark_squares(x: [f32]) -> f32 {
+    let s = 0.0f32
+    for v in x { s = s + v * v }
+    s
+}
+
+// x = x / sqrt(mean(x^2) + 1e-6) * w.
+pub fn spark_normalize(x: [f32], w: [f32]) -> Vec<f32> {
+    let inv = 1.0 / std.f32.sqrt(spark_squares(x) / x.len().to_f32() + 1e-6)
+    let out: Vec<f32> = Vec.new()
+    for i in 0..x.len() { out.push(x[i] * inv * w[i]) }
+    out
+}
+
+pub fn spark_sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-v))
+}
+
+pub fn spark_softmax(x: [f32]) -> Vec<f32> {
+    let mx = x[0]
+    for v in x { if v > mx { mx = v } }
+    let out: Vec<f32> = Vec.new()
+    let sum = 0.0f32
+    for v in x {
+        let e = std.f32.exp(v - mx)
+        out.push(e)
+        sum = sum + e
+    }
+    let inv = 1.0 / sum
+    for i in 0..out.len() { out[i] = out[i] * inv }
+    out
+}
+
+pub struct SparkMatrix {
+    pub cols: u64,
+    pub data: Vec<f32>,
+}
+
+pub fn spark_matrix_row(m: SparkMatrix, i: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in m.data[i * m.cols..(i + 1) * m.cols] { out.push(v) }
+    out
+}
+
+pub fn spark_matrix_mv(m: SparkMatrix, x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let rows = if m.cols > 0 { m.data.len() / m.cols } else { 0 }
+    for r in 0..rows {
+        out.push(spark_dot(m.data[r * m.cols..(r + 1) * m.cols], x))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fusion and FFN over supplied weights.
+// ---------------------------------------------------------------------------
+
+pub struct SparkFusion {
+    pub key: SparkMatrix,
+    pub value: SparkMatrix,
+    pub kbias: Vec<f32>,
+    pub vbias: Vec<f32>,
+    pub qn: Vec<f32>,
+    pub kn: Vec<f32>,
+}
+
+// Fusion::apply: the memory-gated add into x.
+pub fn spark_fusion_apply(f: SparkFusion, x: [f32], memory: [f32]) -> Vec<f32> {
+    let q = spark_normalize(x, f.qn.clone())
+    let k0 = spark_matrix_mv(f.key.clone(), memory)
+    let k = spark_normalize(spark_add(k0, f.kbias.clone(), 1.0), f.kn.clone())
+    let score = spark_dot(q, k) / std.f32.sqrt(x.len().to_f32())
+    let gate = spark_sigmoid(if score == 0.0 { 0.0 } else { (if score > 0.0 { 1.0 } else { -1.0 }) * std.f32.sqrt(std.f32.max(std.f32.abs(score), 1e-6)) })
+    let v0 = spark_matrix_mv(f.value.clone(), memory)
+    let v = spark_add(v0, f.vbias.clone(), 1.0)
+    spark_add(x, v, gate)
+}
+
+pub struct SparkFfn {
+    pub gate: SparkMatrix,
+    pub up: SparkMatrix,
+    pub down: SparkMatrix,
+}
+
+// Ffn::run: y = gate(x); y = y * sigmoid(y) *
+// up(x); down(y).
+pub fn spark_ffn_run(f: SparkFfn, x: [f32]) -> Vec<f32> {
+    let y = spark_matrix_mv(f.gate.clone(), x)
+    let u = spark_matrix_mv(f.up.clone(), x)
+    let a: Vec<f32> = Vec.new()
+    for i in 0..y.len() { a.push(y[i] * spark_sigmoid(y[i]) * u[i]) }
+    spark_matrix_mv(f.down.clone(), a)
+}
+
+// Block::run's MoE routing: the router softmax,
+// the top-2 experts by total order, and their
+// p/sum weights. Returns (expert, weight) pairs
+// in weight order.
+pub fn spark_moe_route(probs: [f32]) -> Vec<(u64, f32)> {
+    let p = spark_softmax(probs)
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..8u64 { ids.push(i) }
+    ids.sort_by({ (a, b) -> Ordering =>
+        if p[b] > p[a] { .Greater } else if p[b] < p[a] { .Less } else { .Equal } })
+    let sum = p[ids[0]] + p[ids[1]]
+    [(ids[0], p[ids[0]] / sum), (ids[1], p[ids[1]] / sum)]
+}
+
+// ---------------------------------------------------------------------------
+// The load plan (tensor names and shapes).
+// ---------------------------------------------------------------------------
+
+pub fn spark_fusion_names(i: u64) -> Vec<str> {
+    let p = std.text.join(["ngram.fusion.", std.text.show(i), "."], "")
+    let out: Vec<str> = Vec.new()
+    for n in ["key.weight", "value.weight", "key.bias", "value.bias", "query_norm.weight", "key_norm.weight"] {
+        out.push(std.text.join([p.clone(), n.clone()], ""))
+    }
+    out
+}
+
+pub fn spark_ffn_names(prefix: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for n in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+        out.push(std.text.join([prefix.clone(), n.clone()], ""))
+    }
+    out
+}
+
+// One block's plan: (shared width, has MoE,
+// router passes, expert count, expert width).
+// The shared FFN of a MoE block is loaded at the
+// loader dim (width 0 marks it).
+pub fn spark_block_plan(v11: bool, i: u64) -> (u64, bool, u64, u64, u64) {
+    if v11 { return (2208, false, 0, 0, 0) }
+    if i == 2 || i == 3 { return (0, true, 3, 8, 256) }
+    (640, false, 0, 0, 0)
+}
+
+pub fn spark_block_names(i: u64) -> Vec<str> {
+    let p = std.text.join(["blk.", std.text.show(i), "."], "")
+    [std.text.join([p.clone(), "attn_norm.weight"], ""), std.text.join([p, "ffn_norm.weight"], "")]
+}
+
+// Spark::new's plan: (block count, fusion block
+// indices, depth routers, memory tables).
+pub fn spark_new_plan(v11: bool) -> (u64, Vec<u64>, u64, u64) {
+    (if v11 { 10 } else { 6 }, [1, if v11 { 3 } else { 2 }], 3, 8)
+}
+
+// new_cuda's ensure.
+pub fn spark_cuda_check(arch: str) -> Option<str> {
+    if spark_arch_of(arch) == SPARKM_ARCH11 { .None } else { .Some("CUDA requires SparkV1.1") }
+}
+
+// ---------------------------------------------------------------------------
+// memory_rows.
+// ---------------------------------------------------------------------------
+
+// The 8 memory-table rows of a position: the
+// reversed history (left-padded with `pad`)
+// folded into wrapping products, xor'd bi/tri,
+// mod the primes.
+priv fn spark_mem_at(history: [u32], pad: u32, k: u64) -> u64 {
+    if k < history.len() { history[history.len() - 1 - k].to_u64() } else { pad.to_u64() }
+}
+
+pub fn spark_memory_rows(pad: u32, history: [u32], mult: [u64], primes: [u64]) -> Vec<u64> {
+    // tokens.next() walks the history backwards,
+    // then the pad.
+    let p0 = std.u64.wrapping_mul(mult[0], spark_mem_at(history, pad, 0))
+    let p1 = std.u64.wrapping_mul(mult[1], spark_mem_at(history, pad, 1))
+    let p2 = std.u64.wrapping_mul(mult[2], spark_mem_at(history, pad, 2))
+    let bi = p0 ^ p1
+    let tri = bi ^ p2
+    let out: Vec<u64> = Vec.new()
+    for i in 0..8u64 {
+        let v = if i < 4 { bi } else { tri }
+        out.push(v % primes[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The runtime decisions.
+// ---------------------------------------------------------------------------
+
+// reuse_prefix: (reset first, reusable prefix
+// length). Only an exact extension can reuse a
+// recurrent state.
+pub fn spark_reuse_prefix(history: [u32], ids: [u32]) -> (bool, u64) {
+    let extends = ids.len() >= history.len()
+    if extends {
+        for i in 0..history.len() {
+            if ids[i] != history[i] { extends = false }
+        }
+    }
+    if !extends || ids.len() == history.len() {
+        (true, 0)
+    } else {
+        (false, history.len())
+    }
+}
+
+// prefill_with's ensures, in order: .Some of the
+// oracle's message, or .None when all pass.
+pub fn spark_prefill_check(ids: [u32], history_len: u64, ctx: u64, embd_rows: u64) -> Option<str> {
+    if ids.is_empty() { return .Some("empty Spark prompt") }
+    if ids.len() > ctx - history_len {
+        return .Some(std.text.join(["Spark context limit of ", std.text.show(ctx), " exceeded"], ""))
+    }
+    for id in ids {
+        if id.to_u64() >= embd_rows { return .Some("Spark token out of range") }
+    }
+    .None
+}
+
+// prefill's (start, len, passes) split after the
+// first blocks.
+pub fn spark_pass_plan(v11: bool) -> (u64, u64, u64) {
+    if v11 { (3, 4, 2) } else { (2, 2, 3) }
+}
+
+// The depth gate of a pass: 1 on v11's direct
+// first pass, else sigmoid(dot(router, x)) with
+// v11's 0.1 scale.
+pub fn spark_gate(v11: bool, pass: u64, router: [f32], x: [f32]) -> f32 {
+    if v11 && pass == 0 { return 1.0 }
+    spark_sigmoid(spark_dot(router, x)) * (if v11 { 0.1 } else { 1.0 })
+}
+
+// Whether a pass stays active: the first pass
+// always; later passes need gate > threshold.
+pub fn spark_active(pass: u64, gate: f32, thresholds: [f32], was_active: bool) -> bool {
+    was_active && (pass == 0 || gate > thresholds[pass - 1])
+}
+
+test "spark memory uses left padding and wrapping products" {
+    let mult = [1646321053624675u64, 1741677499019577, 58196942551433]
+    let primes = [131101u64, 131111, 131113, 131129, 131143, 131149, 131171, 131203]
+    assert spark_memory_rows(8191, [8183], mult, primes) == [88635, 38307, 30918, 151, 10351, 104063, 104827, 73509]
+    assert spark_memory_rows(8191, [7, 8183, 332, 854], mult, primes) == [20269, 40811, 71371, 68384, 72138, 129154, 31416, 9394]
+    let large = [18446744073709551615u64, 0, 0]
+    assert spark_memory_rows(8191, [2], large, primes)[0] == (18446744073709551615 - 1) % 131101
+}
+
+test "spark config and host core" {
+    assert spark_arch_of("spark11") == "spark11"
+    assert spark_arch_of("kazet") == "kazet"
+    assert spark_arch_of("other") == "kazet"
+    assert spark_is_arch("kazet") && spark_is_arch("spark11") && !spark_is_arch("qwen3")
+    assert spark_vocab("spark11") == 16384 && spark_vocab("kazet") == 8192
+    assert spark_default_ctx("spark11") == 2048 && spark_default_ctx("kazet") == 512
+    assert spark_schedule().len() == 10 && spark_schedule11().len() == 14
+    assert spark_schedule11()[13] == 9 && spark_schedule()[9] == 5
+    // dot in 8-lane order; normalize; softmax.
+    let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    assert spark_dot(a, a) == 204.0
+    // normalize divides by sqrt(mean): 3/sqrt(12.5), 4/sqrt(12.5).
+    let n = spark_normalize([3.0, 4.0], [1.0, 1.0])
+    assert std.f32.abs(n[0] - 0.848528) < 1e-5 && std.f32.abs(n[1] - 1.131371) < 1e-5
+    let sm = spark_softmax([1.0, 1.0, 1.0])
+    assert std.f32.abs(sm[0] - 1.0 / 3.0) < 1e-6
+    // The MoE route: the top-2 weights sum to 1.
+    let r = spark_moe_route([0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0])
+    assert r.len() == 2 && r[0].0 == 1 && r[1].0 == 7
+    assert std.f32.abs(r[0].1 + r[1].1 - 1.0) < 1e-6
+    // The load and pass plans.
+    let (w1, m1, r1, e1, x1) = spark_block_plan(true, 0)
+    assert w1 == 2208 && !m1 && r1 == 0 && e1 == 0 && x1 == 0
+    let (w2, m2, r2, e2, x2) = spark_block_plan(false, 2)
+    assert w2 == 0 && m2 && r2 == 3 && e2 == 8 && x2 == 256
+    let (w3, m3, _, _, _) = spark_block_plan(false, 0)
+    assert w3 == 640 && !m3
+    let (s1, l1, p1) = spark_pass_plan(true)
+    assert s1 == 3 && l1 == 4 && p1 == 2
+    let (s2, l2, p2) = spark_pass_plan(false)
+    assert s2 == 2 && l2 == 2 && p2 == 3
+    assert spark_cuda_check("kazet") is .Some(_)
+    assert spark_cuda_check("spark11") is .None
+    // reuse and prefill checks.
+    let (rs1, keep1) = spark_reuse_prefix([1, 2], [1, 2, 3])
+    assert !rs1 && keep1 == 2
+    let (rs2, keep2) = spark_reuse_prefix([1, 2], [1, 2])
+    assert rs2 && keep2 == 0
+    let (rs3, _) = spark_reuse_prefix([1, 2], [1, 9, 3])
+    assert rs3
+    assert spark_prefill_check([], 0, 512, 8192) is .Some(_)
+    assert spark_prefill_check([1], 0, 512, 8192) is .None
+    assert spark_prefill_check([9000], 0, 512, 8192) is .Some(_)
+}
+
+test "spark fusion and ffn" {
+    // 8-dim identity weights (the oracle's dot
+    // reads full chunks of 8 only).
+    let idata: Vec<f32> = Vec.new()
+    for r in 0..8u64 {
+        for c in 0..8u64 { idata.push(if r == c { 1.0 } else { 0.0 }) }
+    }
+    let id8 = SparkMatrix { cols: 8, data: idata }
+    let zero8: Vec<f32> = Vec.new()
+    let one8: Vec<f32> = Vec.new()
+    for _ in 0..8u64 { zero8.push(0.0) }
+    for _ in 0..8u64 { one8.push(1.0) }
+    let f = SparkFusion { key: id8.clone(), value: id8.clone(), kbias: zero8.clone(), vbias: zero8, qn: one8.clone(), kn: one8 }
+    let x8 = [3.0f32, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let y = spark_fusion_apply(f, x8, x8)
+    // From the definitions: q = k = [3, 4, 0..] /
+    // sqrt(25/8), dot = 25 / (25/8) = 8, score =
+    // 8 / sqrt(8), gate = sigmoid(sqrt(score)),
+    // v = [3, 4, 0..].
+    let gate = spark_sigmoid(std.f32.sqrt(8.0 / std.f32.sqrt(8.0)))
+    assert std.f32.abs(y[0] - (3.0 + 3.0 * gate)) < 1e-5
+    assert std.f32.abs(y[1] - (4.0 + 4.0 * gate)) < 1e-5
+    let ffn = SparkFfn { gate: id8.clone(), up: id8.clone(), down: id8 }
+    let z = spark_ffn_run(ffn, [1.0f32, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert std.f32.abs(z[0] - spark_sigmoid(1.0)) < 1e-6
+    // a[v] = y * sigmoid(y) * u with y = u = 2.
+    assert std.f32.abs(z[1] - 4.0 * spark_sigmoid(2.0)) < 1e-6
+    assert z[2] == 0.0
+}
