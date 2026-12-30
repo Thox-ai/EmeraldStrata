@@ -1,3 +1,0 @@
-#version 460
-#define TILES
-#include "gemmi_r.glsl"
