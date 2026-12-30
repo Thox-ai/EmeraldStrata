@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 17 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 19 rewrite lane.
 
 ## Status
 
@@ -164,6 +164,15 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 17 rewrite lane.
   - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 420 picked, 420 passed, 0 failed (399 prior + 3 warmup + 4 placement + 5 chat + 6 forward + 3 gigachat4_mod), fresh verdicts (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (unwired_export for the new entry points, silent_catch in the new tests' failure assertions, bool_param_flag on the oracle's bool parameters, needless_clone/clone_in_loop in the new chat parser, unmarked_copy on Hy4wError/Hy4pMats - the established classes).
   - Parity: Rust oracle on the Mac clone - `cargo test --release hy4::` 8 passed / 0 failed / 1 ignored (warmup 2/2 ported, placement 2/2 ported + the ignored device test Rust-side, chat 2 of 3 ported - angel_gguf_prompt_ids model-bound, forward 1/1 ported, mod 0); `cargo test --release gigachat4::` 6 passed / 0 failed (forward 4 + chat 2, unported, Rust-side only; mod 0 - no oracle tests in gigachat4/mod.rs).
   - Coverage: 35/138 fully ported, 45 core-ported, 57 untouched, main CLI surface only. Next in Phase 5 family order: GigaChat 4 remainder (chat.rs, forward.rs), then Spark.
+
+- Phase 19 (2026-12-29, this pass):
+  - `gigachat4_chat.emerald` NEW: `src/gigachat4/chat.rs` PURE SURFACE COMPLETE (1,143 vs 475, 3 tests). render in full, invoke/namespace with ts (json_schema_to_typescript) complete, parse_calls (markup_calls + parse_after_think from src/chat.rs), tool_def, the keep/finish/think decisions. Both oracle tests ported verbatim. The JSON is crate::chat::Json over a hand-rolled reader/writer (declared limits in the file header: source-text numbers, Show float rendering vs C %g, ASCII trims). NOT PORTED (declared): decode/greedy_run, the generate/chat/serve bodies, gpu_defaults.
+  - `gigachat4_forward.emerald` NEW: `src/gigachat4/forward.rs` CONFIG DERIVATIONS + PURE/HOST CORE (625 vs 1,064, 4 tests, all 4 oracle tests verbatim). GNorm transpose/apply, act/l2_norm/rope_neox, top_n, route_sigmoid (from src/glm/forward.rs), the GDN host loop in full, the MLA host core, gigaf_select, the assembly/runtime decisions. NOT PORTED (declared, exact stopping point in the header): tensor loading, the GPU branches, ffn execution, the trunk/layer/prefill bodies, the MTP machinery. GigaChat 4 is closed out at the pure/host boundary (mod Phase 18, chat, forward).
+  - `spark_mod.emerald` NEW: `src/spark/mod.rs` CONFIG + HOST (456 vs 551, 3 tests). SPARKM_ARCH `kazet` / SPARKM_ARCH11 `spark11` from source (M suffix: config/tokenizer own the unprefixed names), vocab/ctx/schedules, the vector core, Fusion::apply + Ffn::run, the load plan as data, the MoE routing, memory_rows (the oracle test verbatim), the runtime decisions. NOT PORTED (declared): the Loader, Mixer::run, the GPU forward, the prefill execution; the 2 ignored GGUF tests stay Rust-side.
+  - Fixture discipline: three of this pass's own fixtures were hand-computed wrong and corrected from the definitions (the tools JSON's closing bracket, the Spark normalize mean rule, the Spark FFN up factor); one real port bug (gigaf_top_n's inverted comparator) was caught by the oracle's test and fixed.
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 430 picked, 430 passed, 0 failed (420 prior + 3 gigac + 4 gigaf + 3 spark), fresh verdicts (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (unwired_export for the new entry points, needless_clone advice in the new files, bool_param_flag on gigac_finish, silent_catch in gigac_json_as_f64 — the established classes).
+  - Parity: Rust oracle on the Mac clone — `cargo test --release gigachat4::` 6 passed / 0 failed (forward 4/4 ported, chat 2/2 ported, mod 0); `cargo test --release spark::` 6 passed / 0 failed / 2 ignored (mod memory 1/1 ported; weights 3 + mixer 1 Rust-side only; the ignored GGUF tests Rust-side). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
+  - Coverage: 35/138 fully ported, 48 core-ported, 54 untouched, main CLI surface only. Next: Spark remainder (weights.rs 283 HOST, mixer.rs 289 HOST, gpu.rs 440 DEVICE), then GLM.
 
 ## Key files
 
