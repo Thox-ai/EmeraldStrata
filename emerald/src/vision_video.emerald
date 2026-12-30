@@ -1,0 +1,804 @@
+// Port of src/vision/video.rs (752 lines) - video input for
+// Qwen3-VL projectors: probe parsing, frame sampling, sizing, stamps
+// and the ffmpeg/ffprobe argument builders.
+//
+// Ported completely: max_video_bytes over a supplied env value,
+// parse_rational, parse_probe, sample_count, sample_indices,
+// smart_resize_video (the llama.cpp qwen3vl form incl. the temporal
+// upscale), plan, group_stamps, layout's decision, check_local_path's
+// classification (the canonicalisation arrives as a supplied outcome:
+// missing / not-a-file / non-UTF8 / the canonical path), the
+// ffprobe/ffmpeg argv builders and input_arg (incl. the Windows
+// verbatim-path forms), parse_packet_count, read_frame over a
+// supplied byte cursor, budget_fps, frame_mark, video_prompt as a
+// composition over vp_expand_images with supplied token ids, and
+// encode_frames' planning decisions over the projector port.
+//
+// NOT PORTED, declared: spawning ffprobe/ffmpeg and the probe /
+// FrameReader lifecycles (process IO and threads), encode_video and
+// encode_frames' decode-and-encode execution, and the tokenizer
+// (video_prompt's ids arrive supplied). Float parsing follows Rust's
+// f32/f64 FromStr for the shapes ffprobe emits (plain decimals,
+// exponents, inf/NaN words); exotic spellings may differ.
+
+namespace emeraldstrata
+
+pub enum VidError { Msg { msg: str } }
+
+pub enum VideoSource {
+    Path(str),
+    Bytes,
+}
+
+pub struct StreamInfo {
+    pub enc_width: u64,
+    pub enc_height: u64,
+    pub width: u64,
+    pub height: u64,
+    pub fps: f32,
+    pub n_frames: Option<i64>,
+    pub duration: Option<f64>,
+}
+
+pub struct VideoPlan {
+    pub indices: Vec<i32>,
+    pub width: u64,
+    pub height: u64,
+    pub src_fps: f64,
+}
+
+pub struct VideoGroup {
+    pub stamp: str,
+    pub nx: u64,
+    pub ny: u64,
+    pub embeddings: Vec<Vec<f32>>,
+}
+
+pub struct VideoInput {
+    pub groups: Vec<VideoGroup>,
+}
+
+pub const VID_DEFAULT_FPS: f32 = 4.0
+
+priv fn vid_err_is(e: VidError, want: str) -> bool {
+    if e is .Msg { msg } { return msg == want }
+    false
+}
+
+// Rust u64 FromStr: optional leading '+', ASCII digits, no overflow.
+priv fn vid_parse_u64(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s.clone())
+    if b.is_empty() { return .None }
+    let n: u64 = 0
+    let digits: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if i == 0 && c == 43 { continue }
+        if c < 48 || c > 57 { return .None }
+        digits = digits + 1
+        let d = (c - 48).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    if digits == 0 { return .None }
+    .Some(n)
+}
+
+// Rust i64 FromStr: optional sign, ASCII digits, no overflow.
+priv fn vid_parse_i64(s: str) -> Option<i64> {
+    let b = std.bytes.of_str(s.clone())
+    if b.is_empty() { return .None }
+    let neg = b[0] == 45
+    let start: u64 = if neg || b[0] == 43 { 1 } else { 0 }
+    if start >= b.len() { return .None }
+    let mag = vid_parse_u64(s[start..s.len()])?
+    if neg {
+        if mag > 9223372036854775808 { return .None }
+        if mag == 9223372036854775808 { return .Some(-9223372036854775807 - 1) }
+        return .Some(-(mag.to_i64()))
+    }
+    if mag > 9223372036854775807 { return .None }
+    .Some(mag.to_i64())
+}
+
+priv fn vid_find(s: str, pat: str) -> Option<u64> {
+    try { .Some(s.find(pat)?) } catch { std.NotFound => .None }
+}
+
+priv fn vid_parse_f64(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s.clone())?) } catch { std.Malformed => .None }
+}
+
+priv fn vid_parse_f32(s: str) -> Option<f32> {
+    let v = vid_parse_f64(s.clone())?
+    .Some(v.to_f32())
+}
+
+// max_video_bytes: STRATA_VIDEO_MAX_BYTES or 128 MiB.
+pub fn vid_max_video_bytes(env_value: Option<str>) -> u64 {
+    if env_value is .Some(v) {
+        if vid_parse_u64(v.clone()) is .Some(n) { return n }
+    }
+    128 << 20
+}
+
+pub fn vid_parse_rational(s: str) -> f32 {
+    let raw: f32 = if vid_find(s.clone(), "/") is .Some(at) {
+        let a = vid_parse_f32(s[0..at])
+        let b = vid_parse_f32(s[at + 1..s.len()])
+        let frac: Option<f32> = .None
+        if a is .Some(av) {
+            if b is .Some(bv) {
+                if std.f32.is_finite(bv) && bv > 0.0 { frac = .Some(av / bv) }
+            }
+        }
+        if frac is .Some(fv) { fv } else { vid_parse_f32(s.clone()) ?? 0.0 }
+    } else {
+        vid_parse_f32(s.clone()) ?? 0.0
+    }
+    if std.f32.is_finite(raw) { raw } else { 0.0 }
+}
+
+pub fn vid_parse_probe(text: str) -> StreamInfo fails { VidError } {
+    let width: u64 = 0
+    let height: u64 = 0
+    let sar: f64 = 1.0
+    let fps: f32 = 0.0
+    let n_frames: Option<i64> = .None
+    let duration: Option<f64> = .None
+    let rotation: i64 = 0
+    for line in text.lines() {
+        let at = try { line.find("=")? } catch { _ => continue }
+        let k = line[0..at].trim()
+        let v = line[at + 1..line.len()].trim()
+        if k == "width" { width = vid_parse_u64(v) ?? 0 }
+        else if k == "height" { height = vid_parse_u64(v) ?? 0 }
+        else if k == "sample_aspect_ratio" {
+            if vid_find(v.clone(), ":") is .Some(colon) {
+                let an = vid_parse_f64(v[0..colon])
+                let ad = vid_parse_f64(v[colon + 1..v.len()])
+                if an is .Some(anv) {
+                    if ad is .Some(adv) {
+                        if adv > 0.0 { sar = anv / adv }
+                    }
+                }
+            }
+        }
+        else if k == "r_frame_rate" { fps = vid_parse_rational(v) }
+        else if k == "nb_frames" {
+            if v != "N/A" {
+                n_frames = .None
+                if vid_parse_i64(v) is .Some(n) {
+                    if n > 0 { n_frames = .Some(n) }
+                }
+            }
+        }
+        else if k == "duration" {
+            if v != "N/A" {
+                duration = .None
+                if vid_parse_f64(v) is .Some(d) {
+                    if std.f64.is_finite(d) && d > 0.0 { duration = .Some(d) }
+                }
+            }
+        }
+        else if k == "rotation" { rotation = vid_parse_i64(v) ?? 0 }
+    }
+    if width == 0 || height == 0 {
+        fail .Msg { msg: "ffprobe: the stream has no frame size" }
+    }
+    if !std.f32.is_finite(fps) || fps <= 0.0 {
+        fail .Msg { msg: "ffprobe: the stream has no frame rate" }
+    }
+    let enc_width = width
+    let enc_height = height
+    let disp_width = width
+    let disp_height = height
+    if sar >= 0.1 && sar <= 10.0 {
+        let scaled = vds_rte(width.to_f64() * sar).to_u64()
+        disp_width = if scaled < 1 { 1 } else { scaled }
+    }
+    let rem = rotation % 180
+    if rem == 90 || rem == -90 {
+        return StreamInfo {
+            enc_width: enc_height, enc_height: enc_width,
+            width: disp_height, height: disp_width,
+            fps: fps, n_frames: n_frames, duration: duration,
+        }
+    }
+    StreamInfo {
+        enc_width: enc_width, enc_height: enc_height,
+        width: disp_width, height: disp_height,
+        fps: fps, n_frames: n_frames, duration: duration,
+    }
+}
+
+pub fn vid_sample_count(n_src: i64, fps: f32) -> i64 {
+    let raw = (n_src.to_f64() / fps.to_f64() * 2.0).to_i64()
+    let clamped = if raw < 4 { 4 } else if raw > 768 { 768 } else { raw }
+    if clamped < n_src { clamped } else { n_src }
+}
+
+pub fn vid_sample_indices(n_src: i64, n: i64) -> Vec<i32> {
+    let step = if n > 1 { (n_src - 1).to_f64() / (n - 1).to_f64() } else { 0.0 }
+    let out: Vec<i32> = Vec.new()
+    for i in 0..n {
+        out.push(vds_rte(i.to_f64() * step).to_i32())
+    }
+    out
+}
+
+// llama.cpp mtmd_image_preprocessor_qwen3vl::smart_resize.
+pub fn vid_smart_resize_video(width: u64, height: u64, factor: u64, min_pixels: i64, max_pixels: i64, n_frames: i64, temporal_factor: i64) -> (u64, u64) {
+    let f = factor.to_f64()
+    let h = height.to_f64()
+    let w = width.to_f64()
+    if temporal_factor > 1 && (h < f || w < f) {
+        let scale = std.f64.max(f / h, f / w)
+        h = (h * scale).to_i64().to_f64()
+        w = (w * scale).to_i64().to_f64()
+    }
+    let nf = n_frames.to_f64()
+    let t_bar = vds_rte(nf / temporal_factor.to_f64()).to_i64() * temporal_factor
+    let h_bar = vds_rte(h / f).to_i64() * factor.to_i64()
+    let w_bar = vds_rte(w / f).to_i64() * factor.to_i64()
+    if t_bar * h_bar * w_bar > max_pixels {
+        let beta = std.f64.sqrt(nf * h * w / max_pixels.to_f64())
+        h_bar = (h / beta / f).floor().to_i64() * factor.to_i64()
+        w_bar = (w / beta / f).floor().to_i64() * factor.to_i64()
+    } else if t_bar * h_bar * w_bar < min_pixels {
+        let beta = std.f64.sqrt(min_pixels.to_f64() / (nf * h * w))
+        h_bar = (h * beta / f).ceil().to_i64() * factor.to_i64()
+        w_bar = (w * beta / f).ceil().to_i64() * factor.to_i64()
+    }
+    let fw = if w_bar < factor.to_i64() { factor.to_i64() } else { w_bar }
+    let fh = if h_bar < factor.to_i64() { factor.to_i64() } else { h_bar }
+    (fw.to_u64(), fh.to_u64())
+}
+
+pub fn vid_plan(info: StreamInfo, factor: u64) -> VideoPlan fails { VidError } {
+    if info.n_frames is .None {
+        fail .Msg { msg: "no frame count from ffprobe (nb_frames, nb_read_packets)" }
+    }
+    let n_frames = info.n_frames ?? 0
+    if n_frames <= 0 {
+        fail .Msg { msg: "no frame count from ffprobe (nb_frames, nb_read_packets)" }
+    }
+    if factor == 0 {
+        fail .Msg { msg: "video: invalid merge alignment 0" }
+    }
+    if info.width == 0 || info.height == 0 {
+        fail .Msg { msg: "video: invalid frame size ${info.width}x${info.height}" }
+    }
+    if !std.f32.is_finite(info.fps) || info.fps <= 0.0 {
+        fail .Msg { msg: "video: invalid frame rate ${info.fps}" }
+    }
+    let n = vid_sample_count(n_frames, info.fps)
+    let indices = vid_sample_indices(n_frames, n)
+    let (width, height) = vid_smart_resize_video(info.width, info.height, factor, 4096, 25165824, n, 2)
+    VideoPlan { indices: indices, width: width, height: height, src_fps: info.fps.to_f64() }
+}
+
+pub fn vid_group_stamps(indices: [i32], src_fps: f64) -> Vec<str> {
+    let n = indices.len()
+    let out: Vec<str> = Vec.new()
+    let g: u64 = 0
+    while g < n {
+        let last = if g + 1 < n - 1 { g + 1 } else { n - 1 }
+        let t = (indices[g].to_f64() / src_fps + indices[last].to_f64() / src_fps) / 2.0
+        out.push("<${srv_fmt_fixed(t, 1)} seconds>")
+        g = g + 2
+    }
+    out
+}
+
+// layout's decision over a supplied probe.
+pub fn vid_layout(c: ClipConfig, info: StreamInfo) -> (Vec<str>, (u64, u64)) fails { VidError } {
+    if !(c.kind is .Qwen3Vl) {
+        fail .Msg { msg: "video input needs a qwen3vl_merger projector" }
+    }
+    let plan = vid_plan(info, clip_merge_align(c))?
+    let align = if clip_merge_align(c) == 0 { 1 } else { clip_merge_align(c) }
+    let grid = (plan.width / align, plan.height / align)
+    if grid.0 == 0 || grid.1 == 0 {
+        fail .Msg { msg: "video: ${plan.width}x${plan.height} is too small for a ${align}-pixel token" }
+    }
+    (vid_group_stamps(plan.indices.view_of(), plan.src_fps), grid)
+}
+
+priv fn vid_is_alpha(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// The canonicalisation outcome check_local_path continues with.
+pub enum VidCanon { Missing, NotFile(str), NonUtf8(str), Ok(str) }
+
+// check_local_path: URL and protocol refusals happen here, before
+// any filesystem access; the canonical path arrives supplied.
+pub fn vid_check_local_path(s: str, canon: VidCanon) -> str fails { VidError } {
+    if s.contains("://") {
+        fail .Msg { msg: "video: ${s} is a URL, not a local file" }
+    }
+    let b = std.bytes.of_str(s.clone())
+    if !b.is_empty() && vid_is_alpha(b[0]) {
+        let i: u64 = 1
+        while i < b.len() && (vid_is_alpha(b[i]) || (b[i] >= 48 && b[i] <= 57) || b[i] == 43 || b[i] == 46 || b[i] == 45) {
+            i = i + 1
+        }
+        let win_drive = i == 1 && b.len() > 2 && (b[2] == 92 || b[2] == 47)
+        let at_colon = i < b.len() && b[i] == 58
+        if at_colon && !win_drive {
+            fail .Msg { msg: "video: ${s} names a protocol, not a local file" }
+        }
+    }
+    if canon is .Missing {
+        fail .Msg { msg: "video ${s}" }
+    }
+    if canon is .NotFile(p) {
+        fail .Msg { msg: "video ${p} is not a file" }
+    }
+    if canon is .NonUtf8(p) {
+        fail .Msg { msg: "video path ${p} is not UTF-8" }
+    }
+    if canon is .Ok(p) { return p.clone() }
+    fail .Msg { msg: "video ${s}" }
+}
+
+pub fn vid_ffprobe_entries() -> str {
+    "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation"
+}
+
+pub fn vid_input_arg(src: VideoSource) -> str {
+    if src is .Path(p) {
+        if p.starts_with("\\\\?\\UNC\\") {
+            return "file:\\\\${p[8..p.len()]}"
+        }
+        if p.starts_with("\\\\?\\") {
+            return "file:${p[4..p.len()]}"
+        }
+        return "file:${p}"
+    }
+    "cache:pipe:0"
+}
+
+priv fn vid_probe_argv(src: VideoSource, count_packets: bool, entries: str) -> Vec<str> {
+    let bytes = src is .Bytes
+    let a: Vec<str> = Vec.new()
+    a.push("-v")
+    a.push("quiet")
+    a.push("-protocol_whitelist")
+    a.push(if bytes { "cache,pipe" } else { "file,pipe" })
+    if bytes {
+        a.push("-read_ahead_limit")
+        a.push("-1")
+    }
+    if count_packets { a.push("-count_packets") }
+    a.push("-show_entries")
+    a.push(entries.clone())
+    a.push("-select_streams")
+    a.push("v:0")
+    a.push("-of")
+    a.push("default=noprint_wrappers=1")
+    a.push(vid_input_arg(src))
+    a
+}
+
+pub fn vid_ffprobe_args(src: VideoSource) -> Vec<str> {
+    vid_probe_argv(src, false, vid_ffprobe_entries())
+}
+
+pub fn vid_ffprobe_count_args(src: VideoSource) -> Vec<str> {
+    vid_probe_argv(src, true, "stream=nb_read_packets")
+}
+
+pub fn vid_parse_packet_count(text: str) -> Option<i64> {
+    for line in text.lines() {
+        if line.starts_with("nb_read_packets=") {
+            let v = line[16..line.len()].trim()
+            if vid_parse_i64(v) is .Some(n) {
+                if n > 0 { return .Some(n) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn vid_ffmpeg_args(src: VideoSource, enc: (u64, u64), out: (u64, u64)) -> Vec<str> {
+    let bytes = src is .Bytes
+    let a: Vec<str> = Vec.new()
+    a.push("-nostdin")
+    a.push("-loglevel")
+    a.push("error")
+    a.push("-protocol_whitelist")
+    a.push(if bytes { "cache,pipe" } else { "file,pipe" })
+    if bytes {
+        a.push("-read_ahead_limit")
+        a.push("-1")
+    }
+    a.push("-i")
+    a.push(vid_input_arg(src))
+    if out != enc {
+        a.push("-vf")
+        a.push("format=rgb24,scale=${out.0}:${out.1}:flags=bicubic+accurate_rnd+full_chroma_int:param0=0:param1=0.5")
+    }
+    a.push("-f")
+    a.push("rawvideo")
+    a.push("-pix_fmt")
+    a.push("rgb24")
+    a.push("pipe:1")
+    a
+}
+
+pub fn vid_ffmpeg_fps_args(src: VideoSource, enc: (u64, u64), out: (u64, u64), fps: f32) -> Vec<str> {
+    let a = vid_ffmpeg_args(src, enc, enc)
+    let vf = if out != enc {
+        "fps=${srv_fmt_fixed(fps.to_f64(), 6)},scale=${out.0}:${out.1}"
+    } else {
+        "fps=${srv_fmt_fixed(fps.to_f64(), 6)}"
+    }
+    let end = a.len() - 5
+    let out_args: Vec<str> = Vec.new()
+    for i in 0..end { out_args.push(a[i].clone()) }
+    out_args.push("-vf")
+    out_args.push(vf)
+    for i in end..a.len() { out_args.push(a[i].clone()) }
+    out_args
+}
+
+priv fn vid_prompt_text(e: PromptError) -> str {
+    if e is .Msg { msg } { return msg.clone() }
+    ""
+}
+
+priv fn vid_proj_text(e: ProjError) -> str {
+    if e is .Msg { msg } { return msg.clone() }
+    ""
+}
+
+// video_prompt as a composition: the token ids of the text around
+// the stamps arrive supplied; the expansion is the prompt port's.
+pub fn vid_video_prompt(ids: [u32], vision_start: u32, vision_end: u32, image_pad: u32, grids: Vec<(u64, u64)>) -> Prompt fails { VidError } {
+    try { vp_expand_images(ids, vision_start, vision_end, image_pad, grids)? } catch { e => fail .Msg { msg: vid_prompt_text(e) } }
+}
+
+pub enum VidRead { Frame, End }
+
+// read_frame over a supplied byte cursor: (outcome, new position).
+// A frame cut short fails, as in the oracle; an interrupted read
+// cannot occur in this model.
+pub fn vid_read_frame(data: Vec<u8>, pos: u64, frame_len: u64) -> (VidRead, u64) fails { VidError } {
+    let remaining = data.len() - pos
+    if remaining == 0 { return (.End, pos) }
+    if remaining < frame_len {
+        fail .Msg { msg: "ffmpeg ended in the middle of a frame (${remaining} of ${frame_len} bytes)" }
+    }
+    (.Frame, pos + frame_len)
+}
+
+pub fn vid_budget_fps(duration: f64, fps: f32, per_frame: u64, budget: u64) -> f32 {
+    let cost = std.f64.max(duration * fps.to_f64() + 0.5, 1.0) * per_frame.to_f64()
+    if cost <= budget.to_f64() { return fps }
+    (fps.to_f64() * budget.to_f64() / cost * 0.95).to_f32()
+}
+
+// frame_mark: (the mark or "", the advanced next_ms).
+pub fn vid_frame_mark(i: u64, fps: f32, next_ms: f32, interval_ms: f32) -> (str, f32) {
+    let elapsed_ms = i.to_f32() / fps * 1000.0
+    if elapsed_ms < next_ms { return ("", next_ms) }
+    let next = next_ms + interval_ms
+    let s = elapsed_ms / 1000.0
+    let m = (s / 60.0).to_i32()
+    ("[${m}m${srv_fmt_fixed((s - m.to_f32() * 60.0).to_f64(), 2)}s]", next)
+}
+
+// encode_frames' planning decisions: the fps check, the per-frame
+// budget check and the budget-lowered rate. The decode itself is
+// declared not ported.
+pub fn vid_encode_frames_plan(c: ClipConfig, info: StreamInfo, fps: f32, budget: u64) -> (u64, u64, f32) fails { VidError } {
+    if !std.f32.is_finite(fps) || fps <= 0.0 {
+        fail .Msg { msg: "video: invalid frame rate ${fps}" }
+    }
+    if info.width == 0 || info.height == 0 {
+        fail .Msg { msg: "video: invalid frame size ${info.width}x${info.height}" }
+    }
+    let (nx, ny) = try { proj_count_tokens(c, info.width, info.height)? } catch { e => fail .Msg { msg: vid_proj_text(e) } }
+    if nx * ny > budget {
+        fail .Msg { msg: "video: one frame takes ${nx * ny} tokens, over the video's ${budget}" }
+    }
+    let duration: Option<f64> = if info.duration is .Some(_) { info.duration } else if info.n_frames is .Some(_) { .Some((info.n_frames ?? 0).to_f64() / info.fps.to_f64()) } else { .None }
+    let rate = if duration is .None { fps } else { vid_budget_fps(duration ?? 0.0, fps, nx * ny, budget) }
+    (nx, ny, rate)
+}
+
+// encode_video's per-group row check.
+pub fn vid_group_check(rows: u64, g: u64, nx: u64, ny: u64) -> () fails { VidError } {
+    if rows != nx * ny {
+        fail .Msg { msg: "video group ${g}: ${rows} rows, expected ${nx}x${ny}" }
+    }
+}
+
+// ---- tests ----
+
+priv fn vid_err_contains(e: VidError, sub: str) -> bool {
+    if e is .Msg { msg } { return msg.contains(sub) }
+    false
+}
+
+priv fn vid_indices_of(n_src: i64, fps: f32) -> Vec<i32> {
+    vid_sample_indices(n_src, vid_sample_count(n_src, fps))
+}
+
+priv fn vid_i32s(vals: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    for v in vals { out.push(v) }
+    out
+}
+
+priv fn vid_strs(vals: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for v in vals { out.push(v.clone()) }
+    out
+}
+
+priv fn vid_arg_pos(args: Vec<str>, want: str) -> i64 {
+    for i in 0..args.len() { if args[i] == want { return i.to_i64() } }
+    -1
+}
+
+test "vid a frame cut short is an error" {
+    // Ported verbatim from the oracle's a_frame_cut_short_is_an_error,
+    // over a supplied byte cursor.
+    let data: Vec<u8> = Vec.filled(12, 1)
+    let (r1, p1) = vid_read_frame(data, 0, 6)?
+    assert r1 is .Frame && p1 == 6
+    let (r2, p2) = vid_read_frame(data, p1, 6)?
+    assert r2 is .Frame && p2 == 12
+    let (r3, _) = vid_read_frame(data, p2, 6)?
+    assert r3 is .End
+    let cut: Vec<u8> = Vec.filled(9, 1)
+    let (r4, p4) = vid_read_frame(cut, 0, 6)?
+    assert r4 is .Frame && p4 == 6
+    let bad = try { vid_read_frame(cut, p4, 6)?; false } catch { e => vid_err_is(e, "ffmpeg ended in the middle of a frame (3 of 6 bytes)") }
+    assert bad
+}
+
+test "vid packet count pass" {
+    // Ported verbatim from the oracle's packet_count_pass.
+    assert vid_parse_packet_count("nb_read_packets=30\n") == .Some(30)
+    assert vid_parse_packet_count("nb_read_packets=N/A\n") is .None
+    assert vid_parse_packet_count("nb_read_packets=0\n") is .None
+    assert vid_parse_packet_count("") is .None
+    let a = vid_ffprobe_count_args(.Bytes)
+    let wl = vid_arg_pos(a, "-protocol_whitelist")
+    assert wl >= 0 && a[(wl + 1).to_u64()] == "cache,pipe"
+    assert vid_arg_pos(a, "-count_packets") >= 0
+    assert vid_arg_pos(a, "stream=nb_read_packets") >= 0
+    assert a[a.len() - 1] == "cache:pipe:0"
+}
+
+test "vid samples two frames a second" {
+    // Ported verbatim from the oracle's samples_two_frames_a_second.
+    assert vid_indices_of(300, 30.0) == vid_i32s([0i32, 16, 31, 47, 63, 79, 94, 110, 126, 142, 157, 173, 189, 205, 220, 236, 252, 268, 283, 299])
+    assert vid_indices_of(30, 10.0) == vid_i32s([0i32, 6, 12, 17, 23, 29])
+    assert vid_indices_of(25, 10.0) == vid_i32s([0i32, 6, 12, 18, 24])
+    assert vid_indices_of(3, 30.0) == vid_i32s([0i32, 1, 2])
+    assert vid_indices_of(1, 30.0) == vid_i32s([0i32])
+    let ntsc = vid_parse_rational("30000/1001")
+    let n = vid_sample_count(7200, ntsc)
+    assert n == 480
+    assert vid_sample_indices(7200, n).slice(0, 12) == vid_i32s([0i32, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165])
+    assert vid_indices_of(3000, 25.0).len() == 240
+}
+
+test "vid stamps are pair midpoints" {
+    // Ported verbatim from the oracle's stamps_are_pair_midpoints.
+    assert vid_group_stamps(vid_indices_of(300, 30.0).view_of(), 30.0) == vid_strs(["<0.3 seconds>", "<1.3 seconds>", "<2.4 seconds>", "<3.4 seconds>", "<4.5 seconds>", "<5.5 seconds>", "<6.6 seconds>", "<7.6 seconds>", "<8.7 seconds>", "<9.7 seconds>"])
+    assert vid_group_stamps(vid_indices_of(30, 10.0).view_of(), 10.0) == vid_strs(["<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"])
+    assert vid_group_stamps(vid_indices_of(25, 10.0).view_of(), 10.0) == vid_strs(["<0.3 seconds>", "<1.5 seconds>", "<2.4 seconds>"])
+    assert vid_group_stamps(vid_indices_of(3, 30.0).view_of(), 30.0) == vid_strs(["<0.0 seconds>", "<0.1 seconds>"])
+    assert vid_group_stamps(vid_i32s([0i32, 1, 2, 3, 4, 5, 6, 7]).view_of(), 2.0) == vid_strs(["<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>", "<3.2 seconds>"])
+}
+
+test "vid sizes match the reference" {
+    // Ported verbatim from the oracle's video_sizes_match_the_reference.
+    assert vid_smart_resize_video(1280, 720, 32, 4096, 25165824, 20, 2) == (1280, 704)
+    assert vid_smart_resize_video(320, 240, 32, 4096, 25165824, 6, 2) == (320, 256)
+    assert vid_smart_resize_video(320, 240, 32, 4096, 25165824, 5, 2) == (320, 256)
+    assert vid_smart_resize_video(1920, 1080, 32, 4096, 25165824, 768, 2) == (224, 128)
+    assert vid_smart_resize_video(3840, 2160, 32, 4096, 25165824, 20, 2) == (1472, 832)
+    assert vid_smart_resize_video(16, 16, 32, 4096, 25165824, 4, 2) == (32, 32)
+    assert vid_smart_resize_video(20, 10, 32, 4096, 25165824, 4, 2) == (64, 32)
+    assert vid_smart_resize_video(1280, 720, 32, 4096, 25165824, 1, 2) == (96, 64)
+    assert vid_smart_resize_video(64, 64, 32, 4096, 25165824, 6, 2) == (64, 64)
+    assert vid_smart_resize_video(1280, 720, 32, 4096, 25165824, 3, 2) == (1280, 704)
+}
+
+test "vid probe parses sar rotation and missing counts" {
+    // Ported verbatim from the oracle's
+    // probe_parses_sar_rotation_and_missing_counts.
+    let text = "width=1440\nheight=1080\nsample_aspect_ratio=4:3\nr_frame_rate=30000/1001\nnb_frames=N/A\nduration=10.010000\nrotation=-90\n"
+    let info = vid_parse_probe(text)?
+    assert (info.enc_width, info.enc_height) == (1080, 1440)
+    assert (info.width, info.height) == (1080, 1920)
+    assert info.n_frames is .None
+    assert info.duration == .Some(10.01)
+    let bad = try { vid_plan(info, 32)?; false } catch { e => vid_err_contains(e, "nb_frames") }
+    assert bad
+}
+
+test "vid probe rejects a missing rate" {
+    // Ported verbatim from the oracle's probe_rejects_a_missing_rate.
+    let a = try { vid_parse_probe("width=64\nheight=64\n")?; false } catch { _ => true }
+    assert a
+    let b = try { vid_parse_probe("height=64\nr_frame_rate=10/1\n")?; false } catch { _ => true }
+    assert b
+}
+
+test "vid local paths only" {
+    // Ported verbatim from the oracle's local_paths_only; the
+    // canonicalisation outcome is supplied as missing.
+    for s in ["http://x", "concat:a|b", "file:/x", "-i"] {
+        let refused = try { vid_check_local_path(s, .Missing)?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "vid windows paths and malformed probe values" {
+    // Ported verbatim from the oracle's
+    // windows_paths_and_malformed_probe_values.
+    for s in ["C:\\nonexistent\\strata-clip.mp4", "D:/nonexistent/strata-clip.mp4"] {
+        let checked = try { vid_check_local_path(s, .Missing)?; "no error" } catch { e => if e is .Msg { msg } { msg } else { "" } }
+        assert !checked.contains("protocol")
+    }
+    for s in ["C:clip.mp4", "concat:a|b", "file:/x", "pipe:0"] {
+        let checked = try { vid_check_local_path(s, .Missing)?; "no error" } catch { e => if e is .Msg { msg } { msg } else { "" } }
+        assert checked.contains("protocol")
+    }
+    let win_arg = vid_ffprobe_args(.Path("\\\\?\\C:\\clips\\a.mp4"))
+    assert win_arg[win_arg.len() - 1] == "file:C:\\clips\\a.mp4"
+    let unc_arg = vid_ffprobe_args(.Path("\\\\?\\UNC\\server\\share\\a.mp4"))
+    assert unc_arg[unc_arg.len() - 1] == "file:\\\\server\\share\\a.mp4"
+    let zero = vid_parse_probe("width=64\nheight=64\nr_frame_rate=10/1\nnb_frames=0\nduration=0\n")?
+    assert zero.n_frames is .None
+    assert zero.duration is .None
+    let neg = vid_parse_probe("width=64\nheight=64\nr_frame_rate=10/1\nnb_frames=-5\nduration=inf\n")?
+    assert neg.n_frames is .None
+    assert neg.duration is .None
+    let bad_info = StreamInfo { enc_width: zero.enc_width, enc_height: zero.enc_height, width: zero.width, height: zero.height, fps: zero.fps, n_frames: .Some(0), duration: zero.duration }
+    let plan_bad = try { vid_plan(bad_info, 32)?; false } catch { _ => true }
+    assert plan_bad
+    assert vid_parse_rational("inf") == 0.0
+    assert vid_parse_rational("1e38/1e-5") == 0.0
+    let r1 = try { vid_parse_probe("width=64\nheight=64\nr_frame_rate=inf\n")?; false } catch { _ => true }
+    assert r1
+    let r2 = try { vid_parse_probe("width=64\nheight=64\nr_frame_rate=1e38/1e-5\n")?; false } catch { _ => true }
+    assert r2
+    let narrow = vid_parse_probe("width=1\nheight=64\nsample_aspect_ratio=1:10\nr_frame_rate=10/1\n")?
+    assert narrow.width == 1
+}
+
+test "vid decoder arguments are whitelisted" {
+    // Ported verbatim from the oracle's decoder_arguments_are_whitelisted.
+    let cases: Vec<(bool, str)> = Vec.new()
+    cases.push((false, "file,pipe"))
+    cases.push((true, "cache,pipe"))
+    for (is_bytes, wl) in cases {
+        let src: VideoSource = if is_bytes { .Bytes } else { .Path("/tmp/claude/qwen4-video/a.mp4") }
+        let argsets: Vec<Vec<str>> = Vec.new()
+        argsets.push(vid_ffprobe_args(src))
+        argsets.push(vid_ffmpeg_args(src, (320, 240), (320, 256)))
+        for args in argsets {
+            let w = vid_arg_pos(args, "-protocol_whitelist")
+            let i1 = vid_arg_pos(args, "-i")
+            let i2 = vid_arg_pos(args, "-show_entries")
+            let i = if i1 >= 0 { i1 } else { i2 }
+            assert w >= 0 && w < i
+            assert args[(w + 1).to_u64()] == wl
+        }
+        let probes = vid_ffprobe_args(src)
+        assert vid_arg_pos(probes, "-select_streams") >= 0
+        assert probes[probes.len() - 1] == (if wl == "file,pipe" { "file:/tmp/claude/qwen4-video/a.mp4" } else { "cache:pipe:0" })
+        if wl == "cache,pipe" {
+            assert vid_arg_pos(probes, "cache:pipe:0") >= 0
+            for a in probes { assert !a.contains("/tmp/") }
+            let ral = vid_arg_pos(probes, "-read_ahead_limit")
+            assert ral >= 0 && probes[(ral + 1).to_u64()] == "-1"
+        }
+    }
+    let clip = VideoSource.Path("/tmp/claude/qwen4-video/a.mp4")
+    let has_vf = vid_arg_pos(vid_ffmpeg_args(clip, (320, 240), (320, 240)), "-vf") >= 0
+    assert !has_vf
+    let has_vf2 = vid_arg_pos(vid_ffmpeg_args(clip, (320, 240), (320, 256)), "-vf") >= 0
+    assert has_vf2
+}
+
+priv fn vid_pos4(p: Prompt, i: u64) -> (i32, i32, i32, i32) {
+    (p.positions[i * 4], p.positions[i * 4 + 1], p.positions[i * 4 + 2], p.positions[i * 4 + 3])
+}
+
+test "vid expanded positions follow each grid" {
+    // Ported verbatim from the oracle's
+    // expanded_positions_follow_each_grid.
+    let ids = vid_i32s([100i32, 10, 20, 30, 101, 10, 20, 30, 102])
+    let uids: Vec<u32> = Vec.new()
+    for v in ids { uids.push(v.to_u32()) }
+    let grids: Vec<(u64, u64)> = Vec.new()
+    grids.push((3, 2))
+    grids.push((3, 2))
+    let p = vp_expand_images(uids.view_of(), 10, 30, 20, grids)?
+    assert p.images.len() == 2 && p.images[0].start == 2 && p.images[1].start == 11
+    assert vid_pos4(p, 8) == (5, 5, 5, 5)
+    assert vid_pos4(p, 9) == (6, 6, 6, 6)
+    assert vid_pos4(p, 10) == (7, 7, 7, 7)
+    assert vid_pos4(p, 11) == (8, 8, 8, 0)
+    assert vid_pos4(p, 16) == (8, 9, 10, 0)
+    assert vid_pos4(p, 17) == (11, 11, 11, 11)
+    assert vid_pos4(p, 18) == (12, 12, 12, 12)
+    assert p.next_position == 13
+}
+
+test "vid fps filter goes before the output options" {
+    // Ported verbatim from the oracle's
+    // fps_filter_goes_before_the_output_options.
+    let a = vid_ffmpeg_fps_args(.Bytes, (64, 48), (64, 48), 4.0)
+    let vf = vid_arg_pos(a, "-vf")
+    assert vf >= 0 && a[(vf + 1).to_u64()] == "fps=4.000000"
+    assert a.slice((vf + 2).to_u64(), a.len()) == vid_strs(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+    let ipos = vid_arg_pos(a, "-i")
+    assert a[(ipos + 1).to_u64()] == "cache:pipe:0"
+    let b = vid_ffmpeg_fps_args(.Bytes, (64, 48), (80, 48), 2.5)
+    let vfb = vid_arg_pos(b, "-vf")
+    assert b[(vfb + 1).to_u64()] == "fps=2.500000,scale=80:48"
+}
+
+test "vid marks follow llama cpp" {
+    // Ported verbatim from the oracle's marks_follow_llama_cpp.
+    let next: f32 = 0.0
+    let got: Vec<(u64, str)> = Vec.new()
+    for i in 0..45 {
+        let (m, nn) = vid_frame_mark(i, 4.0, next, 5000.0)
+        next = nn
+        if !m.is_empty() { got.push((i, m)) }
+    }
+    assert got.len() == 3
+    assert got[0].0 == 0 && got[0].1 == "[0m0.00s]"
+    assert got[1].0 == 20 && got[1].1 == "[0m5.00s]"
+    assert got[2].0 == 40 && got[2].1 == "[0m10.00s]"
+    let next2: f32 = 0.0
+    let last = ""
+    for i in 0..251 {
+        let (x, nn) = vid_frame_mark(i, 4.0, next2, 5000.0)
+        next2 = nn
+        if !x.is_empty() { last = x }
+    }
+    assert last == "[1m0.00s]"
+}
+
+test "vid budget lowers the rate only when needed" {
+    // Ported verbatim from the oracle's
+    // budget_lowers_the_rate_only_when_needed.
+    assert vid_budget_fps(10.0, 4.0, 100, 10000) == 4.0
+    let f = vid_budget_fps(100.0, 4.0, 100, 10000)
+    assert f < 1.0 && f > 0.5
+    assert (100.0 * f.to_f64() + 0.5) * 100.0 <= 10000.0
+}
+
+test "vid layout counts stamps and grid from the probe" {
+    let mean: Vec<f32> = Vec.new()
+    mean.push(0.0); mean.push(0.0); mean.push(0.0)
+    let stdv: Vec<f32> = Vec.new()
+    stdv.push(1.0); stdv.push(1.0); stdv.push(1.0)
+    let c = ClipConfig {
+        kind: .Qwen3Vl, ffn: .Gelu, norm_rms: false, merge: .SpatialReorder, rope_theta: 10000.0,
+        arch: "clip", projector_type: "qwen3vl_merger",
+        n_embd: 8, n_head: 2, n_head_kv: 2, d_head: 4, n_layer: 1, n_ff: 32,
+        image_size: 0, patch_size: 2, n_merge: 2, eps: 0.00001, projection_dim: 6,
+        image_mean: mean, image_std: stdv, use_gelu: false,
+        image_min_pixels: 0, image_max_pixels: 100000000, deepstack: Vec.new(),
+    }
+    let info = vid_parse_probe("width=64\nheight=64\nr_frame_rate=10/1\nnb_frames=100\n")?
+    let (stamps, grid) = vid_layout(c, info)?
+    assert grid == (16, 16)
+    assert stamps.len() == 10
+    assert stamps[0] == "<0.2 seconds>"
+}
