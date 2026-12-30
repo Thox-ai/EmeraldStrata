@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-30, by Sadie Weaving (CAO) via the Phase 28 rewrite lane.
+Last verified: 2026-12-30, by Sadie Weaving (CAO) via the Phase 7 oracle-retirement lane.
 
 ## Status
 
@@ -243,6 +243,18 @@ Last verified: 2026-12-30, by Sadie Weaving (CAO) via the Phase 28 rewrite lane.
   - Blood 0.0.26 lessons this pass: a parameter named `price` unbinds its function's parameter list, like `arch` (renamed to `specs` at the two sites); `s.chars()` yields a `char` that converts through an annotated binding (`let x: u32 = c`); array literals are `[T; N]` and do not coerce to Vec parameters at call sites (fixtures build Vecs with push); a struct-variant pattern in `is` destructures by field name; catch arms name the error type (`CalFail.GpuDead`); `std.f64.exp` and `std.f64.round` exist with Rust semantics (round is half away from zero); a read-only capturing closure may be forwarded through helper closure parameters and called repeatedly.
   - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 630 picked, 630 passed, 0 failed, fresh full run (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings/advice only. Oracle diff vs `rust-oracle-v1.9.1` still 0 lines.
   - Coverage: 35/138 fully ported, 72 core-ported, 31 untouched. Next in Phase 6 order: `cascade/` (closed in Phase 22), then `vision/`, `sandbox.rs`, `score.rs`.
+- Phase 7 — Oracle retirement (2026-12-30, this pass): DECIDED + EXECUTED.
+  - **DECISION — ORACLE RETIREMENT (Phase 7).**
+    - Recommendation executed: RETIRE the Rust tree from `main`. The Emerald tree is `main`'s content. The Rust oracle stays permanently on branch `rust-oracle-v1.9.1` and in git history; archive tag `pre-oracle-retirement-2026-12-30` preserves the exact pre-retirement `main` (`af114c17429f2a78620945f155a880cb3e8848bd`).
+    - Decider: Sadie Weaving, CAO, under Tommy Xaypanya's order (2026-12-30: "Continue with your recommendations we need this done and to be leveraged as a public announcement").
+    - Date: 2026-12-30.
+    - Reversal path: restore the Rust tree from archive tag `pre-oracle-retirement-2026-12-30` or from branch `rust-oracle-v1.9.1` in one checkout.
+  - Preconditions verified before removal: `src/` + `LICENSE.md` on `main` byte-identical to `rust-oracle-v1.9.1` (diff 0 lines); fresh pre-removal gate on the committed tree: `blood check` OK, `blood test` 690/690 (`BLOOD_NO_VERDICT_CACHE=1`).
+  - Archive tag `pre-oracle-retirement-2026-12-30` created at `af114c17`, pushed, and verified on the remote (annotated tag dereferences to `af114c17`) before any removal.
+  - Removed from `main` (commit `4e923fac`, 696 files): `src/` (465 files), `tests/` (118), `examples/` (10), `tools/` (95), `.github/workflows/ci.yml`, `.github/workflows/image.yml`, `.github/workflows/release.yml`, `Cargo.toml`, `Cargo.lock`, `Dockerfile`, `install.sh`, `install.ps1`. No `build.rs` or `rust-toolchain` file exists in the tree. Kept unchanged: `LICENSE.md` (blob `7c71749e47d91d56fb1bfd7ac7810e13ada33453`), `NOTICE.md`, `README.md`, `docs/`, `emerald/`, `.agents/`, `.gitignore`, `.gitattributes`.
+  - Post-removal gate from the new committed tree: `blood check` OK, `blood test` 690/690. The Emerald gates do not depend on `src/`.
+  - Cargo parity from now on runs from a checkout/worktree of `rust-oracle-v1.9.1`. The oracle branch is permanent and was not touched.
+  - Coverage unchanged by the retirement: 35/138 fully ported, 81 core-ported, 22 untouched (the device/runtime residue). No working Emerald engine is claimed.
 
 ## Key files
 
@@ -320,7 +332,7 @@ Last verified: 2026-12-30, by Sadie Weaving (CAO) via the Phase 28 rewrite lane.
 | `emerald/src/cascade_mod.emerald` | Config + pure-core port of `src/cascade/mod.rs` (derivation, recurrent scan, router); Cascade::new and the step bodies are NOT PORTED |
 | `emerald/src/cascade_chat.emerald` | Pure-surface port of `src/cascade/chat.rs` (template source, begin/serve decisions, piece assembly); the Jinja engine and generate/chat/serve are NOT PORTED |
 | `docs/EMERALD_REWRITE_SPEC.md` | Rewrite control surface: module map, phases, gates, toolchain record |
-| `src/` (Rust) | Parity oracle. Do not modify in rewrite passes |
+| `src/` (Rust) | Parity oracle. Lives on branch `rust-oracle-v1.9.1` only since Phase 7 (2026-12-30); not on `main`. Do not modify |
 | `LICENSE.md` | RustingStrata License 1.0, verbatim. Never replace with MIT |
 | `NOTICE.md` | Attribution (Vasyl Trefilov) + THOX modifications list |
 

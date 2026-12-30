@@ -119,7 +119,8 @@ Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, C
    - `emerald/src/score.emerald` - (Phase 28) pure-surface port of `src/score.rs` (input parsing, the logit byte builder, position recording over a supplied sink, the writer decisions); the stdin/file read and file creation/flush are not ported, listed in the file header.
    - Phase 2 (2026-12-29) also rewrote all Phase 1 Emerald files into verified Blood 0.0.26 syntax (the Phase 1 drafts did not parse under the real compiler) and corrected the supported-architecture list in `config.emerald` to the oracle's exact `general.architecture` strings. All landed ports pass `blood check` and `blood test` (73 tests as of Phase 4) under Blood 0.0.26; see `docs/EMERALD_REWRITE_SPEC.md` for the toolchain record.
 4. New documentation: `docs/EMERALD_REWRITE_SPEC.md` (module map, phases, parity gates), `docs/USER_GUIDE.md`, `docs/QUICKSTART.md`, `docs/DEVELOPMENT.md`, `docs/previews/README.md`, `.agents/HANDOFF.md`, and a framing note at the top of `docs/README.md` marking the retained upstream docs as oracle reference.
-5. No upstream Rust source file has been modified in this pass. The Rust tree on `main` is byte-identical to the oracle branch.
+5. No upstream Rust source file was ever modified. At the moment of its retirement from `main` (Phase 7, 2026-12-30) the Rust tree on `main` was byte-identical to the oracle branch (diff 0 lines).
+6. Phase 7 — Oracle retirement (2026-12-30): the Rust tree was removed from `main` so the Emerald rewrite is `main`'s content. Removed (696 files): `src/`, `tests/`, `examples/`, `tools/`, `.github/workflows/` (`ci.yml`, `image.yml`, `release.yml`), `Cargo.toml`, `Cargo.lock`, `Dockerfile`, `install.sh`, `install.ps1`. The unmodified Rust engine is preserved permanently on branch `rust-oracle-v1.9.1` and at archive tag `pre-oracle-retirement-2026-12-30` (the exact pre-retirement `main`). `LICENSE.md` remains in this repository, unchanged, as the license requires. Decision: Sadie Weaving, CAO, under Tommy Xaypanya's order, 2026-12-30; reversal is a one-checkout restore from the tag or the branch.
 
 ## No endorsement
 
@@ -127,4 +128,4 @@ Nothing in this repository implies endorsement by Vasyl Trefilov or RustingStudi
 
 ## Third-party components
 
-Third-party libraries, tools, models and assets remain subject to their own license terms (RustingStrata License 1.0, Section 7). The Rust oracle's dependency set is recorded in `Cargo.toml` / `Cargo.lock`.
+Third-party libraries, tools, models and assets remain subject to their own license terms (RustingStrata License 1.0, Section 7). The Rust oracle's dependency set is recorded in `Cargo.toml` / `Cargo.lock` on branch `rust-oracle-v1.9.1`.
