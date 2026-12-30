@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 19 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 20 rewrite lane.
 
 ## Status
 
@@ -174,6 +174,15 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 19 rewrite lane.
   - Parity: Rust oracle on the Mac clone — `cargo test --release gigachat4::` 6 passed / 0 failed (forward 4/4 ported, chat 2/2 ported, mod 0); `cargo test --release spark::` 6 passed / 0 failed / 2 ignored (mod memory 1/1 ported; weights 3 + mixer 1 Rust-side only; the ignored GGUF tests Rust-side). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
   - Coverage: 35/138 fully ported, 48 core-ported, 54 untouched, main CLI surface only. Next: Spark remainder (weights.rs 283 HOST, mixer.rs 289 HOST, gpu.rs 440 DEVICE), then GLM.
 
+- Phase 20 (2026-12-29, this pass):
+  - `spark_weights.emerald` NEW: `src/spark/weights.rs` HOST SURFACE (263 vs 283, 4 tests). SparkTensor read/lookup over supplied bytes via dequant_row (packed-block + FP8 paths), check_context, the Loader's pure decisions (encoding, per-tensor type rule, FP8 storage, table shape, scalar validations, matrix materialisation). All 3 oracle tests ported verbatim. NOT PORTED (declared): Loader::new's GGUF/JSON expected-config comparison (serde_json), the tensor-table lookup body.
+  - `spark_mixer.emerald` NEW: `src/spark/mixer.rs` PURE/HOST MATH COMPLETE (396 vs 289, 3 tests). Kind selection + the full load plan as data, cache sizes, rope, and Delta::run / Attention::run / Mla::run over supplied weights and caches (sequential scalar dots in the oracle's term order; caches passed and returned by value, declared). The oracle's window test ported verbatim. NOT PORTED (declared): Mixer::load's tensor reads, the enum dispatch entry. Spark is closed out at the pure/host boundary (mod Phase 19, weights, mixer, gpu).
+  - `spark_gpu.emerald` NEW: `src/spark/gpu.rs` CAPABILITY/DISPATCH SURFACE (205 vs 440, 2 tests). BATCH 512, the 14 kernel names, scratch/cache geometry, layer upload plans, linear's mv/mm dispatch, block's mode/attend decisions and cache offsets, forward's batch validation and per-step decisions (route at 7, fusion at 1/3/7, swap at 10, Delta reset at pos 0). NOT PORTED (declared): every cudarc body, kernel launch and device copy. No device execution claimed.
+  - `glm_mod.emerald` NEW: `src/glm/mod.rs` CONFIG COMPLETE (542 vs 535, 4 tests, the port's own). GLM_ARCH `glm5-next` from source; GlmConfig::from_gguf in full over a supplied Gguf (kind derivation from head_count_kv, the full hyperparameter table, weights_norm's unwrap_or(0) rule, all closing ensures with the oracle's messages), expected_tensors (full table incl. NextN), validate (aggregated report, trailing-1 trim), gpu_defaults as data, stop_ids. NOT PORTED (declared): generate/chat/serve, decode_greedy, ctx_limit (forward-bound), the chat template family (chat_prompt / chat_prompt_tools / parse_calls over src/chat.rs's Msg/Json + the author's llama.cpp reference JSON) — the oracle's 3 glm chat_tests stay Rust-side, the stated parity gap.
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 443 picked, 443 passed, 0 failed (430 prior + 4 weights + 3 mixer + 2 gpu + 4 glm), fresh verdicts (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (unwired_export for the new entry points, bool_param_flag on glm_gpu_defaults, silent_catch in glm_validate per the deepseek_mod precedent, unmarked_copy advice on the two new enums — the established classes).
+  - Parity: Rust oracle on the Mac clone — `cargo test --release spark::` 6 passed / 0 failed / 2 ignored (weights 3/3 ported, mixer 1/1 ported, mod memory 1/1 ported; the 6th match is inkling2::dspark's requant test caught by the filter; the 2 ignored GGUF reference tests stay Rust-side); `cargo test --release glm::` 5 passed / 0 failed (forward 2 + chat_tests 3, all Rust-side per the declared gaps; mod has no other oracle tests). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
+  - Coverage: 35/138 fully ported, 52 core-ported, 50 untouched, main CLI surface only. Next in Phase 5 order: GLM forward (forward.rs 815 DEVICE), then the remaining families per the spec inventory.
+
 ## Key files
 
 | File | Role |
@@ -229,6 +238,10 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 19 rewrite lane.
 | `emerald/src/config.emerald` | Complete port of `src/config.rs` + `src/mellum/config.rs` |
 | `emerald/src/sampling.emerald` | Complete port of `src/sampling.rs` |
 | `emerald/src/main.emerald` | CLI command surface port of `src/main.rs`; bodies are NOT PORTED stubs |
+| `emerald/src/spark_weights.emerald` | Host-surface port of `src/spark/weights.rs` (Tensor read/lookup, check_context, Loader decisions); Loader::new's JSON validation is NOT PORTED |
+| `emerald/src/spark_mixer.emerald` | Pure/host-math port of `src/spark/mixer.rs` (kind/load plan, rope, the three run bodies); load reads and dispatch are NOT PORTED |
+| `emerald/src/spark_gpu.emerald` | Capability/dispatch surface of `src/spark/gpu.rs`; every cudarc body is NOT PORTED |
+| `emerald/src/glm_mod.emerald` | Config port of `src/glm/mod.rs` (GlmConfig derivation, expected tensors, validate); generate/chat/serve and the chat template family are NOT PORTED |
 | `docs/EMERALD_REWRITE_SPEC.md` | Rewrite control surface: module map, phases, gates, toolchain record |
 | `src/` (Rust) | Parity oracle. Do not modify in rewrite passes |
 | `LICENSE.md` | RustingStrata License 1.0, verbatim. Never replace with MIT |
