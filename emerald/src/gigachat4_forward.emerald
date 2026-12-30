@@ -1,0 +1,625 @@
+// EmeraldStrata — emerald/src/gigachat4_forward.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/gigachat4/forward.rs (1,064 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 19): CONFIG DERIVATIONS +
+// PURE/HOST CORE, completely at that boundary.
+//   - GNorm: gigaf_gnorm_transpose (the load-time
+//     derivation: the down map stored [n][rank]
+//     becomes [rank][n]) and gigaf_gnorm_apply
+//     (rms_norm_w, the per-rank silu(dot) gate
+//     sums in rank order, the 2*sigmoid(acc)
+//     product) over supplied weights;
+//   - gigaf_act (the swiglu_clamp gate on the
+//     limit), gigaf_l2_norm, gigaf_rope_neox over
+//     the deepseek ops port's DsRope (the oracle's
+//     deepseek::ops::Rope), gigaf_top_n;
+//   - gigaf_route_sigmoid, ported from its oracle
+//     definition in src/glm/forward.rs (the
+//     function gigachat4's forward calls): sigmoid
+//     probs, the (prob + bias) order with the
+//     lower index on a tie, the F16-floor sum;
+//   - the Gated DeltaNet host core: the whole
+//     per-token host loop of gdn() below the GPU
+//     branches (the causal conv over the supplied
+//     state, SiLU, the head l2 norms, the delta
+//     rule state update with the v-head -> k-head
+//     repeat, the gated rms norm) as
+//     gigaf_gdn_host over caller-supplied
+//     projections, weights and state, plus the
+//     scan path's norm+gate application
+//     (gigaf_gdn_gate_rows);
+//   - the MLA host core: gigaf_mla_qc (the
+//     absorbed-query assembly), gigaf_mla_attn_host
+//     (the scalar attention of mla_heads' CPU path:
+//     the scaled dots over the supplied cache rows,
+//     the softmax, the mix), gigaf_mla_value_heads
+//     (the value-map assembly), gigaf_mla_gate
+//     (the sigmoid pregate product), and
+//     gigaf_select (the lightning indexer's host
+//     scoring + top_n + sort);
+//   - the assembly and runtime decisions of new /
+//     reset / prefill / share over supplied values:
+//     gigaf_vram_reserve (the MLA KV + scratch
+//     arithmetic and the margin rule),
+//     gigaf_with_mtp, gigaf_layer_plan (the blk./
+//     nextn. tensor names, the mixer and FFN kind
+//     of every layer incl. the MTP layer),
+//     gigaf_reset_sizes, gigaf_clamps,
+//     gigaf_chunk_len, gigaf_share, gigaf_balance,
+//     gigaf_mtp_ready over supplied device flags,
+//     the expert first-appearance order and the
+//     CPU/GPU miss splits of ffn (gigaf_split_left)
+//     and ffn_batch (gigaf_batch_plan with the
+//     fewest-tokens-first CPU picks), and
+//     gigaf_softcap (the head's tanh cap over
+//     supplied logits).
+// All 4 of the oracle's tests are ported verbatim
+// (gated_norm_and_l2, neox_rope_rotates_the_first_
+// dims, top_n_ties_to_the_lower_index,
+// routing_normalises_then_scales).
+//
+// Declared differences: the cache rows here are
+// supplied f32 rows (the oracle keeps them f16);
+// the dots are sequential scalar sums (the
+// oracle's dots_h/mix_h are the inkling2 SIMD
+// forms — SIMD is never faked, the arithmetic is
+// the same terms in index order); gigaf_top_n is
+// a full sort where the oracle uses
+// select_nth_unstable (the retained set and the
+// pinned orders are identical; the oracle's
+// post-truncation order is unspecified).
+//
+// NOT PORTED (declared, exact stopping point):
+// GigaChat4Model::new's tensor loading (Mat::load
+// / vec_f32 / GNorm::load over GGUF bytes — the
+// load-time derivations and the tensor-name plan
+// are ported above), the GPU branches of gdn
+// (gdn_prompt / gdn_scan / gdn_fetch) and of mla
+// (mla_prompt / mla_attn / idx_score), the ffn /
+// ffn_batch execution (run_experts,
+// swiglu_experts, swiglu_chunk, the Mat expert
+// staging and prefetch), the trunk / layer /
+// forward / step / prefill bodies and the head
+// matvec, and the whole MTP machinery (feed,
+// mtp_run, draft, verify with its gdn_rollback,
+// rebuild). They stay declared until a GPU host
+// and the Blood FFI/thread stories exist.
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// GNorm: RMS norm with a learned low-rank sigmoid gate.
+// ---------------------------------------------------------------------------
+
+pub struct GigaGNorm {
+    pub w: Vec<f32>,
+    // [rank][n]
+    pub up: Vec<f32>,
+    // [rank][n], transposed at load.
+    pub down: Vec<f32>,
+}
+
+// GNorm::load's derivation: `down` arrives stored
+// [n][rank] and is kept transposed, [rank][n].
+pub fn gigaf_gnorm_transpose(d: [f32], n: u64, r: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for k in 0..r {
+        let j = 0u64
+        while j < n {
+            out.push(d[j * r + k])
+            j = j + 1
+        }
+    }
+    out
+}
+
+pub fn gigaf_gnorm(w: Vec<f32>, up: Vec<f32>, d_stored: Vec<f32>) -> GigaGNorm {
+    let n = w.len()
+    let r = if n > 0 { up.len() / n } else { 0 }
+    GigaGNorm { w: w.clone(), up: up.clone(), down: gigaf_gnorm_transpose(d_stored, n, r) }
+}
+
+priv fn gigaf_dot(a: [f32], b: [f32]) -> f32 {
+    let s = 0.0f32
+    for i in 0..a.len() { s = s + a[i] * b[i] }
+    s
+}
+
+pub fn gigaf_gnorm_apply(g: GigaGNorm, x: [f32], eps: f32) -> Vec<f32> {
+    let n = x.len()
+    let cur = ds_rms_norm_w(x, g.w.clone(), eps)
+    let rank = if n > 0 { g.up.len() / n } else { 0 }
+    let h: Vec<f32> = Vec.new()
+    for k in 0..rank {
+        h.push(silu(gigaf_dot(g.up[k * n..(k + 1) * n], cur.clone())))
+    }
+    let acc: Vec<f32> = Vec.new()
+    for _ in 0..n { acc.push(0.0) }
+    for k in 0..rank {
+        for j in 0..n { acc[j] = acc[j] + g.down[k * n + j] * h[k] }
+    }
+    let out: Vec<f32> = Vec.new()
+    for j in 0..n { out.push(cur[j] * 2.0 * sigmoid(acc[j])) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Small pure pieces.
+// ---------------------------------------------------------------------------
+
+// SwiGLU, clamped like swiglu_clamp when limit > 0.
+pub fn gigaf_act(g: f32, u: f32, limit: f32) -> f32 {
+    if limit > 1e-6 { ds_swiglu_clamp(g, u, limit) } else { silu(g) * u }
+}
+
+// x / sqrt(sum x^2 + eps) (build_gdn_l2_norm).
+pub fn gigaf_l2_norm(x: [f32], eps: f32) -> Vec<f32> {
+    let ss = 0.0f32
+    for v in x { ss = ss + v * v }
+    let s = 1.0 / std.f32.sqrt(ss + eps)
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v * s) }
+    out
+}
+
+// NeoX RoPE of the first n_dims dims of x (pairs
+// i, i + n_dims/2), the rest unrotated.
+pub fn gigaf_rope_neox(rope: DsRope, x: [f32], pos: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v) }
+    let h = rope.n_dims / 2
+    for i in 0..h {
+        let (c, s) = ds_rope_cs(rope, pos.to_f32(), i)
+        let a = x[i]
+        let b = x[i + h]
+        out[i] = a * c - b * s
+        out[i + h] = a * s + b * c
+    }
+    out
+}
+
+// The n best of scored (score, index): highest
+// score first, the lower index on a tie.
+pub fn gigaf_top_n(scored: Vec<(f32, u64)>, n: u64) -> Vec<u64> {
+    let s = scored.clone()
+    s.sort_by({ (a, b) -> Ordering =>
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } })
+    let out: Vec<u64> = Vec.new()
+    let take = if n < s.len() { n } else { s.len() }
+    for i in 0..take { out.push(s[i].1) }
+    out
+}
+
+// glm::forward::route_sigmoid, the router
+// gigachat4's ffn calls.
+pub fn gigaf_route_sigmoid(logits: [f32], bias: [f32], n_used: u64, norm: bool, scale: f32) -> Vec<(u64, f32)> {
+    let probs: Vec<f32> = Vec.new()
+    for v in logits { probs.push(sigmoid(v)) }
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..probs.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering =>
+        if probs[b] + bias[b] > probs[a] + bias[a] { .Greater }
+        else if probs[b] + bias[b] < probs[a] + bias[a] { .Less }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let take = if n_used < idx.len() { n_used } else { idx.len() }
+    let sum0 = 0.0f32
+    for k in 0..take { sum0 = sum0 + probs[idx[k]] }
+    let sum = std.f32.max(sum0, 6.103515625e-5)
+    let out: Vec<(u64, f32)> = Vec.new()
+    for k in 0..take {
+        let i = idx[k]
+        out.push((i, (if norm { probs[i] / sum } else { probs[i] }) * scale))
+    }
+    out
+}
+
+priv fn gigaf_tanh(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 - 2.0 / (std.f32.exp(2.0 * x) + 1.0)
+    } else {
+        2.0 / (std.f32.exp(-2.0 * x) + 1.0) - 1.0
+    }
+}
+
+// The head's soft cap over supplied logits.
+pub fn gigaf_softcap(logits: [f32], cap: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for l in logits {
+        out.push(if cap > 0.0 { gigaf_tanh(l / cap) * cap } else { l })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Assembly and runtime decisions.
+// ---------------------------------------------------------------------------
+
+// new()'s VRAM reserve: (the reserve, whether it
+// adds to a given margin or stands as the max).
+pub fn gigaf_vram_reserve(c: GigaConfig, margin: u64, margin_floor: bool) -> u64 {
+    let mla = 1u64
+    for i in 0..c.n_layer {
+        if !c.recurrent[i] { mla = mla + 1 }
+    }
+    let kv = mla * c.n_ctx * (2 * (c.kv_lora + c.n_rot) + 4 * c.idx_head_dim)
+    let scratch = 4096 * c.n_ctx + (256 << 20)
+    let own = kv * 5 / 4 + scratch
+    if margin_floor { margin + own } else { std.num.max(margin, own) }
+}
+
+// with_mtp: the MTP flag, no dump, and the file
+// has the block's eh_proj.
+pub fn gigaf_with_mtp(flag: bool, dump: bool, has_eh_proj: bool) -> bool {
+    flag && !dump && has_eh_proj
+}
+
+pub fn gigaf_blk_name(il: u64, n: str) -> str {
+    std.text.join(["blk.", std.text.show(il), ".", n.clone()], "")
+}
+
+pub fn gigaf_nextn_name(n_layer: u64, n: str) -> str {
+    std.text.join(["blk.", std.text.show(n_layer), ".nextn.", n.clone()], "")
+}
+
+// (gdn mixer, moe ffn) of layer il; the MTP layer
+// (il == n_layer) is MLA with a dense FFN.
+pub fn gigaf_layer_plan(c: GigaConfig, il: u64) -> (bool, bool) {
+    let last = il == c.n_layer
+    let gdn = !last && c.recurrent[il]
+    let moe = !(last || il < c.n_dense)
+    (gdn, moe)
+}
+
+// reset()'s per-layer state sizes: (conv, s);
+// (0, 0) for MLA layers and the MTP layer.
+pub fn gigaf_reset_sizes(c: GigaConfig, il: u64) -> (u64, u64) {
+    if il < c.n_layer && c.recurrent[il] {
+        let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state
+        ((c.ssm_conv - 1) * channels, c.ssm_d_inner * c.ssm_d_state)
+    } else {
+        (0, 0)
+    }
+}
+
+// The (gate, up) clamps of layer il.
+pub fn gigaf_clamps(c: GigaConfig, il: u64) -> (f32, f32) {
+    if il >= c.n_layer { return (0.0, 0.0) }
+    let a = if il < c.clamp_exp.len() { c.clamp_exp[il] } else { 0.0 }
+    let b = if il < c.clamp_shexp.len() { c.clamp_shexp[il] } else { 0.0 }
+    (a, b)
+}
+
+// prefill's chunk length: STRATA_DS_CHUNK when
+// given, else 1 with a dump, else 1024; at least 1.
+pub fn gigaf_chunk_len(dump: bool, env: Option<u64>) -> u64 {
+    let n = env ?? (if dump { 1u64 } else { 1024u64 })
+    std.num.max(n, 1)
+}
+
+// share(): the CPU share of a layer's misses and
+// whether it is fixed.
+pub fn gigaf_share(fixed: Option<f32>, dev_present: bool, current: f32) -> (f32, bool) {
+    if !dev_present { return (1.0, true) }
+    if fixed is .Some(f) { return (std.f32.clamp(f, 0.0, 1.0), true) }
+    (std.f32.clamp(current, 0.0, 1.0), false)
+}
+
+pub fn gigaf_balance(cur: f32, tg: f32, tc: f32) -> f32 {
+    if tg + tc > 0.0 {
+        std.f32.clamp(cur + 0.1 * (tg - tc) / (tg + tc), 0.0, 1.0)
+    } else {
+        cur
+    }
+}
+
+// mtp_ready over supplied device flags: (present,
+// not staged, gpu 0) for every GDN matrix.
+pub fn gigaf_mtp_ready(mtp_present: bool, gdn_flags: [(bool, bool, u64)]) -> bool {
+    if !mtp_present { return false }
+    for (present, staged, gpu) in gdn_flags {
+        if !(present && !staged && gpu == 0) { return false }
+    }
+    true
+}
+
+// The experts of all the tokens, in the order
+// they first appear (ffn's `ex` list).
+pub fn gigaf_expert_order(sels: [Vec<(u64, f32)>]) -> Vec<u64> {
+    let ex: Vec<u64> = Vec.new()
+    for sel in sels {
+        for (e, _) in sel {
+            if !ex.contains(e) { ex.push(e) }
+        }
+    }
+    ex
+}
+
+// ffn's split: of the misses, the first `left`
+// (in expert order) go to the CPU. The oracle's
+// f32::round is half away from zero; the product
+// here is never negative.
+pub fn gigaf_split_left(share: f32, n_miss: u64) -> u64 {
+    std.f32.floor(share * n_miss.to_f32() + 0.5).to_u64()
+}
+
+// ffn_batch's plan: the by-expert (token, slot)
+// map in expert order (the oracle's BTreeMap),
+// and the CPU picks among the misses: the fewest
+// tokens first, truncated to the share.
+pub fn gigaf_batch_plan(sels: [Vec<(u64, f32)>]) -> Vec<(u64, Vec<(u64, u64)>)> {
+    let experts: Vec<u64> = Vec.new()
+    for sel in sels {
+        for (e, _) in sel {
+            if !experts.contains(e) { experts.push(e) }
+        }
+    }
+    experts.sort()
+    let out: Vec<(u64, Vec<(u64, u64)>)> = Vec.new()
+    for e in experts {
+        let ts: Vec<(u64, u64)> = Vec.new()
+        for t in 0..sels.len() {
+            for k in 0..sels[t].len() {
+                if sels[t][k].0 == e { ts.push((t, k)) }
+            }
+        }
+        out.push((e, ts))
+    }
+    out
+}
+
+priv fn gigaf_plan_count(plan: Vec<(u64, Vec<(u64, u64)>)>, e: u64) -> u64 {
+    for (pe, ts) in plan { if pe == e { return ts.len() } }
+    0
+}
+
+pub fn gigaf_batch_cpu_picks(plan: Vec<(u64, Vec<(u64, u64)>)>, miss: [bool], share: f32) -> Vec<u64> {
+    let misses: Vec<u64> = Vec.new()
+    for i in 0..plan.len() {
+        if miss[i] { misses.push(plan[i].0) }
+    }
+    let plan2 = plan.clone()
+    misses.sort_by({ (a, b) -> Ordering =>
+        let ca = gigaf_plan_count(plan2, a)
+        let cb = gigaf_plan_count(plan2, b)
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Equal } })
+    let take = gigaf_split_left(share, misses.len())
+    let out: Vec<u64> = Vec.new()
+    for i in 0..take { out.push(misses[i]) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The Gated DeltaNet host core.
+// ---------------------------------------------------------------------------
+
+pub struct GigaGdnW {
+    // [channels][kw]
+    pub conv: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub a: Vec<f32>,
+    pub norm: Vec<f32>,
+}
+
+// The scan path's post: rms_norm_w then the
+// 2*sigmoid(z) gate, per token row of nv*dv.
+pub fn gigaf_gdn_gate_rows(o: [f32], z: [f32], norm: [f32], eps: f32, width: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let nt = if width > 0 { o.len() / width } else { 0 }
+    for t in 0..nt {
+        let oh = ds_rms_norm_w(o[t * width..(t + 1) * width], norm, eps)
+        for j in 0..width { out.push(oh[j] * 2.0 * sigmoid(z[t * width + j])) }
+    }
+    out
+}
+
+// The per-token host loop of gdn() (the path
+// below the GPU branches), over the supplied
+// projections p = [qkv, z, beta, alpha] (each
+// token-major), weights and state. Returns (the
+// pre-out rows [t][nv*dv], the new conv state,
+// the new delta state). kw >= 2, as in the files
+// this engine runs (ssm.conv_kernel 4).
+pub fn gigaf_gdn_host(p: [Vec<f32>], w: GigaGdnW, c: GigaConfig, conv0: Vec<f32>, s0: Vec<f32>, nt: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (dk, nk, nv, kw, eps) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank, c.ssm_conv, c.eps)
+    let dv = c.ssm_d_inner / nv
+    let channels = c.ssm_d_inner + 2 * nk * dk
+    let scale = 1.0 / std.f32.sqrt(dk.to_f32())
+    let conv = conv0.clone()
+    let s = s0.clone()
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..nt * nv * dv { out.push(0.0) }
+    for t in 0..nt {
+        let qkv = p[0][t * channels..(t + 1) * channels]
+        let z = p[1][t * nv * dv..(t + 1) * nv * dv]
+        let beta: Vec<f32> = Vec.new()
+        for i in 0..nv { beta.push(sigmoid(p[2][t * nv + i])) }
+        let g: Vec<f32> = Vec.new()
+        for i in 0..nv { g.push(softplus(p[3][t * nv + i] + w.dt_bias[i]) * w.a[i]) }
+        // Causal depthwise conv over [state...,
+        // current], then SiLU.
+        let y: Vec<f32> = Vec.new()
+        for ch in 0..channels {
+            let acc0 = qkv[ch] * w.conv[ch * kw + kw - 1]
+            let acc = acc0
+            for k in 0..kw - 1 {
+                acc = acc + conv[k * channels + ch] * w.conv[ch * kw + k]
+            }
+            y.push(silu(acc))
+        }
+        // The state shifts by one token and takes
+        // the raw qkv as its newest row.
+        let shifted: Vec<f32> = Vec.new()
+        for i in channels..conv.len() { shifted.push(conv[i]) }
+        for v in qkv { shifted.push(v) }
+        conv = shifted
+        let q0 = y[0..nk * dk]
+        let k0 = y[nk * dk..2 * nk * dk]
+        let v0 = y[2 * nk * dk..channels]
+        let qh: Vec<Vec<f32>> = Vec.new()
+        for h in 0..nk { qh.push(gigaf_l2_norm(q0[h * dk..(h + 1) * dk], eps)) }
+        let kh: Vec<Vec<f32>> = Vec.new()
+        for h in 0..nk { kh.push(gigaf_l2_norm(k0[h * dk..(h + 1) * dk], eps)) }
+        for vh in 0..nv {
+            let khi = vh / (nv / nk)
+            let decay = std.f32.exp(g[vh])
+            let o: Vec<f32> = Vec.new()
+            for j in 0..dv {
+                let base = vh * dv * dk + j * dk
+                for x in 0..dk { s[base + x] = s[base + x] * decay }
+                let sk = gigaf_dot(s[base..base + dk], kh[khi].clone())
+                let d = beta[vh] * (v0[vh * dv + j] - sk)
+                for x in 0..dk { s[base + x] = s[base + x] + d * kh[khi][x] }
+                o.push(gigaf_dot(s[base..base + dk], qh[khi].clone()) * scale)
+            }
+            let oh = ds_rms_norm_w(o, w.norm.clone(), eps)
+            for j in 0..dv {
+                out[(t * nv + vh) * dv + j] = oh[j] * 2.0 * sigmoid(z[vh * dv + j])
+            }
+        }
+    }
+    (out, conv, s)
+}
+
+// ---------------------------------------------------------------------------
+// The MLA host core.
+// ---------------------------------------------------------------------------
+
+// The absorbed-query assembly of mla_heads: qc
+// rows [t][h][kl + nr] from the per-head k_b
+// outputs ys ([h][t][kl]) and the rope'd queries.
+pub fn gigaf_mla_qc(q: [f32], ys: [f32], nt: u64, nh: u64, kd: u64, kl: u64, nr: u64) -> Vec<f32> {
+    let row = kl + nr
+    let nope = kd - nr
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..nt * nh * row { out.push(0.0) }
+    for h in 0..nh {
+        for t in 0..nt {
+            let dst = (t * nh + h) * row
+            for j in 0..kl { out[dst + j] = ys[(h * nt + t) * kl + j] }
+            for j in 0..nr { out[dst + kl + j] = q[(t * nh + h) * kd + nope + j] }
+        }
+    }
+    out
+}
+
+// The scalar attention of mla_heads' CPU path:
+// for every (token, head), the scaled dots over
+// its key list (its selection, or all its
+// positions), the softmax, and the mix over the
+// full cache rows. cache is [pos][kl + nr] f32
+// (the oracle's rows are f16; see the header).
+pub fn gigaf_mla_attn_host(qc: [f32], cache: [f32], sels: Vec<Option<Vec<u64>>>, p0: u64, scale: f32, nh: u64, row: u64) -> Vec<f32> {
+    let nt = sels.len()
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..nt * nh * row { out.push(0.0) }
+    for t in 0..nt {
+        let pos = p0 + t
+        let keys: Vec<u64> = Vec.new()
+        if sels[t] is .Some(sel) {
+            for p in sel { keys.push(p) }
+        } else {
+            for p in 0..pos + 1 { keys.push(p) }
+        }
+        let nk = keys.len()
+        for h in 0..nh {
+            let qrow = qc[(t * nh + h) * row..(t * nh + h + 1) * row]
+            let probs: Vec<f32> = Vec.new()
+            for p in keys {
+                probs.push(scale * gigaf_dot(cache[p * row..(p + 1) * row], qrow.clone()))
+            }
+            let mx = probs[0]
+            for v in probs { if v > mx { mx = v } }
+            let z = 0.0f32
+            for i in 0..nk {
+                probs[i] = std.f32.exp(probs[i] - mx)
+                z = z + probs[i]
+            }
+            for i in 0..nk { probs[i] = probs[i] / z }
+            for j in 0..row {
+                let acc = 0.0f32
+                for i in 0..nk { acc = acc + probs[i] * cache[keys[i] * row + j] }
+                out[(t * nh + h) * row + j] = acc
+            }
+        }
+    }
+    out
+}
+
+// The value-map assembly of mla_heads: heads
+// [t][h][vd] from the per-head v_b outputs ys
+// ([h][t][vd]) over the attention's first kl dims.
+pub fn gigaf_mla_value_heads(ys: [f32], nt: u64, nh: u64, vd: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for _ in 0..nt * nh * vd { out.push(0.0) }
+    for h in 0..nh {
+        for t in 0..nt {
+            for j in 0..vd { out[(t * nh + h) * vd + j] = ys[(h * nt + t) * vd + j] }
+        }
+    }
+    out
+}
+
+// mla()'s pregate product: each head row times
+// sigmoid of the gate row.
+pub fn gigaf_mla_gate(heads: [f32], gate: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..heads.len() { out.push(heads[i] * sigmoid(gate[i])) }
+    out
+}
+
+// The lightning indexer's host scoring: the
+// positions a query at pos attends, or .None for
+// all of them (pos inside the window).
+pub fn gigaf_select(iq: [f32], iw: [f32], ik: [f32], pos: u64, top_k: u64, hd: u64, n_head: u64) -> Option<Vec<u64>> {
+    if pos < top_k { return .None }
+    let scored: Vec<(f32, u64)> = Vec.new()
+    for j in 0..pos + 1 {
+        let total = 0.0f32
+        for h in 0..n_head {
+            let d = gigaf_dot(iq[h * hd..(h + 1) * hd], ik[j * hd..(j + 1) * hd])
+            total = total + std.f32.max(d, 0.0) * iw[h]
+        }
+        scored.push((total, j))
+    }
+    let sel = gigaf_top_n(scored, top_k)
+    sel.sort()
+    .Some(sel)
+}
+
+test "gigaf gated norm and l2" {
+    // rank 1: up = [1, 0], down = [[0], [1]]; x = [3, 4] → rms = sqrt(12.5)
+    let g = GigaGNorm { w: [1.0, 1.0], up: [1.0, 0.0], down: [0.0, 1.0] }
+    let y = gigaf_gnorm_apply(g, [3.0, 4.0], 0.0)
+    let r = std.f32.sqrt(12.5)
+    let c0 = 3.0 / r
+    let c1 = 4.0 / r
+    let h = silu(c0)
+    assert std.f32.abs(y[0] - c0 * 2.0 * 0.5) < 1e-6 && std.f32.abs(y[1] - c1 * 2.0 * sigmoid(h)) < 1e-6
+    let v = gigaf_l2_norm([3.0, 4.0], 0.0)
+    assert std.f32.abs(v[0] - 0.6) < 1e-6 && std.f32.abs(v[1] - 0.8) < 1e-6
+}
+
+test "gigaf neox rope rotates the first dims" {
+    let rope = ds_rope_new(10000.0, 1.0, 0.0, 4, 4096, 32.0, 1.0)
+    let x = gigaf_rope_neox(rope, [1.0, 2.0, 0.0, 0.0, 7.0, 8.0], 1)
+    assert std.f32.abs(x[0] - std.f32.cos(1.0)) < 1e-6 && std.f32.abs(x[2] - std.f32.sin(1.0)) < 1e-6
+    assert std.f32.abs(x[1] - 2.0 * std.f32.cos(0.01)) < 1e-6 && std.f32.abs(x[3] - 2.0 * std.f32.sin(0.01)) < 1e-6
+    assert x[4] == 7.0 && x[5] == 8.0
+}
+
+test "gigaf top n ties to the lower index" {
+    assert gigaf_top_n([(1.0, 0), (2.0, 1), (2.0, 2), (0.5, 3)], 2) == [1, 2]
+    assert gigaf_top_n([(1.0, 0), (1.0, 1), (1.0, 2)], 2) == [0, 1]
+}
+
+test "gigaf routing normalises then scales" {
+    let r = gigaf_route_sigmoid([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], 2, true, 2.5)
+    assert r.len() == 2 && r[0].0 == 0 && r[1].0 == 2
+    assert std.f32.abs(r[0].1 + r[1].1 - 2.5) < 1e-6
+    assert std.f32.abs(gigaf_act(20.0, 20.0, 10.0) - ds_swiglu_clamp(10.0, 10.0, 10.0)) < 1e-6
+}
