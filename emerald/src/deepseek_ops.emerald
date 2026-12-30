@@ -1,0 +1,325 @@
+// EmeraldStrata — emerald/src/deepseek_ops.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/deepseek/ops.rs (284 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 11): COMPLETE for the module's pure CPU
+// building blocks — rms_norm / rms_norm_w, the YaRN Rope (new / cs /
+// angles / apply_angles / apply / rotate), hc_coeffs (Sinkhorn
+// doubly-stochastic mixing), hc_collapse, hc_post, route (the
+// sqrt-softplus router), swiglu_clamp and the sigmoid helper. All
+// six oracle tests are ported with identical cases and expected
+// values (the chained-attention shape test exercises chain_ok,
+// which lives in deepseek_mat.emerald).
+//
+// Declared differences (honest, not silent):
+//   - route()'s STRATA_DS_MARGIN debug eprintln is NOT PORTED: it
+//     is an env-gated stderr diagnostic, and Blood 0.0.26 has no
+//     env getter in this rewrite's std surface. The selection and
+//     weighting logic is ported exactly.
+//   - Rust slices passed by reference become Blood value views
+//     ([f32]); functions that wrote into a caller buffer return the
+//     written Vec (the established convention of this rewrite).
+//   - route()'s sort comparator uses f32 total order via
+//     partial_cmp semantics reproduced with explicit comparisons;
+//     ties break on the lower index, as the oracle's .then() does.
+
+namespace emeraldstrata
+
+// RMS norm without weight: x / sqrt(mean(x^2) + eps).
+pub fn ds_rms_norm(x: [f32], eps: f32) -> Vec<f32> {
+    let ms = 0.0f32
+    for v in x { ms = ms + v * v }
+    ms = ms / x.len().to_f32()
+    let s = 1.0 / std.f32.sqrt(ms + eps)
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(v * s) }
+    out
+}
+
+// RMS norm then scale by weight.
+pub fn ds_rms_norm_w(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let out = ds_rms_norm(x, eps)
+    let r: Vec<f32> = Vec.new()
+    for j in 0..out.len() { r.push(out[j] * w[j]) }
+    r
+}
+
+// ggml YaRN rope parameters for one layer kind.
+@derive(Copy, Show)
+pub struct DsRope {
+    pub base: f32,
+    pub freq_scale: f32,
+    pub ext: f32,
+    pub corr: [f32; 2],
+    // rotated dims (64)
+    pub n_dims: u64,
+}
+
+pub fn ds_rope_new(base: f32, freq_scale: f32, ext: f32, n_dims: u64, n_ctx_orig: u32, beta_fast: f32, beta_slow: f32) -> DsRope {
+    let cd_fast = n_dims.to_f32() * std.f32.ln(n_ctx_orig.to_f32() / (beta_fast * 2.0 * 3.141592653589793)) / (2.0 * std.f32.ln(base))
+    let cd_slow = n_dims.to_f32() * std.f32.ln(n_ctx_orig.to_f32() / (beta_slow * 2.0 * 3.141592653589793)) / (2.0 * std.f32.ln(base))
+    let corr: [f32; 2] = if ext != 0.0 {
+        [std.f32.max(std.f32.floor(cd_fast), 0.0), std.f32.min(std.f32.ceil(cd_slow), n_dims.to_f32() - 1.0)]
+    } else {
+        [0.0, 0.0]
+    }
+    DsRope { base: base, freq_scale: freq_scale, ext: ext, corr: corr, n_dims: n_dims }
+}
+
+// (cos, sin) for pair index i (dim 2i,2i+1) at position pos. Net
+// mscale is 1 (attn factor cancels).
+pub fn ds_rope_cs(r: DsRope, pos: f32, i: u64) -> (f32, f32) {
+    let extrap = pos * std.f32.pow(r.base, -2.0 * i.to_f32() / r.n_dims.to_f32())
+    let interp = r.freq_scale * extrap
+    let theta = if r.ext != 0.0 {
+        let y = (i.to_f32() - r.corr[0]) / std.f32.max(r.corr[1] - r.corr[0], 0.001)
+        let mix = (1.0 - std.f32.clamp(y, 0.0, 1.0)) * r.ext
+        interp * (1.0 - mix) + extrap * mix
+    } else {
+        interp
+    }
+    (std.f32.cos(theta), std.f32.sin(theta))
+}
+
+// A prompt uses the same angles for every head, both before and
+// after attention: the (cos, sin) pairs for positions p0..p0+nt,
+// pair-major within each position.
+pub fn ds_rope_angles(r: DsRope, p0: u64, nt: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.new()
+    for p in p0..p0 + nt {
+        for i in 0..r.n_dims / 2 { out.push(ds_rope_cs(r, p.to_f32(), i)) }
+    }
+    out
+}
+
+priv fn ds_rope_rotate(r: DsRope, v: Vec<f32>, inverse: bool, angles: [(f32, f32)]) -> Vec<f32> {
+    let out = v.clone()
+    let off = v.len() - r.n_dims
+    let sgn = if inverse { -1.0 } else { 1.0 }
+    for i in 0..angles.len() {
+        let (c, s) = angles[i]
+        let a = v[off + 2 * i]
+        let b = v[off + 2 * i + 1]
+        out[off + 2 * i] = a * c - sgn * b * s
+        out[off + 2 * i + 1] = a * s * sgn + b * c
+    }
+    out
+}
+
+// Rotate v in place (the oracle's apply_angles) using the
+// precomputed angles of token t; returns the rotated vector.
+pub fn ds_rope_apply_angles(r: DsRope, v: Vec<f32>, angles: [(f32, f32)], t: u64, inverse: bool) -> Vec<f32> {
+    let n = r.n_dims / 2
+    ds_rope_rotate(r, v, inverse, angles[t * n..t * n + n])
+}
+
+// Rotate the LAST n_dims of v (NORM pairing). inverse de-ropes.
+pub fn ds_rope_apply(r: DsRope, v: Vec<f32>, pos: u64, inverse: bool) -> Vec<f32> {
+    let angles: Vec<(f32, f32)> = Vec.new()
+    for i in 0..r.n_dims / 2 { angles.push(ds_rope_cs(r, pos.to_f32(), i)) }
+    ds_rope_rotate(r, v, inverse, angles.view_of())
+}
+
+// Hyper-connection coefficients for one sublayer.
+@derive(Copy, Show)
+pub struct DsHc {
+    pub pre: [f32; 4],
+    pub post: [f32; 4],
+    // comb[d + 4*s]
+    pub comb: [f32; 16],
+}
+
+priv fn ds_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+priv fn ds_hc_norm_cols(m: [f32; 16], hc_eps: f32) -> [f32; 16] {
+    let out = m
+    for d in 0..4 {
+        let t = hc_eps
+        for s in 0..4 { t = t + m[d + 4 * s] }
+        for s in 0..4 { out[d + 4 * s] = m[d + 4 * s] / t }
+    }
+    out
+}
+
+priv fn ds_hc_norm_rows(m: [f32; 16], hc_eps: f32) -> [f32; 16] {
+    let out = m
+    for s in 0..4 {
+        let t = hc_eps
+        for d in 0..4 { t = t + m[d + 4 * s] }
+        for d in 0..4 { out[d + 4 * s] = m[d + 4 * s] / t }
+    }
+    out
+}
+
+// mixes: 24 values (hc_fn @ rms(flat x)); scale: 3; base: 24.
+pub fn ds_hc_coeffs(mixes: [f32], scale: [f32], base: [f32], hc_eps: f32, iters: u64) -> DsHc {
+    let pre: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let post: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        pre[i] = ds_sigmoid(mixes[i] * scale[0] + base[i]) + hc_eps
+        post[i] = 2.0 * ds_sigmoid(mixes[4 + i] * scale[1] + base[4 + i])
+    }
+    let m: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..16 { m[i] = mixes[8 + i] * scale[2] + base[8 + i] }
+    // softmax over d for each s, then eps
+    for s in 0..4 {
+        let mx = m[0 + 4 * s]
+        for d in 0..4 { mx = std.f32.max(mx, m[d + 4 * s]) }
+        let sum = 0.0f32
+        for d in 0..4 {
+            m[d + 4 * s] = std.f32.exp(m[d + 4 * s] - mx)
+            sum = sum + m[d + 4 * s]
+        }
+        for d in 0..4 { m[d + 4 * s] = m[d + 4 * s] / sum + hc_eps }
+    }
+    let cur = ds_hc_norm_cols(m, hc_eps)
+    for _ in 1..iters {
+        let r = ds_hc_norm_rows(cur, hc_eps)
+        cur = ds_hc_norm_cols(r, hc_eps)
+    }
+    DsHc { pre: pre, post: post, comb: cur }
+}
+
+// sum_s x[s] * w[s]; x is 4 streams of n each.
+pub fn ds_hc_collapse(x: [f32], w: [f32; 4], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for j in 0..n {
+        let a = 0.0f32
+        for s in 0..4 { a = a + x[s * n + j] * w[s] }
+        out.push(a)
+    }
+    out
+}
+
+// out[d] = f * post[d] + sum_s residual[s] * comb[d + 4s]
+pub fn ds_hc_post(f: [f32], residual: [f32], hc: DsHc) -> Vec<f32> {
+    let n = f.len()
+    let out: Vec<f32> = Vec.with_capacity(4 * n)
+    for _ in 0..4 * n { out.push(0.0) }
+    for d in 0..4 {
+        for j in 0..n {
+            let a = f[j] * hc.post[d]
+            for s in 0..4 { a = a + residual[s * n + j] * hc.comb[d + 4 * s] }
+            out[d * n + j] = a
+        }
+    }
+    out
+}
+
+// Router: sqrt(softplus(logit)); pick top n_used by probs+bias;
+// weights = probs[sel], normalised, scaled. (The oracle's
+// STRATA_DS_MARGIN debug print is NOT PORTED — see the header.)
+pub fn ds_route(logits: [f32], bias: [f32], n_used: u64, norm: bool, scale: f32) -> Vec<(u64, f32)> {
+    let probs: Vec<f32> = Vec.new()
+    for l in logits {
+        let sp = if l > 20.0 { l } else { std.f32.ln(1.0 + std.f32.exp(l)) }
+        probs.push(std.f32.sqrt(sp))
+    }
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..probs.len() { idx.push(i) }
+    idx.sort_by({ (a, b) -> Ordering =>
+        if probs[b] + bias[b] > probs[a] + bias[a] { .Greater }
+        else if probs[b] + bias[b] < probs[a] + bias[a] { .Less }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let out: Vec<(u64, f32)> = Vec.new()
+    let sum = 0.0f32
+    for k in 0..n_used { sum = sum + probs[idx[k]] }
+    for k in 0..n_used {
+        let i = idx[k]
+        let w = if norm && n_used > 1 { probs[i] / (sum + 1e-20) } else { probs[i] }
+        out.push((i, w * scale))
+    }
+    out
+}
+
+// ggml swiglu_clamp.
+pub fn ds_swiglu_clamp(gate: f32, up: f32, limit: f32) -> f32 {
+    let g = std.f32.min(gate, limit)
+    g / (1.0 + std.f32.exp(-g)) * std.f32.clamp(up, -limit, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases (src/deepseek/ops.rs mod tests),
+// identical inputs and expected values.
+// ---------------------------------------------------------------------------
+
+test "ds prompt angles match each head bit for bit" {
+    for ext in [0.0f32, 1.0] {
+        let rope = ds_rope_new(10000.0, 0.25, ext, 64, 4096, 32.0, 1.0)
+        let angles = ds_rope_angles(rope, 4095, 3)
+        for t in 0..3 {
+            for inverse in [false, true] {
+                let a0: Vec<f32> = Vec.new()
+                for i in 0..512 { a0.push((i.to_f32() - 200.0) / 17.0) }
+                let a = ds_rope_apply(rope, a0.clone(), 4095 + t, inverse)
+                let b = ds_rope_apply_angles(rope, a0, angles.view_of(), t, inverse)
+                for j in 0..512 { assert std.f32.to_bits(a[j]) == std.f32.to_bits(b[j]) }
+            }
+        }
+    }
+}
+
+test "ds rope roundtrip and plain" {
+    let r = ds_rope_new(10000.0, 1.0, 0.0, 64, 0, 32.0, 1.0)
+    let orig: Vec<f32> = Vec.new()
+    for i in 0..512 { orig.push(std.f32.sin(i.to_f32() * 0.37)) }
+    let v = ds_rope_apply(r, orig.clone(), 17, false)
+    for j in 0..448 { assert v[j] == orig[j] }
+    assert std.f32.abs(v[448] - orig[448]) > 1e-3
+    let v2 = ds_rope_apply(r, v, 17, true)
+    for j in 0..512 { assert std.f32.abs(v2[j] - orig[j]) < 1e-5 }
+    let p: Vec<f32> = Vec.new()
+    for _ in 0..64 { p.push(0.0) }
+    p[0] = 1.0
+    let p2 = ds_rope_apply(r, p, 3, false)
+    assert std.f32.abs(p2[0] - std.f32.cos(3.0)) < 1e-6 && std.f32.abs(p2[1] - std.f32.sin(3.0)) < 1e-6
+}
+
+test "ds yarn limits" {
+    let r = ds_rope_new(160000.0, 1.0 / 16.0, 1.0, 64, 65536, 32.0, 1.0)
+    assert r.corr[0] < r.corr[1]
+    let (c0, s0) = ds_rope_cs(r, 100.0, 0)
+    assert std.f32.abs(c0 - std.f32.cos(100.0)) < 1e-5 && std.f32.abs(s0 - std.f32.sin(100.0)) < 1e-5
+    let i = 31u64
+    let th = 100.0 * std.f32.pow(160000.0, -2.0 * i.to_f32() / 64.0) / 16.0
+    let (c, s) = ds_rope_cs(r, 100.0, i)
+    assert std.f32.abs(c - std.f32.cos(th)) < 1e-6 && std.f32.abs(s - std.f32.sin(th)) < 1e-6
+}
+
+test "ds sinkhorn doubly stochastic" {
+    let mixes: Vec<f32> = Vec.new()
+    for i in 0..24 { mixes.push(std.f32.cos(i.to_f32() * 0.7)) }
+    let base: Vec<f32> = Vec.new()
+    for _ in 0..24 { base.push(0.0) }
+    let hc = ds_hc_coeffs(mixes.view_of(), [1.0, 1.0, 1.0], base.view_of(), 1e-6, 20)
+    for d in 0..4 {
+        let rr = 0.0f32
+        for s in 0..4 { rr = rr + hc.comb[d + 4 * s] }
+        assert std.f32.abs(rr - 1.0) < 1e-3
+    }
+    for s in 0..4 {
+        let cc = 0.0f32
+        for d in 0..4 { cc = cc + hc.comb[d + 4 * s] }
+        assert std.f32.abs(cc - 1.0) < 1e-3
+    }
+}
+
+test "ds route picks and normalises" {
+    let logits: Vec<f32> = Vec.new()
+    for _ in 0..16 { logits.push(-5.0) }
+    logits[3] = 2.0
+    logits[9] = 1.0
+    let bias: Vec<f32> = Vec.new()
+    for _ in 0..16 { bias.push(0.0) }
+    bias[5] = 10.0
+    let r = ds_route(logits.view_of(), bias.view_of(), 3, true, 1.5)
+    assert r[0].0 == 5
+    let s = 0.0f32
+    for x in r { s = s + x.1 }
+    assert std.f32.abs(s - 1.5) < 1e-5
+}

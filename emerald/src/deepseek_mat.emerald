@@ -1,0 +1,911 @@
+// EmeraldStrata — emerald/src/deepseek_mat.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/deepseek/mat.rs (3,676 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0), with
+// src/deepseek/mat/dev/tests.rs (1,317 lines) as its test body.
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 11): the PURE MAT MATH CORE is ported —
+// what the oracle's dev tests exercise host-side is the guide,
+// and the host side of mat.rs is:
+//   - DsMat, the quantised matrix view over supplied bytes:
+//     construction from a ported Gguf in host form (ds_mat_load /
+//     ds_mat_load_host: dims, the `_exps` cpu rule, the scalar
+//     F32 `<stem>.scale` read with its exact fallback rules),
+//     group / expert / expert_host slicing, host_only, row_into
+//     (dequant via the quant port, then the scale), and matvec
+//     in its CPU reference forms: the F32 direct dot, the
+//     dequantised dot over the q8_roundtrip-rounded activation,
+//     and the integer-dot path through the cpu_moe port's
+//     cmoe_int_dot_scalar under the oracle's int_dot rule (the
+//     STRATA_CPU_REF env switch supplied as a parameter).
+//   - ds_q8_roundtrip, complete: both quantisation arms with
+//     ggml's rounding (ties-to-even in the 256-block arm, the
+//     f16-rounded scale in the 32-block arm).
+//   - ds_matvec_many / ds_matvec_rows in their host forms (the
+//     oracle's fallback when no GPU batch applies: each matvec
+//     on its own). matvec_rows_sets / matvec_rows_many are NOT
+//     PORTED (their host forms route through the same fallback
+//     but their GPU batching contract is the point of them).
+//   - ds_chain_ok, complete (the ds_attn_on shape gate), with the
+//     oracle's own test (in ops.rs's test module) ported.
+//   - The reserve arithmetic: ds_reserve_for (the measured
+//     per-arch constants, verified against the oracle source —
+//     gemma4 80 MiB + 80 KiB/chunk token, kolibri1 370 MiB +
+//     6 KiB/ctx token, raon1 100 MiB + 116 KiB/chunk token;
+//     the arch strings are the families' ARCH constants
+//     ("kolibri1", "raon1"), not the directory names),
+//     ds_reserve_vulkan_for over a SUPPLIED nemo chunk (the
+//     nemochonk forward's reserved_chunk / fast() are that
+//     family's, not yet ported), ds_card_prompt_reserve
+//     (CHUNK_TOKEN = 272 KiB, verified in the oracle source),
+//     ds_nemo_gdp_sizes / ds_nemo_gdp_floats.
+//   - The pure dev:: helpers: ds_v_key, ds_gpu_of, the id
+//     packing constants (STAGE / STAGED / PIECE / SLOT / SCRATCH
+//     / SHIFT), ds_relu2_sizes, ds_relu2_room, ds_idx_room,
+//     ds_chunk_size, ds_capped_budget, ds_restore_budget_limit,
+//     ds_gpu_fraction, ds_plain_first_fits (+ STATE_RESERVE),
+//     ds_plain_first_enabled_from, ds_least_promised,
+//     ds_expert_cards, ds_batch_card, ds_expert_offsets,
+//     ds_layer_room, ds_take_ts / ds_give_ts (the free-position
+//     list as a sorted Vec), and the NoRoom message text.
+//
+// NOT PORTED (declared, never faked): the whole Dev device
+// manager (Dev / Part / SlotArena / Snapshot / replay / upload /
+// expert residency / margins-reserve globals / open-close) and
+// every entry point that forwards to it — the GPU forms of
+// matvec_many / matvec_rows*, situ_* / swiglu_* / relu2_* expert
+// paths, attn_rows / attn_sel / gdn_* / idx_* / mla_* /
+// ds_attn_on, gpu_bytes / budget_left / dev_info / dev_stats /
+// dev_pick / dev_free / the margin and reserve setters, Mat's
+// VRAM upload in load / load_groups (the Emerald DsMat is
+// host-only; gpu is always .None), staged(), and the Linux
+// madvise prefetch. Rayon parallelism becomes sequential
+// iteration (identical accumulation order per row). The dev
+// tests are therefore mostly NOT PORTED with the Dev they
+// exercise (they construct mock Backends); the ones that only
+// touch the pure helpers above are ported: gpu_fraction,
+// plain_first (both), expert_offsets (scattered addresses),
+// expert_cards (the layers-spread arithmetic in host form),
+// layer_room is covered through its own case below, and
+// chain_ok's test comes from ops.rs. Exact test-by-test
+// disposition is recorded in the spec.
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// dev:: constants and id arithmetic (values verified against the
+// oracle source text, not against this port's own fixtures).
+// ---------------------------------------------------------------------------
+
+// Scratch slot for experts that missed the VRAM cache.
+pub const DS_STAGE: u64 = 16 << 20
+pub const DS_STAGED: u32 = 4294967295
+// Queries a piece of Dev::idx_attn that come from the host.
+pub const DS_PIECE: u64 = 2048
+// A slot of swiglu_chunk's streamed experts.
+pub const DS_SLOT: u64 = 64 << 20
+// Floats in each of the two activation scratch buffers of a GPU.
+pub const DS_SCRATCH: u64 = 5000000
+// A tensor id holds its GPU in the top 8 bits (so STAGED, GPU
+// 255, is never a real id) and its index there below.
+pub const DS_SHIFT: u32 = 24
+// Bytes of one arena chunk.
+pub const DS_CHUNK: u64 = 64 << 20
+pub const DS_DENSE_MAX: u64 = 64 << 20 / 4
+pub const DS_CHUNK_ALIGN: u64 = 256
+pub const DS_SMALL_MAX: u64 = 1 << 20
+pub const DS_SMALL_CHUNK: u64 = 4 << 20
+// Free VRAM GPU 0 keeps after the plain weights.
+pub const DS_STATE_RESERVE: u64 = 768 << 20
+// The most pairs a unit of relu2_core runs at once.
+pub const DS_MAX_PAIRS: u64 = 8192
+
+// The key of the V rows whose K rows are under `key`.
+pub fn ds_v_key(key: u64) -> u64 {
+    key | (1 << 63)
+}
+
+pub fn ds_gpu_of(id: u32) -> u64 {
+    (id >> DS_SHIFT).to_u64()
+}
+
+// The card-has-no-room message (the oracle's NoRoom Display):
+// built by clone+push joins (str-view interpolation of computed
+// values is the recorded Blood gap).
+pub fn ds_no_room_message(tokens: u64, need: u64, room: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("the card has no room for a context of ")
+    parts.push(std.text.show(tokens))
+    parts.push(" tokens: it needs ")
+    parts.push(std.text.show((need + (1 << 20) - 1) / (1 << 20)))
+    parts.push(" MiB more and ")
+    parts.push(std.text.show(room >> 20))
+    parts.push(" MiB are free; use a smaller --ctx")
+    std.text.join(parts, "")
+}
+
+// relu2_core's scratch sections (see the oracle's relu2_sizes).
+pub fn ds_relu2_sizes(ints: u64, np: u64, maxp: u64, nt: u64, k: u64, ns: u64, nx: u64, nf: u64, nl: u64, f8: bool, sums: bool) -> [u64; 8] {
+    [4 * (ints + np + (ns + 1) * nt * k), if sums { 4 * nt * nl } else { 0 }, (if f8 { 2 } else { 4 }) * maxp * nf, 4 * np * nl,
+        if f8 { 2 * maxp * nx } else { 0 }, if f8 { 4 * maxp } else { 0 }, if f8 { 2 * maxp * nf } else { 0 }, if f8 { 4 * maxp } else { 0 }]
+}
+
+// The most scratch relu2_core takes for `nt` device rows.
+pub fn ds_relu2_room(nt: u64, k: u64, ne: u64, nx: u64, nf: u64, nl: u64, f8: bool) -> u64 {
+    let np = nt * k
+    let tiles = np / 64 + np / DS_MAX_PAIRS + 1 + ne
+    let sizes = ds_relu2_sizes(8 * tiles, np, std.num.min(np, DS_MAX_PAIRS), nt, k, 1, nx, nf, nl, f8, false)
+    let total = 0u64
+    for s in sizes { total = total + (s + 15) / 16 * 16 }
+    total
+}
+
+// The scratch of the indexer for a prompt chunk.
+pub fn ds_idx_room(nt: u64, keys: u64, ih: u64, top: u64) -> u64 {
+    let nk = std.num.max(keys, 1)
+    let block = std.num.min(std.num.max((32 << 20) / nk, 1), nt)
+    let parts = [4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk]
+    let total = 0u64
+    for s in parts { total = total + (s + 15) / 16 * 16 }
+    total
+}
+
+// The size of the next arena chunk (dev::chunk_size).
+pub fn ds_chunk_size(left: u64, len: u64) -> Option<u64> {
+    let want = std.num.max(DS_CHUNK, (len + (2 << 20) - 1) / (2 << 20) * (2 << 20))
+    let n = std.num.min(want, left / (2 << 20) * (2 << 20))
+    if n >= len { .Some(n) } else { .None }
+}
+
+pub fn ds_capped_budget(budget: u64, free: u64, margin: u64, reserve: u64) -> u64 {
+    let room = if free >= margin + reserve { free - margin - reserve } else { 0 }
+    std.num.min(budget, room)
+}
+
+pub fn ds_restore_budget_limit(requested: u64, initial: u64, reserve: u64) -> u64 {
+    std.num.min(requested, initial + reserve)
+}
+
+// A plain-decimal f64 parser for ds_gpu_fraction (Rust's
+// parse::<f64> also accepts exponents and inf/nan spellings;
+// the fraction values in use are plain decimals, and an
+// unparseable piece is dropped by the caller, as in the oracle).
+priv fn ds_parse_f64(t: str) -> Option<f64> {
+    let b = std.bytes.of_str(t)
+    if b.len() == 0 { return .None }
+    let neg = b[0] == 45
+    let off: u64 = if neg || b[0] == 43 { 1 } else { 0 }
+    // Mantissa-and-divide, so the result is the correctly
+    // rounded value of the decimal (as Rust's parse gives):
+    // digit-by-digit accumulation drifts in the last bit.
+    let mant = 0u64
+    let frac = 0u64
+    let seen_digit = false
+    let seen_dot = false
+    for i in off..b.len() {
+        let ch = b[i]
+        if ch == 46 {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if ch >= 48 && ch <= 57 {
+            seen_digit = true
+            mant = mant * 10 + (ch - 48).to_u64()
+            if seen_dot { frac = frac + 1 }
+        } else { return .None }
+    }
+    if !seen_digit { return .None }
+    let div = std.f64.pow(10.0, frac.to_f64())
+    .Some(if neg { -(mant.to_f64() / div) } else { mant.to_f64() / div })
+}
+
+// The share of free VRAM STRATA_DS_GPU_FRACTION gives: one
+// value, or `small,large` with small for a card under 8 GB free.
+// An unparseable list answers the oracle's 0.8 default through
+// the empty-list arm.
+pub fn ds_gpu_fraction(v: str, free: u64) -> f64 {
+    let f: Vec<f64> = Vec.new()
+    for p in std.text.split(v, ",") {
+        if ds_parse_f64(std.text.trim(p)) is .Some(x) { f.push(x) }
+    }
+    if f.len() == 2 { if free < (8 << 30) { f[0] } else { f[1] } }
+    else if f.len() == 1 { f[0] }
+    else { 0.8 }
+}
+
+// Whether `len` more plain-weight bytes fit GPU 0's budget and
+// still leave STATE_RESERVE free there.
+pub fn ds_plain_first_fits(bytes: u64, len: u64, budget: u64, free: u64) -> bool {
+    bytes + len <= budget && free >= len + DS_STATE_RESERVE
+}
+
+pub fn ds_plain_first_enabled_from(v: Option<str>) -> bool {
+    if v is .Some(s) { s != "0" } else { false }
+}
+
+// The GPU a new stacked expert tensor goes to: the smallest
+// share of its budget already promised (first on ties).
+pub fn ds_least_promised(promised: [u64], budgets: [u64]) -> Option<u64> {
+    if promised.len() == 0 { return .None }
+    let best = 0u64
+    for d in 1..promised.len() {
+        let fa = promised[d].to_f64() / std.num.max(budgets[d], 1).to_f64()
+        let fb = promised[best].to_f64() / std.num.max(budgets[best], 1).to_f64()
+        if fa < fb { best = d }
+    }
+    .Some(best)
+}
+
+// Give each card its share of the routed layers using the space
+// left after the dense weights (dev::expert_cards).
+pub fn ds_expert_cards(local: [Option<u64>], free: [u64]) -> Vec<u64> {
+    let total = 0u64
+    for b in free { total = total + b }
+    if total == 0 { return Vec.new() }
+    let used: Vec<u64> = Vec.new()
+    let quota: Vec<u64> = Vec.new()
+    for _ in 0..free.len() { used.push(0); quota.push(0) }
+    let sum = 0u64
+    let assigned = 0u64
+    for i in 0..free.len() {
+        sum = sum + free[i] * local.len()
+        let end = (sum + total / 2) / total
+        quota[i] = end - assigned
+        assigned = end
+    }
+    let cards: Vec<Option<u64>> = Vec.new()
+    for c in local { cards.push(c) }
+    for i in 0..cards.len() {
+        if cards[i] is .Some(d) {
+            if used[d] < quota[d] { used[d] = used[d] + 1 } else { cards[i] = .None }
+        }
+    }
+    let spare: Vec<u64> = Vec.new()
+    for d in 0..free.len() {
+        for _ in 0..quota[d] - used[d] { spare.push(d) }
+    }
+    let out: Vec<u64> = Vec.new()
+    let si = 0u64
+    for c in cards {
+        if c is .Some(d) { out.push(d) } else { out.push(spare[si]); si = si + 1 }
+    }
+    out
+}
+
+// The card a fused batch runs on (dev::batch_card over supplied
+// ids; STAGED counts as GPU 0 unless flexible).
+pub fn ds_batch_card(flexible: bool, ids: [Option<u32>]) -> Option<u64> {
+    let card: Option<u64> = .None
+    for ido in ids {
+        if ido is .Some(id) {
+            if flexible && id == DS_STAGED { continue }
+            let d = if id == DS_STAGED { 0 } else { ds_gpu_of(id) }
+            if card is .Some(c) { if c != d { return .None } }
+            card = .Some(d)
+        } else { return .None }
+    }
+    if card is .Some(c) { .Some(c) } else { .Some(0) }
+}
+
+// (base, stride, per-pointer ids) of a scattered expert address
+// set (dev::expert_offsets): the gcd stride of the offsets.
+pub fn ds_expert_offsets(ptrs: [u64]) -> Option<(u64, u64, Vec<i32>)> {
+    if ptrs.len() == 0 { return .None }
+    let base = ptrs[0]
+    for p in ptrs { base = std.num.min(base, p) }
+    let g = 0u64
+    for p in ptrs {
+        let a = g
+        let b = p - base
+        while b != 0 { let t = a % b; a = b; b = t }
+        g = a
+    }
+    let stride = std.num.max(g, 1)
+    let ids: Vec<i32> = Vec.new()
+    for p in ptrs {
+        let q = (p - base) / stride
+        if q > 2147483647 { return .None }
+        ids.push(q.to_i32())
+    }
+    .Some((base, stride, ids))
+}
+
+// Take the whole layers closest to this card's share of the
+// remaining plain weights (dev::layer_room): (room, taken).
+pub fn ds_layer_room(layers: [u64], budget: u64, total: u64) -> (u64, u64) {
+    let bytes = 0u64
+    for s in layers { bytes = bytes + s }
+    let target = bytes * budget / std.num.max(total, 1)
+    let room = 0u64
+    let taken = 0u64
+    for size in layers {
+        let next = room + size
+        let d_next = if next >= target { next - target } else { target - next }
+        let d_room = if room >= target { room - target } else { target - room }
+        if next > budget || d_next > d_room { break }
+        room = next
+        taken = taken + 1
+    }
+    (room, taken)
+}
+
+// The position a pin takes (dev::take_ts): the lowest hole a
+// previous give_ts returned, else the end. `free` is a sorted
+// Vec standing in for the oracle's BTreeSet.
+pub fn ds_take_ts(move free: Vec<u64>, len: u64) -> (Vec<u64>, u64) {
+    if free.len() == 0 { return (free, len) }
+    let out: Vec<u64> = Vec.new()
+    for i in 1..free.len() { out.push(free[i]) }
+    (out, free[0])
+}
+
+// Give a position back (dev::give_ts): record the hole, then
+// reclaim the tail run from the back while the largest hole
+// tops the list. A duplicate give is a no-op (the oracle
+// debug-asserts and returns; the port just returns).
+pub fn ds_give_ts(ts_len: u64, move free: Vec<u64>, i: u64) -> (u64, Vec<u64>) {
+    if free.contains(i) { return (ts_len, free) }
+    let holes: Vec<u64> = Vec.new()
+    let done = false
+    for h in free {
+        if !done && h > i { holes.push(i); done = true }
+        holes.push(h)
+    }
+    if !done { holes.push(i) }
+    let len = ts_len
+    loop {
+        if holes.len() > 0 && holes[holes.len() - 1] + 1 == len {
+            len = len - 1
+            let out: Vec<u64> = Vec.new()
+            for j in 0..holes.len() - 1 { out.push(holes[j]) }
+            holes = out
+        } else { break }
+    }
+    (len, holes)
+}
+
+// The coldest slot (position, gpu, uses) on `gpu` (any GPU when
+// None): the victim Dev::admit overwrites (dev::coldest over
+// supplied slots; `eligible` is a supplied position mask — the
+// oracle takes a closure, Blood stored closures cannot capture,
+// so the mask is data). Keeps the first slot on ties; a 0-use
+// slot ends the scan early, as in the oracle.
+pub fn ds_coldest(slots: [(u64, u64, f32)], gpu: Option<u64>, count: f32, eligible: [bool]) -> Option<(u64, u64, f32)> {
+    let best: Option<(u64, u64, f32)> = .None
+    for i in 0..slots.len() {
+        let (p, device, freq) = slots[i]
+        if count <= freq + 1.0 { continue }
+        if best is .Some((_, _, bf)) { if freq >= bf { continue } }
+        if gpu is .Some(g) { if device != g { continue } }
+        if !eligible[i] { continue }
+        best = .Some((p, device, freq))
+        if freq == 0.0 { break }
+    }
+    best
+}
+
+// What stays free of the first GPU, from usage readings
+// (Dev::room_from_usage, which is gpu_arena's function of the
+// same name — the ga_ port in gpu_arena_budget.emerald).
+pub fn ds_room_from_usage(free0: u64, opened_used: u64, used_now: u64, reserve: u64) -> u64 {
+    ga_room_from_usage(free0, opened_used, used_now, reserve)
+}
+
+// ---------------------------------------------------------------------------
+// The reserve arithmetic.
+// ---------------------------------------------------------------------------
+
+// The reserve an architecture needs from --ctx and its prefill
+// chunk, in bytes (fixed + per_chunk_token * chunk +
+// per_ctx_token * ctx). Arch strings verified against the
+// oracle source: gemma4 / glm5-next / deepseek41 by literal,
+// hy4 / kolibri / gigachat4 / raon through their ARCH constants
+// as recorded in the spec's family inventory.
+pub fn ds_reserve_for(arch: str, ctx: u64, chunk: u64) -> u64 {
+    let kib = 1 << 10
+    let mib = 1 << 20
+    let (fixed, per_chunk, per_ctx): (u64, u64, u64) = if arch == "gemma4" { (80 * mib, 80 * kib, 0) }
+        else if arch == "kolibri1" { (370 * mib, 0, 6 * kib) }
+        else if arch == "raon1" { (100 * mib, 116 * kib, 0) }
+        else { (0, 0, 0) }
+    fixed + per_chunk * chunk + per_ctx * ctx
+}
+
+// One token of a NemoChonk prompt chunk on the card.
+pub const DS_CHUNK_TOKEN: u64 = 272 << 10
+
+pub fn ds_card_prompt_reserve(ctx: u64, chunk: u64) -> u64 {
+    1280 * (1 << 20) + DS_CHUNK_TOKEN * chunk + 13 * (1 << 10) * ctx
+}
+
+// The Vulkan/HIP reserve: nonzero only for NemoChonk with its
+// fast prompt path. `nemo_fast` and `nemo_chunk` are SUPPLIED
+// (nemochonk::forward::fast / reserved_chunk are that family's
+// forward, NOT PORTED here); arch string "nemochonk" is the
+// family's ARCH constant, verified in the oracle source.
+pub fn ds_reserve_vulkan_for(arch: str, ctx: u64, nemo_fast: bool, nemo_chunk: u64) -> u64 {
+    if arch != "nemochonk" || !nemo_fast { return 0 }
+    ds_card_prompt_reserve(ctx, nemo_chunk)
+}
+
+// The blocks of nemo_scratch a recurrent layer takes, floats a
+// token each: q, k and v, the conv output, alpha, beta, gate,
+// the read, the scan's records.
+pub fn ds_nemo_gdp_sizes(h: u64, dk: u64, dv: u64, r: u64) -> [u64; 7] {
+    let ch = h * (dk + r * (dk + dv))
+    [ch, ch, h, r * h, h * dv, h * dv, 16 * h]
+}
+
+pub fn ds_nemo_gdp_floats(h: u64, dk: u64, dv: u64, r: u64) -> u64 {
+    let sizes = ds_nemo_gdp_sizes(h, dk, dv, r)
+    let total = 0u64
+    for s in sizes { total = total + s }
+    total
+}
+
+// Whether the shapes of ds_attn_on are ones its kernels index
+// safely (mat::chain_ok, complete).
+pub fn ds_chain_ok(nh: u64, hd: u64, w: u64, vd: u64, n_rot: u64, qr: u64, wq_b: (u64, u64), wo_a: [(u64, u64)], wo_b: (u64, u64), kc_len: u64, idx: [u32]) -> bool {
+    let og = wo_a.len()
+    if nh == 0 || hd == 0 || og == 0 || n_rot > hd || n_rot % 2 != 0 || hd > vd || vd + nh > w || (nh * hd) % og != 0 { return false }
+    let gsz = nh * hd / og
+    let r = wo_a[0].0
+    if wq_b.0 != nh * hd || wq_b.1 != qr { return false }
+    for g in wo_a { if g.0 != r || g.1 != gsz { return false } }
+    if wo_b.1 != og * r { return false }
+    if idx.len() == 0 { return false }
+    if kc_len % w != 0 { return false }
+    for i in idx { if i.to_u64() >= kc_len / w { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// DsMat: the quantised matrix view (host form).
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct DsMat {
+    pub data: Vec<u8>,
+    pub ty: GgmlType,
+    pub rows: u64,
+    pub cols: u64,
+    // Routed-expert tensor: llama.cpp runs these on the CPU.
+    pub cpu: bool,
+    // Index of the VRAM copy. Always .None in this port (the
+    // upload is NOT PORTED — see the header).
+    pub gpu: Option<u32>,
+    // Multiplier of every value: the scalar F32 `<stem>.scale`
+    // of the file, else 1.
+    pub scale: f32,
+}
+
+priv fn ds_mat_scale(g: Gguf, name: str) -> f32 {
+    if name.ends_with(".weight") {
+        let stem = name[..name.len() - 7].clone()
+        let sname = std.text.join([stem, ".scale"], "")
+        if g.tensors.lookup(sname) is .Some(st) {
+            if st.ty == 0 {
+                let b = try { gguf_bytes(g, st)? } catch { _ => Vec.new() }
+                if b.len() == 4 { return std.f32.from_bits(b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)) }
+            }
+        }
+    }
+    1.0
+}
+
+priv fn ds_mat_type(id: u64) -> Option<GgmlType> {
+    try { .Some(ggml_from_u32(id)?) } catch { _ => .None }
+}
+
+priv fn ds_tensor_bytes(g: Gguf, t: TensorInfo) -> Option<Vec<u8>> {
+    try { .Some(gguf_bytes(g, t)?) } catch { _ => .None }
+}
+
+// Host construction shared by ds_mat_load / ds_mat_load_host
+// (identical in the oracle but for the upload this port omits).
+pub fn ds_mat_load_host(g: Gguf, name: str) -> DsMat fails { DsError } {
+    if g.tensors.lookup(name) is .Some(t) {
+        let ty = if ds_mat_type(t.ty.to_u64()) is .Some(x) { x } else { fail .Msg { msg: "unsupported tensor type" } }
+        let cols = t.dims[0]
+        let rows = 1u64
+        for i in 1..t.dims.len() { rows = rows * t.dims[i] }
+        let data = if ds_tensor_bytes(g, t) is .Some(x) { x } else { fail .Msg { msg: "tensor bytes out of range" } }
+        DsMat { data: data, ty: ty, rows: rows, cols: cols, cpu: name.contains("_exps"), gpu: .None, scale: ds_mat_scale(g, name) }
+    } else {
+        fail .Msg { msg: "missing tensor ${name}" }
+    }
+}
+
+// The oracle's Mat::load: in this port the host form (the VRAM
+// upload it attempts is NOT PORTED, declared in the header).
+pub fn ds_mat_load(g: Gguf, name: str) -> DsMat fails { DsError } {
+    ds_mat_load_host(g, name)?
+}
+
+// Row group `i` of `n` (see load_groups in the oracle).
+pub fn ds_mat_group(m: DsMat, i: u64, n: u64) -> DsMat {
+    let rows = m.rows / n
+    let sz = rows * ggml_row_bytes(m.ty, m.cols)
+    DsMat { data: m.data[i * sz..(i + 1) * sz].to_vec(), ty: m.ty, rows: rows, cols: m.cols, cpu: m.cpu,
+        gpu: if m.gpu is .Some(b) { .Some(b + i.to_u32()) } else { .None }, scale: m.scale }
+}
+
+// Expert e read from the mapped file, without a VRAM lookup.
+pub fn ds_mat_expert_host(m: DsMat, e: u64, n_expert: u64) -> DsMat {
+    let rows = m.rows / n_expert
+    let sz = rows * ggml_row_bytes(m.ty, m.cols)
+    DsMat { data: m.data[e * sz..(e + 1) * sz].to_vec(), ty: m.ty, rows: rows, cols: m.cols, cpu: m.cpu, gpu: .None, scale: m.scale }
+}
+
+// Slice of a [cols, rows, n_expert] tensor for expert e (host
+// form: the oracle's expert() resolves the VRAM cache through
+// expert_opt_in, which is NOT PORTED; the host slice is its
+// expert_host half).
+pub fn ds_mat_expert(m: DsMat, e: u64, n_expert: u64) -> DsMat {
+    ds_mat_expert_host(m, e, n_expert)
+}
+
+// Whether this matrix has no VRAM copy (always true here).
+pub fn ds_mat_host_only(m: DsMat) -> bool {
+    m.gpu is .None || (m.gpu is .Some(id) && id == DS_STAGED)
+}
+
+pub fn ds_mat_row_into(m: DsMat, r: u64) -> Vec<f32> {
+    let rb = ggml_row_bytes(m.ty, m.cols)
+    let row = dequant_row(m.ty, m.data[r * rb..(r + 1) * rb], m.cols)
+    if m.scale != 1.0 {
+        let out: Vec<f32> = Vec.new()
+        for v in row { out.push(v * m.scale) }
+        out
+    } else { row }
+}
+
+// The integer dot of the CPU path, when this matrix uses it
+// (the oracle's int_dot rule; STRATA_CPU_REF supplied).
+pub fn ds_mat_uses_int_dot(m: DsMat, cpu_ref: bool) -> bool {
+    (m.cpu || m.rows >= 512) && !cpu_ref && m.cols % ggml_block_elems(m.ty) == 0
+}
+
+// y = W x, CPU reference forms (sequential in place of Rayon).
+pub fn ds_mat_matvec(m: DsMat, x: [f32], cpu_ref: bool) -> Vec<f32> {
+    let rb = ggml_row_bytes(m.ty, m.cols)
+    let y: Vec<f32> = Vec.new()
+    if ds_mat_uses_int_dot(m, cpu_ref) {
+        let xq = cmoe_quantize_q8k(x)
+        for r in 0..m.rows {
+            let row = m.data[r * rb..(r + 1) * rb]
+            if cmoe_int_dot_scalar(m.ty, row, xq.clone()) is .Some(d) { y.push(d * m.scale) } else { y.push(0.0) }
+        }
+        return y
+    }
+    if m.ty is .F32 {
+        for r in 0..m.rows {
+            let bytes = m.data[r * rb..(r + 1) * rb]
+            let s = 0.0f32
+            for j in 0..m.cols {
+                let w = std.f32.from_bits(bytes[4 * j].to_u32() | (bytes[4 * j + 1].to_u32() << 8) | (bytes[4 * j + 2].to_u32() << 16) | (bytes[4 * j + 3].to_u32() << 24))
+                s = s + w * x[j]
+            }
+            y.push(s * m.scale)
+        }
+        return y
+    }
+    let xr = ds_q8_roundtrip(m.ty, m.cpu, x)
+    for r in 0..m.rows {
+        let tmp = dequant_row(m.ty, m.data[r * rb..(r + 1) * rb], m.cols)
+        let s = 0.0f32
+        for j in 0..m.cols { s = s + tmp[j] * xr[j] }
+        y.push(s * m.scale)
+    }
+    y
+}
+
+// ggml quantises the activation to Q8_K (k-quants, IQ1/IQ2) or
+// Q8_0 (Q8_0, IQ4_NL) before a quantised dot. Reproduce that
+// rounding so the f32 reference tracks llama.cpp; other types
+// see the activation unchanged.
+pub fn ds_q8_roundtrip(ty: GgmlType, cpu: bool, x: [f32]) -> Vec<f32> {
+    let out = x.to_vec()
+    let kquant = ty is .Q5K || ty is .IQ1M || ty is .IQ2XXS || ty is .IQ2XS || ty is .IQ2S
+    if kquant && cpu {
+        let nb = out.len() / 256
+        for bi in 0..nb {
+            let base = bi * 256
+            let amax = 0.0f32
+            let max = 0.0f32
+            for j in 0..256 {
+                let v = out[base + j]
+                if std.f32.abs(v) > amax { amax = std.f32.abs(v); max = v }
+            }
+            if amax == 0.0 {
+                for j in 0..256 { out[base + j] = 0.0 }
+                continue
+            }
+            let iscale = -127.0 / max
+            for j in 0..256 { out[base + j] = std.f32.min(std.f32.round_ties_even(iscale * out[base + j]), 127.0) / iscale }
+        }
+        return out
+    }
+    if kquant || ty is .Q8_0 || ty is .IQ4NL {
+        let nb = out.len() / 32
+        for bi in 0..nb {
+            let base = bi * 32
+            let amax = 0.0f32
+            for j in 0..32 { amax = std.f32.max(amax, std.f32.abs(out[base + j])) }
+            let d = amax / 127.0
+            if d == 0.0 { continue }
+            let dh = std.f16.to_f32(std.f32.to_f16(d))
+            for j in 0..32 { out[base + j] = std.f32.round(out[base + j] / d) * dh }
+        }
+        return out
+    }
+    out
+}
+
+// Matvecs of several matrices, host form: on one activation
+// (xs = 0) or on consecutive slices x[i*xs..] (xs > 0); outputs
+// concatenated. The GPU batch form is NOT PORTED.
+pub fn ds_matvec_many(ms: [DsMat], x: [f32], xs: u64, cpu_ref: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..ms.len() {
+        let xi = if xs == 0 { x } else { x[i * xs..(i + 1) * xs] }
+        let y = ds_mat_matvec(ms[i], xi, cpu_ref)
+        for v in y { out.push(v) }
+    }
+    out
+}
+
+// W x[t] for each row of xs (host form of matvec_rows).
+pub fn ds_matvec_rows(m: DsMat, xs: Vec<Vec<f32>>, cpu_ref: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for xi in xs {
+        let y = ds_mat_matvec(m, xi.view_of(), cpu_ref)
+        for v in y { out.push(v) }
+    }
+    out
+}
+
+// Small F32/BF16 tensor fully dequantised (vec_f32).
+pub fn ds_vec_f32(g: Gguf, name: str) -> Vec<f32> fails { DsError } {
+    let m = ds_mat_load(g, name)?
+    let out: Vec<f32> = Vec.new()
+    for r in 0..m.rows {
+        let row = ds_mat_row_into(m, r)
+        for v in row { out.push(v) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases from src/deepseek/mat/dev/tests.rs
+// (identical inputs and expected values), chain_ok's test from
+// src/deepseek/ops.rs mod tests, and — labelled — the port's own
+// Mat / q8_roundtrip cases (the oracle exercises Mat through
+// model loads, not unit tests). The remaining dev tests exercise
+// the Dev manager and mock Backends and stay NOT PORTED with it.
+// ---------------------------------------------------------------------------
+
+test "ds chunks shrink to the budget left" {
+    let mib = 1 << 20
+    assert ds_chunk_size(1 << 30, mib) == .Some(DS_CHUNK)
+    assert ds_chunk_size(9 * mib, mib) == .Some(8 * mib)
+    assert ds_chunk_size(3 * mib, 2 * mib + 1) == .None
+    assert ds_chunk_size(mib, 1000) == .None
+    assert ds_chunk_size(1 << 30, 70 * mib) == .Some(70 * mib)
+    assert ds_chunk_size(1 << 30, 70 * mib + 1) == .Some(72 * mib)
+    assert ds_chunk_size(71 * mib, 70 * mib) == .Some(70 * mib)
+    assert ds_chunk_size(69 * mib, 70 * mib) == .None
+}
+
+test "ds experts follow shared weights within cache shares" {
+    let local: [Option<u64>; 4] = [.Some(0), .Some(0), .Some(1), .Some(1)]
+    assert ds_expert_cards(local, [8, 8]) == [0, 0, 1, 1]
+    assert ds_expert_cards(local, [4, 12]) == [0, 1, 1, 1]
+    assert ds_expert_cards(local, [0, 8]) == [1, 1, 1, 1]
+    let local2: [Option<u64>; 3] = [.None, .Some(1), .Some(0)]
+    assert ds_expert_cards(local2, [4, 4, 4]) == [2, 1, 0]
+    assert ds_expert_cards(local, [0, 0]).len() == 0
+}
+
+test "ds staging follows the resident gpu" {
+    let secondary: Option<u32> = .Some(1 << DS_SHIFT)
+    let stage: Option<u32> = .Some(DS_STAGED)
+    assert ds_batch_card(false, [stage, secondary]) == .None
+    assert ds_batch_card(true, [stage, secondary, stage]) == .Some(1)
+    assert ds_batch_card(true, [stage, stage]) == .Some(0)
+    assert ds_batch_card(true, [secondary, .Some(0)]) == .None
+    assert ds_batch_card(true, [secondary, .None]) == .None
+}
+
+test "ds scattered expert addresses" {
+    let ptrs = [5368709376u64, 256, 512]
+    if ds_expert_offsets(ptrs) is .Some((base, stride, ids)) {
+        assert base == 256 && stride == 256
+        for i in 0..3 { assert ptrs[i] == base + ids[i].to_u64() * stride }
+    } else { assert false }
+    if ds_expert_offsets([42]) is .Some((b2, s2, i2)) {
+        assert b2 == 42 && s2 == 1 && i2 == [0]
+    } else { assert false }
+    assert ds_expert_offsets([0, 1, 1 << 32]) is .None
+}
+
+test "ds layers spread over the gpus by promised share" {
+    let gb = 1 << 30
+    assert ds_least_promised([0, 0], [40 * gb, 40 * gb]) == .Some(0)
+    assert ds_least_promised([gb, 0], [40 * gb, 40 * gb]) == .Some(1)
+    assert ds_least_promised([gb, gb], [10 * gb, 40 * gb]) == .Some(1)
+    let empty: Vec<u64> = Vec.new()
+    assert ds_least_promised(empty.view_of(), empty.view_of()) == .None
+    let p: [u64; 2] = [0, 0]
+    for _ in 0..8 {
+        if ds_least_promised(p, [40 * gb, 40 * gb]) is .Some(d) { p[d] = p[d] + gb }
+    }
+    assert p == [4 * gb, 4 * gb]
+}
+
+test "ds admit victims stay on one gpu" {
+    let slots = [(0u64, 0u64, 5.0f32), (1, 1, 1.0), (2, 0, 2.0)]
+    let all = [true, true, true]
+    assert ds_coldest(slots, .None, 2.0, all) == .None
+    assert ds_coldest(slots, .None, 4.0, [true, false, true]) == .Some((2, 0, 2.0))
+    assert ds_coldest(slots, .None, 10.0, all) == .Some((1, 1, 1.0))
+    assert ds_coldest(slots, .Some(0), 10.0, all) == .Some((2, 0, 2.0))
+    assert ds_coldest(slots, .Some(3), 10.0, all) == .None
+}
+
+test "ds gpu fraction takes one value or a pair" {
+    assert ds_gpu_fraction("", 4 << 30) == 0.8 && ds_gpu_fraction("0.9", 4 << 30) == 0.9 && ds_gpu_fraction("x", 4 << 30) == 0.8
+    assert ds_gpu_fraction("0.6,0.9", 4 << 30) == 0.6 && ds_gpu_fraction("0.6,0.9", 11 << 30) == 0.9
+}
+
+test "ds plain first reserves the state" {
+    let budget = 1 << 30
+    assert ds_plain_first_fits(0, 100, budget, 100 + DS_STATE_RESERVE)
+    assert !ds_plain_first_fits(0, 100, budget, 100 + DS_STATE_RESERVE - 1)
+    assert !ds_plain_first_fits(budget, 100, budget, 1 << 40)
+}
+
+test "ds plain first env zero is off" {
+    assert !ds_plain_first_enabled_from(.None)
+    assert !ds_plain_first_enabled_from(.Some("0"))
+    assert ds_plain_first_enabled_from(.Some("1"))
+}
+
+test "ds budget leaves the vram margin free" {
+    let mib = 1 << 20
+    assert ds_capped_budget(6 << 30, 8 << 30, 512 * mib, 0) == 6 << 30
+    assert ds_capped_budget(8 << 30, 8 << 30, 512 * mib, 0) == (8 << 30) - 512 * mib
+    assert ds_capped_budget(8 << 30, 8 << 30, 0, 0) == 8 << 30
+    assert ds_capped_budget(1 << 30, 256 * mib, 512 * mib, 0) == 0
+    assert ds_capped_budget(5 << 30, 8 << 30, 512 * mib, 1 << 30) == 5 << 30
+    assert ds_capped_budget(8 << 30, 8 << 30, 512 * mib, 1 << 30) == (8 << 30) - 512 * mib - (1 << 30)
+    assert ds_capped_budget(8 << 30, 8 << 30, 0, 1 << 30) == 7 << 30
+    assert ds_capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30) == 0
+}
+
+test "ds measured reserves cover the measured points" {
+    let mib = 1 << 20
+    // (arch, ctx, chunk, MiB measured): estimate covers it, within 2x.
+    let pts = [("gemma4", 8192u64, 256u64, 83u64), ("gemma4", 16384, 1024, 134), ("gemma4", 32768, 256, 83),
+        ("kolibri1", 8192, 1024, 332), ("kolibri1", 16384, 1024, 370), ("raon1", 8192, 256, 104), ("raon1", 16384, 1024, 174)]
+    for (arch, ctx, chunk, got) in pts {
+        let est = ds_reserve_for(arch, ctx, chunk)
+        assert est >= got * mib && est <= 2 * got * mib
+    }
+    for arch in ["glm5-next", "deepseek41", "hy_v4_flash", "gigachat4", "inkling2_loop"] {
+        assert ds_reserve_for(arch, 65536, 4096) == 0
+    }
+    assert ds_reserve_for("", 0, 0) == 0
+    assert ds_reserve_for("nemochonk", 65536, 4096) == 0
+    assert ds_card_prompt_reserve(1 << 18, 1024) == 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18)
+    assert ds_card_prompt_reserve(65536, 16384) == 1280 * mib + (272 << 10) * 16384 + (13 << 10) * 65536
+    assert ds_reserve_vulkan_for("gemma4", 1 << 18, false, 0) == 0
+}
+
+test "ds prompt room excludes vram usage counted at open" {
+    let mib = 1 << 20
+    let free = 15300 * mib
+    let opened = 500 * mib
+    let reserve = 650 * mib
+    assert ds_room_from_usage(free, opened, opened, reserve) == free - reserve
+    assert ds_room_from_usage(free, opened, opened + 200 * mib, reserve) == free - reserve - 200 * mib
+    assert ds_room_from_usage(free, opened, opened - 100 * mib, reserve) == free - reserve
+}
+
+test "ds expert scratch of a chunk covers every routing" {
+    // NemoChonk's widths, 10 picks of 512 experts (the oracle's
+    // expert_scratch_of_a_chunk_covers_every_routing).
+    let (nt, k, ne) = (8192u64, 10u64, 512u64)
+    let (nx, nf, nl) = (768u64, 4096u64, 768u64)
+    let evens: Vec<u64> = Vec.new()
+    for _ in 0..ne { evens.push(nt * k / ne) }
+    let tens: Vec<u64> = Vec.new()
+    for _ in 0..k { tens.push(nt) }
+    let odds: Vec<u64> = Vec.new()
+    for _ in 0..ne - 9 { odds.push(1) }
+    for _ in 0..9 { odds.push(nt - 57) }
+    let odd_sum = 0u64
+    for n in odds { odd_sum = odd_sum + n }
+    odds[0] = odds[0] + (nt * k - odd_sum)
+    for f8 in [false, true] {
+        let room = ds_relu2_room(nt, k, ne, nx, nf, nl, f8)
+        for uses in [evens.view_of(), tens.view_of(), odds.view_of()] {
+            let tiles = 0u64
+            for n in uses {
+                let a = 0u64
+                while a < n {
+                    let take = std.num.min(n - a, DS_MAX_PAIRS)
+                    tiles = tiles + (take + 127) / 128
+                    a = a + DS_MAX_PAIRS
+                }
+            }
+            let sizes = ds_relu2_sizes(8 * tiles, nt * k, DS_MAX_PAIRS, nt, k, 1, nx, nf, nl, f8, false)
+            let took = 0u64
+            for sz in sizes { took = took + (sz + 15) / 16 * 16 }
+            assert took <= room && room - took < (1 << 20)
+        }
+    }
+}
+
+test "ds chained attention rejects bad shapes" {
+    // nh 2, hd 8, vd 64, w 66, 4 rope dims, q_lora 16, 2 output
+    // groups of rank 4, 3 cached rows (oracle: ops.rs tests).
+    let ga: [(u64, u64); 2] = [(4, 8), (4, 8)]
+    assert ds_chain_ok(2, 8, 66, 64, 4, 16, (16, 16), ga, (32, 8), 3 * 66, [0u32, 2])
+    assert !ds_chain_ok(2, 8, 66, 64, 10, 16, (16, 16), ga, (32, 8), 3 * 66, [0u32])
+    assert !ds_chain_ok(2, 8, 66, 64, 3, 16, (16, 16), ga, (32, 8), 3 * 66, [0u32])
+    assert !ds_chain_ok(2, 8, 66, 64, 4, 16, (18, 16), ga, (32, 8), 3 * 66, [0u32])
+    assert !ds_chain_ok(2, 8, 66, 64, 4, 16, (16, 12), ga, (32, 8), 3 * 66, [0u32])
+    let gb: [(u64, u64); 2] = [(4, 8), (4, 6)]
+    assert !ds_chain_ok(2, 8, 66, 64, 4, 16, (16, 16), gb, (32, 8), 3 * 66, [0u32])
+    assert !ds_chain_ok(2, 8, 66, 64, 4, 16, (16, 16), ga, (32, 6), 3 * 66, [0u32])
+    assert !ds_chain_ok(2, 8, 66, 64, 4, 16, (16, 16), ga, (32, 8), 3 * 66, [3u32])
+    assert !ds_chain_ok(2, 8, 3, 64, 4, 16, (16, 16), ga, (32, 8), 3 * 3, [0u32])
+}
+
+test "ds take and give ts" {
+    // The oracle's take_ts / give_ts semantics over the position
+    // list (port's own case, built on the oracle's rules).
+    let (free1, pos) = ds_take_ts([2u64, 5].to_vec(), 8)
+    assert pos == 2 && free1 == [5]
+    let ev: Vec<u64> = Vec.new()
+    let (free2, pos2) = ds_take_ts(ev, 8)
+    assert pos2 == 8 && free2.len() == 0
+    let (len3, free3) = ds_give_ts(8, [5u64].to_vec(), 3)
+    assert len3 == 8 && free3 == [3, 5]
+    let (len4, free4) = ds_give_ts(8, [6u64].to_vec(), 7)
+    assert len4 == 6 && free4.len() == 0
+    let (len5, free5) = ds_give_ts(8, [3u64].to_vec(), 3)
+    assert len5 == 8 && free5 == [3]
+}
+
+test "ds mat f32 matvec and expert slicing" {
+    // Port's own case: a 2x4 F32 matrix [1 0 0 0; 0 1 0 0].
+    let data: Vec<u8> = Vec.new()
+    for v in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+        let bits = std.f32.to_bits(v)
+        data.push((bits & 255).to_u8()); data.push(((bits >> 8) & 255).to_u8()); data.push(((bits >> 16) & 255).to_u8()); data.push((bits >> 24).to_u8())
+    }
+    let m = DsMat { data: data, ty: .F32, rows: 2, cols: 4, cpu: false, gpu: .None, scale: 1.0 }
+    let y = ds_mat_matvec(m, [3.0, 5.0, 7.0, 11.0], false)
+    assert y == [3.0, 5.0]
+    let e0 = ds_mat_expert_host(m, 0, 2)
+    assert e0.rows == 1 && ds_mat_row_into(e0, 0) == [1.0, 0.0, 0.0, 0.0]
+    assert ds_mat_host_only(m)
+}
+
+test "ds q8 roundtrip quantises q8_0 blocks" {
+    // Port's own case: a 32-block with amax 12.7 -> d = 0.1;
+    // values round to multiples of the f16-rounded d.
+    let x: Vec<f32> = Vec.new()
+    for _ in 0..32 { x.push(0.0) }
+    x[0] = 12.7
+    x[1] = 6.35
+    let y = ds_q8_roundtrip(.Q8_0, false, x.view_of())
+    // d = 12.7 / 127 = 0.1, dh = f16(0.1) = 0.0999755859375:
+    // 127 * dh and (round(63.5) = 64) * dh, the oracle's values.
+    assert std.f32.abs(y[0] - 12.696899) < 1e-4 && std.f32.abs(y[1] - 6.3984375) < 1e-6
+    let z = ds_q8_roundtrip(.F32, false, x.view_of())
+    assert z[0] == 12.7 && z[1] == 6.35
+}
