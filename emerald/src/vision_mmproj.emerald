@@ -1,0 +1,559 @@
+// EmeraldStrata — emerald/src/vision_mmproj.emerald
+//
+// Port of src/vision/mmproj.rs (297 LOC): CLIP/mmproj GGUF
+// loading — the projector kind tables, ClipConfig::from_gguf
+// over a supplied Gguf (the gguf port's parsed value), the
+// ClipModel::of validation, the tensor view arithmetic, and
+// the sibling-search decisions. Ported pure, over supplied
+// data:
+//
+//   - ProjectorKind::from_name (clip_kind_from_name), the
+//     FfnKind / MergeKind tables inside from_gguf,
+//   - ClipConfig::from_gguf in full (clip_config_from_gguf):
+//     every key read, default, kind match and closing
+//     validation in the oracle's order, with the oracle's
+//     error strings; the STRATA_IMAGE_MIN_TOKENS /
+//     STRATA_IMAGE_MAX_TOKENS env values arrive as supplied
+//     strings and are parsed here with the oracle's rules
+//     (trim, usize parse, > 0),
+//   - arr3_f32 (clip_arr3_f32), merge_align
+//     (clip_merge_align), meta_strs (clip_meta_strs),
+//     is_mmproj (clip_is_mmproj) over a supplied path text,
+//     has_embedded_vision (clip_has_embedded_vision),
+//     validate_projection (clip_validate_projection),
+//   - ClipModel::of's checks over a supplied Gguf and path
+//     text (clip_model_of), and tensor / tensor_as as
+//     clip_tensor over the gguf port's bytes and the weights
+//     port's Tensor; to_f32 as clip_to_f32,
+//   - find_sibling's decision (clip_find_sibling) over
+//     supplied directory entry names and per-file open
+//     outcomes, and mmproj_files' filter + sort over
+//     supplied names (clip_mmproj_files).
+//
+// NOT PORTED, declared: ClipModel::open and Gguf::head (file
+// IO), find_sibling's directory walks and per-file opens
+// (their outcomes are supplied), embedded's file head read.
+// Declared differences: image_mean / image_std are Vec<f32>
+// of length 3 (the oracle's [f32; 3]); a missing-key failure
+// carries the gguf port's "missing GGUF key {key}" text, as
+// the oracle's Gguf::get context does.
+
+namespace emeraldstrata
+
+pub enum ClipError {
+    Msg { msg: str },
+}
+
+/// The projector graph named by `clip.projector_type`.
+@derive(Copy, Eq, Show)
+pub enum ProjectorKind {
+    Qwen3Vl,
+    Gemma4V,
+    Gemma4Uv,
+    Glm4V,
+    Inkling2V,
+    DeepSeek41V,
+    MuseGlimmer,
+}
+
+/// Activation of the vision FFN (`clip.use_gelu` /
+/// `clip.use_silu`, default quick GELU).
+@derive(Copy, Eq, Show)
+pub enum ClipFfnKind {
+    Gelu,
+    GeluErf,
+    GeluQuick,
+    Silu,
+}
+
+/// How patches become image tokens.
+@derive(Copy, Eq, Show)
+pub enum MergeKind {
+    SpatialReorder,
+    AvgPool,
+    PatchConv,
+    Unfold,
+    None,
+}
+
+@derive(Show)
+pub struct ClipConfig {
+    pub kind: ProjectorKind,
+    pub ffn: ClipFfnKind,
+    pub norm_rms: bool,
+    pub merge: MergeKind,
+    pub rope_theta: f32,
+    pub arch: str,
+    pub projector_type: str,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub d_head: u64,
+    pub n_layer: u64,
+    pub n_ff: u64,
+    pub image_size: u64,
+    pub patch_size: u64,
+    pub n_merge: u64,
+    pub eps: f32,
+    pub projection_dim: u64,
+    // Length 3 each (the oracle's [f32; 3]).
+    pub image_mean: Vec<f32>,
+    pub image_std: Vec<f32>,
+    pub use_gelu: bool,
+    pub image_min_pixels: u64,
+    pub image_max_pixels: u64,
+    pub deepstack: Vec<bool>,
+}
+
+pub fn clip_kind_from_name(s: str) -> Option<ProjectorKind> {
+    if s == "qwen3vl_merger" { return .Some(.Qwen3Vl) }
+    if s == "gemma4v" { return .Some(.Gemma4V) }
+    if s == "gemma4uv" { return .Some(.Gemma4Uv) }
+    if s == "glm4v" { return .Some(.Glm4V) }
+    if s == "inkling2v" { return .Some(.Inkling2V) }
+    if s == "deepseek41v" { return .Some(.DeepSeek41V) }
+    if s == "muse-glimmer-1.5" || s == "muse-glimmer" { return .Some(.MuseGlimmer) }
+    .None
+}
+
+// The oracle's Gguf::get: a missing key fails with this text.
+priv fn clip_get(g: Gguf, key: str) -> Value fails { ClipError } {
+    if g.meta.lookup(key.clone()) is .Some(v) { return v }
+    fail .Msg { msg: "missing GGUF key ${key}" }
+}
+
+priv fn clip_get_opt(g: Gguf, key: str) -> Option<Value> {
+    g.meta.lookup(key)
+}
+
+priv fn clip_req_u(g: Gguf, key: str) -> u64 fails { ClipError } {
+    let v = clip_get(g, key.clone())?
+    if Value.as_u64(v) is .Some(n) { return n }
+    fail .Msg { msg: "${key} is not an integer" }
+}
+
+priv fn clip_opt_u(g: Gguf, key: str) -> Option<u64> {
+    if clip_get_opt(g, key) is .Some(v) { return Value.as_u64(v) }
+    .None
+}
+
+priv fn clip_opt_bool(g: Gguf, key: str) -> bool {
+    if clip_get_opt(g, key) is .Some(v) {
+        if v is .Bool(b) { return b }
+        if Value.as_u64(v) is .Some(n) { return n != 0 }
+        return false
+    }
+    false
+}
+
+// Rust's `str::parse::<usize>` over a trimmed env value: an
+// optional leading '+', then ASCII digits, no overflow.
+priv fn clip_env_tokens(v: Option<str>) -> Option<u64> {
+    if v is .None { return .None }
+    let s: str = v ?? ""
+    let t = s.trim()
+    let b = std.bytes.of_str(t.clone())
+    let n: u64 = 0
+    let digits: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if i == 0 && c == 43 { continue }
+        if c < 48 || c > 57 { return .None }
+        digits = digits + 1
+        let d = (c - 48).to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    if digits == 0 { return .None }
+    if n == 0 { return .None }
+    .Some(n)
+}
+
+pub fn clip_arr3_f32(g: Gguf, key: str) -> Vec<f32> fails { ClipError } {
+    let v = clip_get(g, key.clone())?
+    if Value.as_arr(v) is .Some(a) {
+        if a.len() < 3 { fail .Msg { msg: "${key} has ${a.len()} entries" } }
+        let out: Vec<f32> = Vec.new()
+        for i in 0..3 {
+            if Value.as_f32(a[i]) is .Some(x) { out.push(x) } else {
+                fail .Msg { msg: "${key} has a non-number" }
+            }
+        }
+        return out
+    }
+    fail .Msg { msg: "${key} is not an array" }
+}
+
+/// ClipConfig::from_gguf, in full. `env_min` / `env_max` are
+/// the STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS env
+/// values, supplied.
+pub fn clip_config_from_gguf(g: Gguf, env_min: Option<str>, env_max: Option<str>) -> ClipConfig fails { ClipError } {
+    let arch_v = clip_get(g, "general.architecture")?
+    let arch = Value.as_str(arch_v) ?? ""
+    let projector_type = if clip_get_opt(g, "clip.projector_type") is .Some(v) { Value.as_str(v) ?? "" }
+        else if clip_get_opt(g, "clip.vision.projector_type") is .Some(v) { Value.as_str(v) ?? "" }
+        else { "".clone() }
+    let kind = if clip_kind_from_name(projector_type.clone()) is .Some(k) { k } else {
+        fail .Msg { msg: "projector type '${projector_type}' is not implemented" }
+    }
+    let n_embd = clip_req_u(g, "clip.vision.embedding_length")?
+    let n_head = clip_req_u(g, "clip.vision.attention.head_count")?
+    let n_head_kv = clip_opt_u(g, "clip.vision.attention.head_count_kv") ?? n_head
+    let n_layer = clip_req_u(g, "clip.vision.block_count")?
+    let n_ff = clip_req_u(g, "clip.vision.feed_forward_length")?
+    let image_size = clip_req_u(g, "clip.vision.image_size")?
+    let patch_size = clip_req_u(g, "clip.vision.patch_size")?
+    let n_merge = if kind == .Qwen3Vl || kind == .Glm4V || kind == .Inkling2V || kind == .MuseGlimmer {
+        clip_opt_u(g, "clip.vision.spatial_merge_size") ?? 2
+    } else {
+        clip_opt_u(g, "clip.vision.projector.scale_factor") ?? 3
+    }
+    let patch_size = if kind == .Gemma4Uv { patch_size * n_merge } else { patch_size }
+    let n_merge = if kind == .Gemma4Uv { 1 } else { n_merge }
+    let projection_dim = clip_req_u(g, "clip.vision.projection_dim")?
+    let eps_v = clip_get(g, "clip.vision.attention.layer_norm_epsilon")?
+    let eps = if Value.as_f32(eps_v) is .Some(x) { x } else {
+        fail .Msg { msg: "clip.vision.attention.layer_norm_epsilon" }
+    }
+    let image_mean = clip_arr3_f32(g, "clip.vision.image_mean")?
+    let image_std = clip_arr3_f32(g, "clip.vision.image_std")?
+    let use_gelu = clip_opt_bool(g, "clip.use_gelu")
+    let use_silu = clip_opt_bool(g, "clip.use_silu")
+    let ffn = if kind == .Inkling2V || kind == .MuseGlimmer { ClipFfnKind.GeluErf }
+        else if use_gelu { ClipFfnKind.Gelu }
+        else if use_silu { ClipFfnKind.Silu }
+        else { ClipFfnKind.GeluQuick }
+    let (norm_rms, merge, rope_theta): (bool, MergeKind, f32) = if kind == .Qwen3Vl || kind == .Inkling2V { (false, MergeKind.SpatialReorder, 10000.0) }
+        else if kind == .Gemma4V { (true, MergeKind.AvgPool, 100.0) }
+        else if kind == .Gemma4Uv { (true, MergeKind.None, 100.0) }
+        else if kind == .Glm4V { (true, MergeKind.PatchConv, 10000.0) }
+        else if kind == .DeepSeek41V { (true, MergeKind.Unfold, 10000.0) }
+        else { (false, MergeKind.None, 10000.0) }
+    let patch_area = patch_size * patch_size * n_merge * n_merge
+    let (min_tok, max_tok) = if kind == .Gemma4V || kind == .Gemma4Uv { (40u64, 280u64) }
+        else if kind == .Inkling2V { (1u64, 4096u64) }
+        else if kind == .DeepSeek41V { (1u64, 1024u64) }
+        else if kind == .MuseGlimmer { (1u64, 1024u64) }
+        else { (8u64, 4096u64) }
+    let image_min_pixels = if clip_env_tokens(env_min) is .Some(t) { t * patch_area }
+        else { clip_opt_u(g, "clip.vision.image_min_pixels") ?? (min_tok * patch_area) }
+    let image_max_pixels = if clip_env_tokens(env_max) is .Some(t) {
+        let v = t * patch_area
+        if v > image_min_pixels { v } else { image_min_pixels }
+    } else { clip_opt_u(g, "clip.vision.image_max_pixels") ?? (max_tok * patch_area) }
+    let deepstack: Vec<bool> = Vec.new()
+    if clip_get_opt(g, "clip.vision.is_deepstack_layers") is .Some(dv) {
+        if Value.as_arr(dv) is .Some(a) {
+            for x in a { deepstack.push(x is .Bool(true)) }
+        } else {
+            fail .Msg { msg: "clip.vision.is_deepstack_layers" }
+        }
+    }
+    let d_head = if n_head > 0 { n_embd / n_head } else { 0 }
+    if n_head != 0 && n_embd % n_head != 0 {
+        fail .Msg { msg: "clip: embedding_length ${n_embd} is not divisible by head_count ${n_head}" }
+    }
+    ClipConfig {
+        kind: kind, ffn: ffn, norm_rms: norm_rms, merge: merge, rope_theta: rope_theta,
+        arch: arch, projector_type: projector_type, n_embd: n_embd, n_head: n_head,
+        n_head_kv: n_head_kv, d_head: d_head, n_layer: n_layer, n_ff: n_ff,
+        image_size: image_size, patch_size: patch_size, n_merge: n_merge, eps: eps,
+        projection_dim: projection_dim, image_mean: image_mean, image_std: image_std,
+        use_gelu: use_gelu, image_min_pixels: image_min_pixels,
+        image_max_pixels: image_max_pixels, deepstack: deepstack,
+    }
+}
+
+/// Pixels per side of the 2x2 spatial merge, i.e. the
+/// resize alignment.
+pub fn clip_merge_align(c: ClipConfig) -> u64 { c.patch_size * c.n_merge }
+
+/// ClipModel::of's validation over a supplied Gguf and path
+/// text (the open itself is file IO, declared).
+pub fn clip_model_of(g: Gguf, path: str, env_min: Option<str>, env_max: Option<str>) -> ClipConfig fails { ClipError } {
+    if !clip_has_embedded_vision(g) {
+        let arch = if g.meta.lookup("general.architecture") is .Some(v) { Value.as_str(v) ?? "" } else { "".clone() }
+        if arch != "clip" {
+            fail .Msg { msg: "${path}: not a CLIP projector (architecture ${arch})" }
+        }
+        let ty: Option<str> = if g.meta.lookup("general.type") is .Some(v) { Value.as_str(v) } else { .None }
+        if ty is .None || (ty ?? "") != "mmproj" {
+            fail .Msg { msg: "${path}: general.type is not mmproj" }
+        }
+    }
+    clip_config_from_gguf(g, env_min, env_max)?
+}
+
+/// A text model GGUF that also carries a vision tower:
+/// `clip.vision.*` metadata under a non-clip architecture.
+pub fn clip_has_embedded_vision(g: Gguf) -> bool {
+    let arch_ok = if g.meta.lookup("general.architecture") is .Some(v) {
+        if Value.as_str(v) is .Some(a) { a != "clip" } else { false }
+    } else { false }
+    arch_ok && g.meta.contains("clip.vision.embedding_length")
+}
+
+/// The tensor view of ClipModel::tensor_as: the weights
+/// port's Tensor over the gguf port's bytes.
+pub fn clip_tensor(g: Gguf, name: str, cols_override: Option<u64>) -> Tensor fails { ClipError } {
+    if g.tensors.lookup(name.clone()) is .Some(t) {
+        let ty = try { ggml_from_u32(t.ty.to_u64())? } catch { _ => fail .Msg { msg: "tensor ${name}" } }
+        let cols = cols_override ?? t.dims[0]
+        let total: u64 = 1
+        for d in t.dims { total = total * d }
+        if cols == 0 || total % cols != 0 {
+            fail .Msg { msg: "tensor ${name}: ${total} elements not divisible by cols ${cols}" }
+        }
+        let data = try { gguf_bytes(g, t)? } catch { _ => fail .Msg { msg: "tensor ${name}: bytes unavailable" } }
+        return Tensor { ty: ty, cols: cols, rows: total / cols, data: data, scale: 1.0 }
+    }
+    fail .Msg { msg: "missing tensor ${name}" }
+}
+
+/// F32 view of a tensor, copied out of the file's bytes
+/// (ClipModel::to_f32, through the weights port's rows).
+pub fn clip_to_f32(g: Gguf, name: str) -> Vec<f32> fails { ClipError } {
+    let t = clip_tensor(g, name, .None)?
+    let out: Vec<f32> = Vec.new()
+    for r in 0..t.rows {
+        let row = tensor_row(t, r)
+        for x in row { out.push(x) }
+    }
+    out
+}
+
+pub fn clip_meta_u64(g: Gguf, key: str) -> Option<u64> {
+    if g.meta.lookup(key) is .Some(v) { return Value.as_u64(v) }
+    .None
+}
+
+/// Read a GGUF metadata array of strings.
+pub fn clip_meta_strs(g: Gguf, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if g.meta.lookup(key) is .Some(v) {
+        if Value.as_arr(v) is .Some(a) {
+            for x in a { if Value.as_str(x) is .Some(s) { out.push(s) } }
+        }
+    }
+    out
+}
+
+/// `true` when the file looks like an mmproj sidecar
+/// rather than a text model (over the path's file name).
+pub fn clip_is_mmproj(path: str) -> bool {
+    let name = clip_file_name(path)
+    name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-")
+}
+
+priv fn clip_file_name(path: str) -> str {
+    let b = std.bytes.of_str(path.clone())
+    let at: u64 = 0
+    for i in 0..b.len() { if b[i] == 47 { at = i + 1 } }
+    if at == 0 { return path.clone() }
+    std.text.from_utf8_lossy(b[at..b.len()])
+}
+
+/// The `mmproj*.gguf` entries among supplied directory
+/// entry names, by name (mmproj_files' filter and sort;
+/// the walk itself is filesystem IO, declared).
+pub fn clip_mmproj_files(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for n in names {
+        if clip_has_gguf_ext(n.clone()) && clip_is_mmproj(n.clone()) { out.push(n.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn clip_has_gguf_ext(name: str) -> bool {
+    let b = std.bytes.of_str(name.clone())
+    let dot: i64 = -1
+    for i in 0..b.len() { if b[i] == 46 { dot = i.to_i64() } }
+    if dot <= 0 { return false }
+    let want = std.bytes.of_str("gguf")
+    if b.len() - (dot.to_u64() + 1) != 4 { return false }
+    for j in 0..4 {
+        let c = b[dot.to_u64() + 1 + j]
+        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lc != want[j] { return false }
+    }
+    true
+}
+
+/// One candidate file of find_sibling: its name, and the
+/// projection_dim of the config it opens as (absent when
+/// it does not open as a known projector).
+pub struct ClipCandidate {
+    pub name: str,
+    pub opens: Option<u64>,
+}
+
+/// find_sibling's decision over supplied candidates (the
+/// directory walks and opens are declared): the first
+/// sibling that opens; else the parent folder's only
+/// opener whose width matches the model's, when the model
+/// states one.
+pub fn clip_find_sibling(siblings: Vec<ClipCandidate>, parent: Vec<ClipCandidate>, model_n_embd: Option<u64>) -> Option<str> {
+    for c in siblings { if c.opens is .Some(_) { return .Some(c.name.clone()) } }
+    if parent.is_empty() { return .None }
+    let found: Vec<str> = Vec.new()
+    for c in parent {
+        if c.opens is .Some(pd) {
+            if model_n_embd is .None || (model_n_embd ?? 0) == pd { found.push(c.name.clone()) }
+        }
+    }
+    if found.len() == 1 { return .Some(found[0].clone()) }
+    .None
+}
+
+/// Validate that the projector's output width matches the
+/// text model's embedding width.
+pub fn clip_validate_projection(c: ClipConfig, text_n_embd: u64) -> () fails { ClipError } {
+    if c.projection_dim != text_n_embd {
+        fail .Msg { msg: "projector ${c.projector_type} produces ${c.projection_dim} features but the text model expects ${text_n_embd}" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the port's own cases for the derivation rules (the
+// oracle module has no Rust tests of its own; from_gguf is
+// exercised upstream only through full model loads).
+// ---------------------------------------------------------------------------
+
+priv fn clip_test_gguf(move kind_name: str) -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert("general.architecture", .Str("clip"))
+    meta.insert("general.type", .Str("mmproj"))
+    meta.insert("clip.projector_type", .Str(kind_name))
+    meta.insert("clip.vision.embedding_length", .U64(64))
+    meta.insert("clip.vision.attention.head_count", .U64(4))
+    meta.insert("clip.vision.block_count", .U64(2))
+    meta.insert("clip.vision.feed_forward_length", .U64(128))
+    meta.insert("clip.vision.image_size", .U64(224))
+    meta.insert("clip.vision.patch_size", .U64(14))
+    meta.insert("clip.vision.projection_dim", .U64(32))
+    meta.insert("clip.vision.attention.layer_norm_epsilon", .F32(1e-5))
+    let mean: Vec<Value> = Vec.new()
+    mean.push(.F32(0.5))
+    mean.push(.F32(0.5))
+    mean.push(.F32(0.5))
+    meta.insert("clip.vision.image_mean", .Arr(mean))
+    let std: Vec<Value> = Vec.new()
+    std.push(.F32(0.25))
+    std.push(.F32(0.25))
+    std.push(.F32(0.25))
+    meta.insert("clip.vision.image_std", .Arr(std))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+test "clip config qwen3vl defaults derive from the kind table" {
+    let c = clip_config_from_gguf(clip_test_gguf("qwen3vl_merger"), .None, .None)?
+    assert c.kind == .Qwen3Vl
+    assert c.n_merge == 2
+    assert c.d_head == 16
+    assert c.n_head_kv == 4
+    assert c.ffn == .GeluQuick
+    assert c.norm_rms == false
+    assert c.merge == .SpatialReorder
+    assert c.rope_theta == 10000.0
+    // patch_area = (14*2)^2 = 784; defaults 8..4096 tokens.
+    assert c.image_min_pixels == 8 * 784
+    assert c.image_max_pixels == 4096 * 784
+    assert clip_merge_align(c) == 28
+    assert c.deepstack.is_empty()
+}
+
+test "clip config gemma4uv folds the merge into the patch" {
+    let g = clip_test_gguf("gemma4uv")
+    g.meta.insert("clip.vision.projector.scale_factor", .U64(3))
+    let c = clip_config_from_gguf(g, .None, .None)?
+    assert c.patch_size == 42
+    assert c.n_merge == 1
+    assert c.merge == .None
+    assert c.rope_theta == 100.0
+    // min/max tokens 40..280 over patch_area 42^2.
+    assert c.image_min_pixels == 40 * 1764
+    assert c.image_max_pixels == 280 * 1764
+}
+
+test "clip config env tokens override the file limits" {
+    let c = clip_config_from_gguf(clip_test_gguf("qwen3vl_merger"), .Some(" 10 "), .Some("5"))?
+    assert c.image_min_pixels == 10 * 784
+    // The max is raised to at least the min.
+    assert c.image_max_pixels == 10 * 784
+    let c2 = clip_config_from_gguf(clip_test_gguf("qwen3vl_merger"), .Some("0"), .Some("junk"))?
+    assert c2.image_min_pixels == 8 * 784
+    assert c2.image_max_pixels == 4096 * 784
+}
+
+test "clip config rejects an unknown projector and a bad head split" {
+    let bad = try { clip_config_from_gguf(clip_test_gguf("pixtral"), .None, .None)?; false } catch { _ => true }
+    assert bad
+    let g = clip_test_gguf("qwen3vl_merger")
+    g.meta.insert("clip.vision.embedding_length", .U64(63))
+    let bad2 = try { clip_config_from_gguf(g, .None, .None)?; false } catch { _ => true }
+    assert bad2
+    let g2 = clip_test_gguf("qwen3vl_merger")
+    g2.meta.remove("clip.vision.block_count")
+    let bad3 = try { clip_config_from_gguf(g2, .None, .None)?; false } catch { _ => true }
+    assert bad3
+}
+
+test "clip model of checks the file identity unless vision is embedded" {
+    let c = clip_model_of(clip_test_gguf("glm4v"), "/m/mmproj.gguf", .None, .None)?
+    assert c.kind == .Glm4V
+    let g = clip_test_gguf("glm4v")
+    g.meta.insert("general.type", .Str("model"))
+    let bad = try { clip_model_of(g, "/m/x.gguf", .None, .None)?; false } catch { _ => true }
+    assert bad
+    // An embedded tower: non-clip arch with clip.vision keys passes.
+    let g2 = clip_test_gguf("glm4v")
+    g2.meta.insert("general.architecture", .Str("qwen3vl"))
+    g2.meta.remove("general.type")
+    let c2 = clip_model_of(g2, "/m/model.gguf", .None, .None)?
+    assert c2.arch == "qwen3vl"
+    assert clip_has_embedded_vision(g2)
+}
+
+test "clip names, meta strings and projection validation" {
+    assert clip_is_mmproj("/models/mmproj.gguf")
+    assert clip_is_mmproj("/models/model-mmproj-f16.gguf")
+    assert !clip_is_mmproj("/models/model.gguf")
+    assert clip_kind_from_name("muse-glimmer") is .Some(.MuseGlimmer)
+    assert clip_kind_from_name("muse-glimmer-1.5") is .Some(.MuseGlimmer)
+    assert clip_kind_from_name("pixtral") is .None
+    let g = clip_test_gguf("qwen3vl_merger")
+    let tags: Vec<Value> = Vec.new()
+    tags.push(.Str("a"))
+    tags.push(.U64(3))
+    tags.push(.Str("b"))
+    g.meta.insert("some.tags", .Arr(tags))
+    let strs = clip_meta_strs(g, "some.tags")
+    assert strs.len() == 2 && strs[0] == "a" && strs[1] == "b"
+    let c = clip_config_from_gguf(g, .None, .None)?
+    clip_validate_projection(c, 32)?
+    let bad = try { clip_validate_projection(c, 16)?; false } catch { _ => true }
+    assert bad
+}
+
+test "clip mmproj files filter and sibling decision" {
+    let names: Vec<str> = Vec.new()
+    names.push("b.gguf")
+    names.push("mmproj-b.gguf")
+    names.push("model.gguf")
+    names.push("mmproj-a.GGUF")
+    names.push("notes.txt")
+    let files = clip_mmproj_files(names)
+    assert files.len() == 2 && files[0] == "mmproj-a.GGUF" && files[1] == "mmproj-b.gguf"
+    let sib: Vec<ClipCandidate> = Vec.new()
+    sib.push(ClipCandidate { name: "mmproj-a.gguf", opens: .None })
+    sib.push(ClipCandidate { name: "mmproj-b.gguf", opens: .Some(32) })
+    assert clip_find_sibling(sib, Vec.new(), .None) == .Some("mmproj-b.gguf")
+    let par: Vec<ClipCandidate> = Vec.new()
+    par.push(ClipCandidate { name: "mmproj-a.gguf", opens: .Some(16) })
+    par.push(ClipCandidate { name: "mmproj-b.gguf", opens: .Some(32) })
+    assert clip_find_sibling(Vec.new(), par, .Some(32)) == .Some("mmproj-b.gguf")
+    assert clip_find_sibling(Vec.new(), par, .None) is .None
+    assert clip_find_sibling(Vec.new(), Vec.new(), .None) is .None
+}
