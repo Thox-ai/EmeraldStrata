@@ -2,6 +2,16 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-30: release 0.1.0 (Tommy Xaypanya)
+
+**Release it as a CPU-only preview.** Tommy Xaypanya gave the go-ahead. Version 0.1.0 promises the seven architectures that run on the CPU with output equal to the Rust engine's, and nothing else. It is marked as a pre-release.
+
+Choices made in carrying it out (Odette Lark):
+
+- **Archives for Linux x86-64 and Apple silicon.** Those are the two platforms that were tested.
+- **The Mac build is not notarized.** The notes say so and give the `curl` route. Notarizing it is in the queue.
+- **Version numbers start at 0.1.0** although the fork carries upstream's `v1.x` tags. Continuing from 1.9.1 would claim the original's features.
+
 ## 2026-12-30: first runnable engine (Odette Lark)
 
 **Run the oracle's reference path first.** It is the slowest path, but its results are defined to the bit, so every later kernel can be checked against it. Alternative: port the fast integer kernels first. Rejected because an error there could not be told from rounding.
@@ -16,7 +26,7 @@ Newest first. Each entry says what was decided, by whom, and why.
 
 **Correct an earlier premise.** The specification and several file headers say Blood 0.0.26 lacks file access, memory mapping, environment access, threads and C calls. It has all of them (`std.sys.Fs`, `std.os.mmap_ro_fd`, `std.sys.Env`, `std.tasks`, `extern`). Work described there as impossible is work not done yet.
 
-**No release.** The engine runs, but covers a minority of the original. A release needs a decision on what version 0.1.0 promises.
+**No release yet.** The engine runs, but covers a minority of the original. A release needs a decision on what version 0.1.0 promises. (Decided later that day, above.)
 
 ## 2026-12-30: Rust tree retired from `main` (Sadie Weaving)
 

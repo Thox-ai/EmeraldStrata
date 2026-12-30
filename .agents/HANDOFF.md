@@ -20,7 +20,8 @@ Policy: THOX-REPO-001 v1.0
 | `docs/DEVELOPMENT.md` | Setup, conventions, how to add an architecture |
 | `docs/VALIDATION.md` | Evidence and limits |
 
-- Test command: `tools/gate.sh`. Build command: `tools/gate.sh build`. Both work on a renamed copy
+- Test command: `tools/gate.sh`. Build command: `tools/gate.sh build`. Release archive: `tools/package.sh`, run once on Linux x86-64 and once on Apple silicon. All work on a renamed copy
+- For a new version, change `emerald/package.emerald`, `CLI_VERSION` and `CLI_USAGE` in `cli.emerald`, the README badge and quick start, and `docs/QUICKSTART.md`
 - After any engine change, run `tools/parity.py` too
 
 ### Open contradictions, not resolved here
@@ -35,7 +36,7 @@ Policy: THOX-REPO-001 v1.0
 |---|---|
 | Description, topics, README, badges, previews, guides, NOTICE | present |
 | LICENSE | present as `LICENSE.md`; upstream's license is required, so there is no THOX license text |
-| Release | missing: needs a ruling on what 0.1.0 promises |
+| Release | present: v0.1.0, a CPU-only preview (notes in `docs/releases/v0.1.0.md`) |
 
 ---
 

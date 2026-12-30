@@ -15,4 +15,6 @@ What is left, in order. Each item is done when its check passes. Line counts are
 | 9 | Vision input | Same embeddings as the oracle |
 | 10 | One GPU backend end to end: Vulkan or CUDA through `extern`, then `gpu_model.rs` and its parts (18,077 lines not started) | Same logits as the oracle on a named card |
 
+Packaging, at any time: sign and notarize the Mac build, so that a copy saved by a browser opens.
+
 Items 1 to 6 need no special hardware. Item 10 needs a machine with a supported GPU, and it is most of the untouched code.

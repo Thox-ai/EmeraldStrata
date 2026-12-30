@@ -35,6 +35,7 @@ Install Blood as in the [quick start](QUICKSTART.md), then:
 ```sh
 tools/gate.sh                  # check, then all tests
 tools/gate.sh build ./emeraldstrata
+tools/package.sh               # a release archive for this machine, in dist/
 ```
 
 Source files end in `.emerald`, but the compiler reads `.blood`. `gate.sh` renames them in a temporary copy, so do not run `blood` in this folder. To use another compiler command, set `BLOOD`.
