@@ -1,6 +1,6 @@
 # Agent Handoff — EmeraldStrata
 
-Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 22 rewrite lane.
+Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 23 rewrite lane.
 
 ## Status
 
@@ -202,6 +202,14 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 22 rewrite lane.
   - Parity: Rust oracle on the Mac clone — `cargo test --release kolibri::` 7 passed / 0 failed (chat 1/1 ported; forward 6 — 4 ported verbatim, the 2 GPU-matching tests Rust-side); `cargo test --release cascade::` 2 passed / 0 failed (mod 2/2 ported verbatim; chat has no oracle tests). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
   - Coverage: 35/138 fully ported, 61 core-ported, 41 untouched, main CLI surface only. The Phase 5 family inventory is CLOSED — every model family is ported at the pure/host boundary. Next: the Phase 6 non-family remainder, serve.rs first.
 
+- Phase 23 (2026-12-29, this pass): Phase 6 (server, chat, CLI bodies) opened with `serve.rs`; `chat.rs` deliberately left untouched (serve alone is phase-sized; the Phase 22 no-rushed-tail rule).
+  - `serve.emerald` NEW: `src/serve.rs` PURE SURFACE (3,774 Emerald LOC vs 2,184 oracle LOC, 36 tests). The request reader over caller-supplied bytes with the oracle's take() windows as budgets (64 KiB head, 1 KiB per chunk line, 64 KiB of trailers; a chunk-end line cut off by EOF is tolerated as in the oracle; the BOM is stripped for JSON bodies), ChatRequest construction in full (both max-token readers evaluated, as the oracle's Option::or evaluates its argument; the int/num validation closures with exact error strings; reasoning_effort normalization; grammar::parse_bias transcribed — Grammar::parse and the response_format derivation are NOT PORTED, declared, the grammar carried as source text), default_effort/drop_sampling/drop_sampling_of, host_ok, plain_file_name, the CORS builders (cors_lines_for), error/SSE/response texts, Keys::parse/who (the DefaultHasher per-key id is NOT PORTED, declared: user keys get id 0), Hold counting, draft_kind/draft_delta/format_drafts_suffix, timings and Done::timings, SlotSnapshot begin/advance, the Stats live-field transitions with the serde JSON shape and the Prometheus text, Usage totals with the printed table and the Hinnant date (Usage::load/add file persistence NOT PORTED, declared), models()/hf_choices over (name, bytes) pairs, messages_body (the Anthropic Messages translation), and local copies of chat::Msg/Call/tool_def transcribed from src/chat.rs (the canonical chat.emerald port is the next phase; the family ports' local copies are not refactored). NOT PORTED (declared in the file header with exact stopping points): the connection runtime (socket reads, drain_before_close, Deadline, gone, the alive family, Queued, send's write), model dispatch and streaming IO, call_id's process statics, cors_lines' OnceLock lookup and the cors connection map, warm_up/try_warm_up, PAGE and the KATEX byte contents (the path/content-type table is ported as data), system(), the list_models filesystem walk and loads, the gpu_dead family.
+  - Tests: 21 of the oracle's 26 serve tests ported (usage_tests 3 of 4, messages_tests 7 of 7 — the response_format case of server_default_effort_respects_request_thinking_switch and the Template::Xml render assertions of the two tool_result tests stay Rust-side, declared in the test comments — stats_tests 7 of 7, phase_request_tests 1 of 1, error_reply_tests 1 of 1, call_id_tests 1 of 2, hf_choices 1 of 1) + 15 port tests for the reader, host, keys, drafts, timings, models and slots surfaces. Stays Rust-side: usage_from_two_servers (process spawning), progress_tests (TCP and threads; its one chat_request assertion is ported), call_id_differs_in_a_row (process statics).
+  - One real bug found in this pass's own new code and fixed before landing: the hand-rolled JSON string reader pushed the escape's backslash as well as the decoded byte and skipped the character after the escape; caught by the ported text_only_assistant_turns_are_preserved test (a two-text-block assistant turn).
+  - Gate over the whole `emerald/` tree (scratch `.blood` rename copy, repo files byte-identical): `blood check` OK; `blood test` 528 picked, 528 passed, 0 failed, fresh full run (BLOOD_NO_VERDICT_CACHE=1); `blood lint` warnings only (the established classes).
+  - Parity: Rust oracle on the Mac clone — `cargo test --release serve::` 26 passed / 0 failed (the 21 ported cases among them; the 5 unported stay Rust-side as declared). Oracle diff vs `rust-oracle-v1.9.1` still 0 lines (verified at commit time).
+  - Coverage: 35/138 fully ported, 62 core-ported, 40 untouched, main CLI surface only. Next in Phase 6 order: `src/chat.rs` (1,963 LOC, the shared chat/template module), then `src/chats.rs`, then `src/mcp.rs` and `src/grammar.rs`.
+
 ## Key files
 
 | File | Role |
@@ -213,6 +221,7 @@ Last verified: 2026-12-29, by Sadie Weaving (CAO) via the Phase 22 rewrite lane.
 | `emerald/src/quant_tables.emerald` | Complete port of `src/quant/tables.rs` + `src/quant/tq_lut.rs` (data tables) |
 | `emerald/src/weights.emerald` | Pure-core port of `src/weights.rs`; OS facilities are NOT PORTED stubs |
 | `emerald/src/ops.emerald` | Complete port of `src/ops.rs` incl. the full Sampler; grammar limit, clock seed and DRY breaker builder are NOT PORTED stubs |
+| `emerald/src/serve.emerald` | Pure-surface port of `src/serve.rs`: request reader over supplied bytes, ChatRequest construction, Stats/Usage/prometheus, models/hf_choices, messages_body; the connection runtime and dispatch are NOT PORTED (declared) |
 | `emerald/src/ops_reductions.emerald` | Complete port of `src/ops/reductions.rs` (FP64-accumulation reductions) |
 | `emerald/src/model.emerald` | Pure-core port of `src/model.rs` (LoRA parser, select_experts, QSA, State construction with real saved/undo payloads since Phase 5); the Model forward is a NOT PORTED stub |
 | `emerald/src/model_cpu_kv.emerald` | Complete port of `src/model/cpu_kv.rs` (KvBuf storage, CpuKvPrecision) |
