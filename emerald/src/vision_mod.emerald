@@ -1,0 +1,42 @@
+// Port of src/vision/mod.rs (14 lines) - declarations and
+// re-exports only; there is no logic to port. The module map:
+//
+//   vision_image.emerald     (image.rs)     prefix img_
+//   vision_mmproj.emerald    (mmproj.rs)    prefix clip_
+//   vision_projector.emerald (projector.rs) prefix proj_
+//   vision_prompt.emerald    (prompt.rs)    prefix vp_
+//   vision_video.emerald     (video.rs)     prefix vid_
+//   vision_deepseek.emerald  (deepseek.rs)  prefix vds_
+//
+// Oracle re-export surface and where each name lives in the port:
+//   image::{PreprocessedImage, Rgb, decode_bytes, decode_path,
+//     dimensions_from_bytes, image_dimensions, load_bytes,
+//     load_image, load_remote_bytes, smart_resize}
+//     -> PreprocessedImage, VisRgb (Rgb renamed to avoid the ops
+//        port's Rgb name), img_smart_resize; the decode / IO /
+//        transport functions are declared not ported in
+//        vision_image.emerald.
+//   mmproj::{ClipConfig, ClipModel, FfnKind, MergeKind,
+//     ProjectorKind, embedded, find_sibling, is_mmproj,
+//     validate_projection}
+//     -> ClipConfig, ClipFfnKind (FfnKind renamed; the name is taken
+//        by the GLM port), MergeKind, ProjectorKind,
+//        clip_find_sibling, clip_is_mmproj,
+//        clip_validate_projection, clip_has_embedded_vision;
+//        ClipModel::open is declared not ported.
+//   projector::{VisionProjector, encode_image, gpu_enabled, use_gpu}
+//     -> proj_encode_dispatch and the proj_apply_use_gpu /
+//        proj_gpu_failure decisions over supplied state; the
+//        VisionProjector struct, the statics and encode_image's
+//        execution are declared not ported in
+//        vision_projector.emerald.
+//   prompt::{ImageSpan, Prompt, expand_image, expand_images,
+//     feed_prompt, next_text_position}
+//     -> ImageSpan, Prompt, vp_expand_image, vp_expand_images,
+//        vp_next_text_position; feed_prompt's execution is declared
+//        not ported, its checks are vp_feed_prompt_check.
+//   video::{VideoGroup, VideoInput, VideoSource, encode_video}
+//     -> VideoGroup, VideoInput, VideoSource; encode_video's
+//        execution is declared not ported in vision_video.emerald.
+
+namespace emeraldstrata
