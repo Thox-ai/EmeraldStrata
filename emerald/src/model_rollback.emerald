@@ -1,0 +1,806 @@
+// EmeraldStrata — emerald/src/model_rollback.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/model/rollback.rs (1,010 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 5): the module's State save/restore/rollback LOGIC
+// is ported completely, in real Blood 0.0.26 syntax, verified with the
+// Blood 0.0.26 toolchain via a `.blood`-renamed scratch copy of this
+// package:
+//   - The KvBuf helpers (kv_truncate / kv_copy_from / kv_slice_clone /
+//     kv_copy_slice_from equivalents live in model_cpu_kv.emerald).
+//   - capture_qsa_tail / restore_qsa (functional form, see below).
+//   - LayerSnapshot / StateSnapshot: capture, validated restore with
+//     the oracle's exact error strings, and payload_bytes.
+//   - RowUndo / LayerAttnUndo / StepUndo: capture_before, apply, and
+//     the byte counters.
+//   - RollbackJournal: byte counters, length, the recurrent/PLE base
+//     restore, and the journal-construction halves of
+//     verify_with_rollback (journal_begin + step_undo_capture_before).
+//   - save_state / restore_state / commit_rollback / rollback as
+//     state_save_state / state_restore_state / state_commit_rollback /
+//     state_rollback operating on model.emerald's State, which now
+//     holds the real saved/undo Option payloads (Phase 5 rewiring).
+//   - rollback_tokens: its validation (keep range, stale journal,
+//     accepted-prefix check) and its pure delegation path to rollback
+//     are ported.
+//
+// What is NOT PORTED (loud stubs / absent, reasons stated):
+//   - verify_with_rollback's stepping loop and rollback_tokens' replay
+//     paths: both call Model::step_raw, part of the Model forward,
+//     which is NOT PORTED (see model.emerald). state_verify_with_rollback
+//     fails NotPorted; state_rollback_tokens fails NotPorted on exactly
+//     the branches that would replay (recurrent/PLE base present, or
+//     keep past the journal's steps) and says so. The oracle's
+//     Model-bound rollback tests (SWA ring wraps on a Qwen3 fixture,
+//     journal lifecycle through real steps) stay unported with the
+//     forward; the tests below rebuild the same scenarios at the State
+//     level with hand-driven row writes.
+//
+// Representational adaptations (declared, not silent):
+//   - The oracle mutates State in place through &mut; this port follows
+//     the package's functional convention: functions take `move State`
+//     and return the updated State, rebuilding the layers Vec. Buffer
+//     CONTENTS and logical byte counts are identical to the oracle's;
+//     Vec CAPACITIES after a restore/rollback can differ from the
+//     oracle's (the oracle reuses destination capacity in kv_copy_from;
+//     this port copies contents), so allocated-byte counts after a
+//     restore are not claimed equal — logical bytes are.
+//   - anyhow::Result becomes `fails { ModelError }` with ModelError.Msg
+//     carrying the oracle's error strings verbatim (modulo u64
+//     formatting), as in the other ports.
+//   - usize becomes u64; rope_pos / ple_prev are Vec<i32> / Vec<i64> of
+//     the oracle's fixed lengths (4 / 2), as in model.emerald.
+//   - Box<StateSnapshot> / Box<RollbackJournal> become plain Option
+//     payloads on State.
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// QSA tail capture / restore.
+// ---------------------------------------------------------------------------
+
+// The incomplete last QSA block of `ik` at `pos`, or empty when there is
+// none (pos % QSA_POOL == 0 or ik empty).
+pub fn capture_qsa_tail(ik: Vec<f32>, pos: u64) -> Vec<f32> {
+    if !ik.is_empty() && pos % QSA_POOL != 0 {
+        let n_blocks = pos / QSA_POOL + 1
+        let d = ik.len() / n_blocks
+        ik.slice(ik.len() - d, ik.len())
+    } else {
+        Vec.new()
+    }
+}
+
+// Functional form of the oracle's restore_qsa: `ik` truncated to
+// ik_len with the saved tail block written back over its end.
+pub fn restore_qsa(ik: Vec<f32>, ik_len: u64, ik_tail: [f32]) -> Vec<f32> {
+    let out = ik.clone()
+    out.truncate(ik_len)
+    if !ik_tail.is_empty() {
+        let start = ik_len - ik_tail.len()
+        for i in 0..ik_tail.len() { out[start + i] = ik_tail[i] }
+    }
+    out
+}
+
+// A content copy of a layer (buffer capacities are not preserved; see
+// the header). Used by the snapshot/undo apply paths and the tests.
+pub fn layer_clone(l: LayerState) -> LayerState {
+    match l {
+        .Recurrent { conv, s } => .Recurrent { conv: conv.clone(), s: s.clone() },
+        .Attn { k, v, ik, window } => .Attn {
+            k: kvbuf_slice_clone(k, 0, kvbuf_len(k)),
+            v: kvbuf_slice_clone(v, 0, kvbuf_len(v)),
+            ik: ik.clone(),
+            window: window,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots (State::save_state / State::restore_state).
+// ---------------------------------------------------------------------------
+
+pub enum LayerSnapshot {
+    Recurrent { conv: Vec<f32>, s: Vec<f32> },
+    // Bounded SWA (window > 0) copies k/v because wraparound overwrites
+    // in place. Full-attention (window == 0, including QSA) records
+    // only kv_len and truncates on restore. ik_tail saves the
+    // incomplete last QSA block when pos % QSA_POOL != 0.
+    Attn { window: u64, kv_len: u64, k: Option<KvBuf>, v: Option<KvBuf>, ik_len: u64, ik_tail: Vec<f32> },
+}
+
+// Single full checkpoint used by save_state / restore_state.
+pub struct StateSnapshot {
+    pub pos: u64,
+    pub rope_pos: Vec<i32>,
+    pub kv_precision: CpuKvPrecision,
+    pub ple_hist: Vec<f32>,
+    pub ple_prev: Vec<i64>,
+    pub layers: Vec<LayerSnapshot>,
+}
+
+pub fn snapshot_capture(st: State) -> StateSnapshot {
+    let layers: Vec<LayerSnapshot> = Vec.new()
+    for l in st.layers {
+        match l {
+            .Recurrent { conv, s } => layers.push(.Recurrent { conv: conv.clone(), s: s.clone() }),
+            .Attn { k, v, ik, window } => {
+                if window > 0 {
+                    layers.push(.Attn {
+                        window: window,
+                        kv_len: kvbuf_len(k),
+                        k: .Some(kvbuf_slice_clone(k, 0, kvbuf_len(k))),
+                        v: .Some(kvbuf_slice_clone(v, 0, kvbuf_len(v))),
+                        ik_len: ik.len(),
+                        ik_tail: capture_qsa_tail(ik, st.pos),
+                    })
+                } else {
+                    layers.push(.Attn {
+                        window: window,
+                        kv_len: kvbuf_len(k),
+                        k: .None,
+                        v: .None,
+                        ik_len: ik.len(),
+                        ik_tail: capture_qsa_tail(ik, st.pos),
+                    })
+                }
+            },
+        }
+    }
+    StateSnapshot {
+        pos: st.pos,
+        rope_pos: st.rope_pos.clone(),
+        kv_precision: st.kv_precision,
+        ple_hist: st.ple_hist.clone(),
+        ple_prev: st.ple_prev.clone(),
+        layers: layers,
+    }
+}
+
+// The oracle's restore validations, in the oracle's order; "" when the
+// restore may proceed, otherwise the oracle's error string.
+pub fn snapshot_validate(st: State, snap: StateSnapshot) -> str {
+    if st.kv_precision != snap.kv_precision { return "restore_state: KV precision mismatch" }
+    if st.layers.len() != snap.layers.len() { return "restore_state: layer count mismatch" }
+    if st.pos < snap.pos {
+        return "restore_state: saved checkpoint at ${snap.pos} invalidated by rewind to ${st.pos}"
+    }
+    // Validate full-attention prefixes are still present before
+    // mutating state.
+    for il in 0..st.layers.len() {
+        let dst = st.layers[il]
+        let src = snap.layers[il]
+        match dst {
+            .Attn { k, v, window, .. } => {
+                match src {
+                    .Attn { window: sw, kv_len, k: sk, v: sv, .. } => {
+                        if sk.is_none() && sv.is_none() {
+                            if window != sw { return "restore_state: window mismatch at layer ${il}" }
+                            if kvbuf_len(k) < kv_len || kvbuf_len(v) < kv_len {
+                                return "restore_state: full-attention prefix at layer ${il} was discarded"
+                            }
+                        }
+                    },
+                    .Recurrent { .. } => {},
+                }
+            },
+            .Recurrent { .. } => {},
+        }
+    }
+    ""
+}
+
+// Apply a validated snapshot, returning the updated state and the
+// snapshot (restore_state keeps its checkpoint, as in the oracle).
+pub fn snapshot_apply(move st: State, move snap: StateSnapshot) -> (State, StateSnapshot) fails { ModelError } {
+    let new_layers: Vec<LayerState> = Vec.new()
+    for il in 0..st.layers.len() {
+        let dst = st.layers[il]
+        let src = snap.layers[il]
+        match dst {
+            .Recurrent { .. } => {
+                match src {
+                    .Recurrent { conv: sc, s: ss } => new_layers.push(.Recurrent { conv: sc.clone(), s: ss.clone() }),
+                    .Attn { .. } => fail .Msg { msg: "restore_state: layer kind mismatch at layer ${il}" },
+                }
+            },
+            .Attn { k, v, ik, window } => {
+                match src {
+                    .Attn { window: sw, kv_len, k: sk, v: sv, ik_len, ik_tail } => {
+                        if window != sw { fail .Msg { msg: "restore_state: window mismatch at layer ${il}" } }
+                        let nk = match sk {
+                            .Some(b) => kvbuf_slice_clone(b, 0, kvbuf_len(b)),
+                            .None => kvbuf_slice_clone(k, 0, kv_len),
+                        }
+                        let nv = match sv {
+                            .Some(b) => kvbuf_slice_clone(b, 0, kvbuf_len(b)),
+                            .None => kvbuf_slice_clone(v, 0, kv_len),
+                        }
+                        new_layers.push(.Attn { k: nk, v: nv, ik: restore_qsa(ik, ik_len, ik_tail.view_of()), window: window })
+                    },
+                    .Recurrent { .. } => fail .Msg { msg: "restore_state: layer kind mismatch at layer ${il}" },
+                }
+            },
+        }
+    }
+    st.layers = new_layers
+    st.pos = snap.pos
+    st.rope_pos = snap.rope_pos.clone()
+    st.ple_hist = snap.ple_hist.clone()
+    st.ple_prev = snap.ple_prev.clone()
+    (st, snap)
+}
+
+pub fn snapshot_payload_bytes(snap: StateSnapshot) -> u64 {
+    let bytes: u64 = snap.ple_hist.len() * 4
+    for l in snap.layers {
+        match l {
+            .Recurrent { conv, s } => bytes = bytes + (conv.len() + s.len()) * 4,
+            .Attn { k, v, ik_tail, .. } => {
+                match k { .Some(b) => bytes = bytes + kvbuf_logical_bytes(b), .None => {} }
+                match v { .Some(b) => bytes = bytes + kvbuf_logical_bytes(b), .None => {} }
+                bytes = bytes + ik_tail.len() * 4
+            },
+        }
+    }
+    bytes
+}
+
+pub fn state_save_state(move s: State) -> State {
+    let snap = snapshot_capture(s)
+    s.saved = .Some(snap)
+    s
+}
+
+pub fn state_restore_state(move s: State) -> State fails { ModelError } {
+    let saved_opt = s.saved
+    s.saved = .None
+    let snap = match saved_opt {
+        .Some(x) => x,
+        .None => fail .Msg { msg: "restore_state without save_state" },
+    }
+    let err = snapshot_validate(s, snap)
+    if err != "" {
+        if s.pos >= snap.pos { s.saved = .Some(snap) }
+        fail .Msg { msg: err }
+    }
+    let (s2, snap2) = snapshot_apply(s, snap)?
+    s2.saved = .Some(snap2)
+    s2.undo = .None
+    s2
+}
+
+// ---------------------------------------------------------------------------
+// Per-step undo (the rollback journal).
+// ---------------------------------------------------------------------------
+
+// Undo record for a single K or V row write in a bounded SWA ring
+// buffer. Stores at most one row, so partial-rollback KV overhead
+// scales with rollback depth R, not W * R.
+pub enum RowUndo {
+    Replaced { off: u64, row: KvBuf },
+    GrewTo { prev_len: u64 },
+}
+
+pub fn row_undo_capture(buf: KvBuf, pos: u64, window: u64, row_width: u64) -> RowUndo {
+    let slot = ring_slot(pos, window)
+    let off = slot * row_width
+    if off + row_width <= kvbuf_len(buf) {
+        .Replaced { off: off, row: kvbuf_slice_clone(buf, off, row_width) }
+    } else {
+        .GrewTo { prev_len: kvbuf_len(buf) }
+    }
+}
+
+pub fn row_undo_apply(move buf: KvBuf, u: RowUndo) -> KvBuf {
+    match u {
+        .Replaced { off, row } => { kvbuf_copy_slice_from(mut buf, off, row); buf },
+        .GrewTo { prev_len } => { kvbuf_truncate(mut buf, prev_len); buf },
+    }
+}
+
+pub fn row_undo_logical_bytes(u: RowUndo) -> u64 {
+    match u { .Replaced { row, .. } => kvbuf_logical_bytes(row), .GrewTo { .. } => 0 }
+}
+
+pub fn row_undo_allocated_bytes(u: RowUndo) -> u64 {
+    match u { .Replaced { row, .. } => kvbuf_allocated_bytes(row), .GrewTo { .. } => 0 }
+}
+
+pub enum LayerAttnUndo {
+    Swa { layer: u64, window: u64, k: RowUndo, v: RowUndo, ik_len: u64, ik_tail: Vec<f32> },
+    Full { layer: u64, kv_len: u64, ik_len: u64, ik_tail: Vec<f32> },
+}
+
+// Per-token attention/position undo entry (NO DeltaNet or PLE copies
+// per token).
+pub struct StepUndo {
+    pub pos: u64,
+    pub rope_pos: Vec<i32>,
+    pub attn: Vec<LayerAttnUndo>,
+}
+
+pub fn step_undo_capture_before(st: State, row_width: u64) -> StepUndo {
+    let attn: Vec<LayerAttnUndo> = Vec.new()
+    for il in 0..st.layers.len() {
+        match st.layers[il] {
+            .Recurrent { .. } => {},
+            .Attn { k, v, ik, window } => {
+                let ik_tail = capture_qsa_tail(ik, st.pos)
+                if window > 0 {
+                    attn.push(.Swa {
+                        layer: il,
+                        window: window,
+                        k: row_undo_capture(k, st.pos, window, row_width),
+                        v: row_undo_capture(v, st.pos, window, row_width),
+                        ik_len: ik.len(),
+                        ik_tail: ik_tail,
+                    })
+                } else {
+                    attn.push(.Full { layer: il, kv_len: kvbuf_len(k), ik_len: ik.len(), ik_tail: ik_tail })
+                }
+            },
+        }
+    }
+    StepUndo { pos: st.pos, rope_pos: st.rope_pos.clone(), attn: attn }
+}
+
+// Apply one SWA undo entry to a layer, returning the new layer.
+priv fn swa_undo_layer(l: LayerState, uw: u64, uk: RowUndo, uv: RowUndo, ik_len: u64, ik_tail: Vec<f32>) -> LayerState fails { ModelError } {
+    match l {
+        .Attn { k, v, ik, window } => {
+            if window != uw { fail .Msg { msg: "rollback: window mismatch" } }
+            let nk = row_undo_apply(kvbuf_slice_clone(k, 0, kvbuf_len(k)), uk)
+            let nv = row_undo_apply(kvbuf_slice_clone(v, 0, kvbuf_len(v)), uv)
+            .Attn { k: nk, v: nv, ik: restore_qsa(ik, ik_len, ik_tail.view_of()), window: window }
+        },
+        .Recurrent { .. } => fail .Msg { msg: "rollback: layer kind mismatch" },
+    }
+}
+
+// Apply one full-attention undo entry to a layer.
+priv fn full_undo_layer(l: LayerState, kv_len: u64, ik_len: u64, ik_tail: Vec<f32>) -> LayerState fails { ModelError } {
+    match l {
+        .Attn { k, v, ik, window } => {
+            if window != 0 { fail .Msg { msg: "rollback: window mismatch" } }
+            let nk = kvbuf_slice_clone(k, 0, kv_len)
+            let nv = kvbuf_slice_clone(v, 0, kv_len)
+            .Attn { k: nk, v: nv, ik: restore_qsa(ik, ik_len, ik_tail.view_of()), window: window }
+        },
+        .Recurrent { .. } => fail .Msg { msg: "rollback: layer kind mismatch" },
+    }
+}
+
+// Apply one step's attention undo (functional form; see the header).
+// The window/kind checks above use layer-less messages; the entry's
+// layer index is attached by step_undo_apply_attn's own pre-checks.
+pub fn step_undo_apply_attn(move st: State, step: StepUndo) -> State fails { ModelError } {
+    for entry in step.attn {
+        match entry {
+            .Swa { layer, window: uw, k: uk, v: uv, ik_len, ik_tail } => {
+                match st.layers[layer] {
+                    .Attn { window, .. } => { if window != uw { fail .Msg { msg: "rollback: window mismatch at layer ${layer}" } } },
+                    .Recurrent { .. } => fail .Msg { msg: "rollback: layer kind mismatch at layer ${layer}" },
+                }
+                st.layers[layer] = swa_undo_layer(st.layers[layer], uw, uk, uv, ik_len, ik_tail)?
+            },
+            .Full { layer, kv_len, ik_len, ik_tail } => {
+                match st.layers[layer] {
+                    .Attn { window, .. } => { if window != 0 { fail .Msg { msg: "rollback: window mismatch at layer ${layer}" } } },
+                    .Recurrent { .. } => fail .Msg { msg: "rollback: layer kind mismatch at layer ${layer}" },
+                }
+                st.layers[layer] = full_undo_layer(st.layers[layer], kv_len, ik_len, ik_tail)?
+            },
+        }
+    }
+    st.pos = step.pos
+    st.rope_pos = step.rope_pos.clone()
+    st
+}
+
+pub fn step_undo_kv_logical_bytes(step: StepUndo) -> u64 {
+    let total: u64 = 0
+    for e in step.attn {
+        match e {
+            .Swa { k, v, .. } => total = total + row_undo_logical_bytes(k) + row_undo_logical_bytes(v),
+            .Full { .. } => {},
+        }
+    }
+    total
+}
+
+pub fn step_undo_kv_allocated_bytes(step: StepUndo) -> u64 {
+    let total: u64 = 0
+    for e in step.attn {
+        match e {
+            .Swa { k, v, .. } => total = total + row_undo_allocated_bytes(k) + row_undo_allocated_bytes(v),
+            .Full { .. } => {},
+        }
+    }
+    total
+}
+
+pub fn step_undo_total_bytes(step: StepUndo) -> u64 {
+    let total: u64 = 0
+    for e in step.attn {
+        match e {
+            .Swa { k, v, ik_tail, .. } => total = total + row_undo_logical_bytes(k) + row_undo_logical_bytes(v) + ik_tail.len() * 4,
+            .Full { ik_tail, .. } => total = total + ik_tail.len() * 4,
+        }
+    }
+    total
+}
+
+// Bounded rollback journal captured only during verify_with_rollback:
+// - SWA KV (window > 0): O(R) overwritten-row undo records (never
+//   O(W * R)).
+// - Full-attention KV (window == 0): O(1) length truncation.
+// - QSA indexer (ik): O(1) length + optional incomplete tail block.
+// - DeltaNet (conv, s) and PLE (ple_hist, ple_prev): one O(1) base
+//   checkpoint at start, replayed over the accepted prefix on
+//   rollback_tokens.
+pub struct RollbackJournal {
+    // Exact st.pos the journal was started at / is valid for.
+    pub start: u64,
+    pub end: u64,
+    // Verified token IDs accepted in start..end, used to validate
+    // rollback_tokens prefixes before mutation.
+    pub tokens: Vec<u32>,
+    pub base_recurrent: Vec<(u64, Vec<f32>, Vec<f32>)>,
+    pub base_ple_hist: Vec<f32>,
+    pub base_ple_prev: Vec<i64>,
+    pub has_ple: bool,
+    pub steps: Vec<StepUndo>,
+}
+
+// The journal-construction half of the oracle's verify_with_rollback
+// that does not step the model: the base recurrent/PLE checkpoint.
+// The caller pushes one step_undo_capture_before per stepped token
+// (see state_verify_with_rollback's stub note in the header).
+pub fn journal_begin(st: State, move tokens: Vec<u32>, cfg_has_ple: bool) -> RollbackJournal {
+    let base_recurrent: Vec<(u64, Vec<f32>, Vec<f32>)> = Vec.new()
+    for il in 0..st.layers.len() {
+        match st.layers[il] {
+            .Recurrent { conv, s } => base_recurrent.push((il, conv.clone(), s.clone())),
+            .Attn { .. } => {},
+        }
+    }
+    let has_ple = !st.ple_hist.is_empty() || cfg_has_ple
+    RollbackJournal {
+        start: st.pos,
+        end: st.pos,
+        tokens: tokens,
+        base_recurrent: base_recurrent,
+        base_ple_hist: if has_ple { st.ple_hist.clone() } else { Vec.new() },
+        base_ple_prev: st.ple_prev.clone(),
+        has_ple: has_ple,
+        steps: Vec.new(),
+    }
+}
+
+pub fn journal_has_recurrent_or_ple(j: RollbackJournal) -> bool {
+    !j.base_recurrent.is_empty() || j.has_ple
+}
+
+pub fn journal_restore_base(move st: State, j: RollbackJournal) -> State fails { ModelError } {
+    for (il, _, _) in j.base_recurrent {
+        match st.layers[il] {
+            .Recurrent { .. } => {},
+            .Attn { .. } => fail .Msg { msg: "rollback: layer kind mismatch at layer ${il}" },
+        }
+    }
+    for (il, conv_src, s_src) in j.base_recurrent {
+        st.layers[il] = .Recurrent { conv: conv_src.clone(), s: s_src.clone() }
+    }
+    st.ple_hist = j.base_ple_hist.clone()
+    st.ple_prev = j.base_ple_prev.clone()
+    st
+}
+
+pub fn journal_kv_logical_bytes(j: RollbackJournal) -> u64 {
+    let total: u64 = 0
+    for s in j.steps { total = total + step_undo_kv_logical_bytes(s) }
+    total
+}
+
+pub fn journal_kv_allocated_bytes(j: RollbackJournal) -> u64 {
+    let total: u64 = 0
+    for s in j.steps { total = total + step_undo_kv_allocated_bytes(s) }
+    total
+}
+
+pub fn journal_total_bytes(j: RollbackJournal) -> u64 {
+    let bytes: u64 = j.base_ple_hist.len() * 4 + j.tokens.len() * 4
+    for (_, conv, s) in j.base_recurrent {
+        bytes = bytes + (conv.len() + s.len()) * 4
+    }
+    for s in j.steps { bytes = bytes + step_undo_total_bytes(s) }
+    bytes
+}
+
+pub fn journal_len(j: RollbackJournal) -> u64 { j.steps.len() }
+
+priv fn invalidate_saved_if_rewound(move s: State) -> State {
+    let drop_it = match s.saved {
+        .Some(snap) => s.pos < snap.pos,
+        .None => false,
+    }
+    if drop_it { s.saved = .None }
+    s
+}
+
+pub fn state_rollback(move s: State, start: u64, keep: u64) -> State fails { ModelError } {
+    let undo_opt = s.undo
+    s.undo = .None
+    let undo = match undo_opt {
+        .Some(j) => j,
+        .None => fail .Msg { msg: "rollback without verify_with_rollback" },
+    }
+    if undo.start != start || undo.end != s.pos || keep < 1 || keep > undo.steps.len() {
+        let expected = undo.end
+        let pos_now = s.pos
+        s.undo = .Some(undo)
+        fail .Msg { msg: "rollback: keep ${keep} of verify at ${start} (pos ${pos_now}, expected ${expected})" }
+    }
+    if journal_has_recurrent_or_ple(undo) {
+        s.undo = .Some(undo)
+        fail .Msg { msg: "rollback on DeltaNet/PLE state requires Model::rollback_tokens" }
+    }
+    let nsteps = undo.steps.len()
+    let idx = nsteps
+    while idx > keep {
+        idx = idx - 1
+        s = step_undo_apply_attn(s, undo.steps[idx])?
+    }
+    let steps2: Vec<StepUndo> = Vec.new()
+    for i in 0..keep { steps2.push(undo.steps[i].clone()) }
+    let tokens2: Vec<u32> = Vec.new()
+    for i in 0..keep { tokens2.push(undo.tokens[i]) }
+    let undo2 = RollbackJournal {
+        start: undo.start,
+        end: start + keep,
+        tokens: tokens2,
+        base_recurrent: undo.base_recurrent,
+        base_ple_hist: undo.base_ple_hist,
+        base_ple_prev: undo.base_ple_prev,
+        has_ple: undo.has_ple,
+        steps: steps2,
+    }
+    s = invalidate_saved_if_rewound(s)
+    s.undo = .Some(undo2)
+    s
+}
+
+// rollback_tokens: validation and the pure delegation path are
+// ported; the replay paths fail NotPorted (see the header).
+pub fn state_rollback_tokens(move s: State, start: u64, keep: u64, toks: [u32]) -> State fails { ModelError } {
+    if keep < 1 || keep > toks.len() {
+        fail .Msg { msg: "rollback_tokens: keep ${keep} out of range 1..=${toks.len()}" }
+    }
+    let undo_opt = s.undo
+    s.undo = .None
+    let undo = match undo_opt {
+        .Some(j) => j,
+        .None => fail .Msg { msg: "rollback_tokens without verify_with_rollback" },
+    }
+    if undo.start != start || undo.end != s.pos {
+        let expected = undo.end
+        let pos_now = s.pos
+        s.undo = .Some(undo)
+        fail .Msg { msg: "rollback_tokens: stale journal for verify at ${start} (pos ${pos_now}, expected ${expected})" }
+    }
+    let nsnap = undo.steps.len()
+    let check_len = std.num.min(keep, nsnap)
+    let prefix_ok = {
+        let ok = true
+        for i in 0..check_len { if toks[i] != undo.tokens[i] { ok = false } }
+        ok
+    }
+    if !prefix_ok {
+        s.undo = .Some(undo)
+        fail .Msg { msg: "rollback_tokens: accepted prefix mismatch for verify at ${start}" }
+    }
+    if keep <= nsnap && !journal_has_recurrent_or_ple(undo) {
+        s.undo = .Some(undo)
+        return state_rollback(s, start, keep)?
+    }
+    s.undo = .Some(undo)
+    fail .NotPorted { what: "rollback_tokens replay path (Model::step_raw, Model forward unported)" }
+}
+
+// NOT PORTED: verify_with_rollback's stepping loop — it calls
+// Model::step_raw (the Model forward, unported). Its journal
+// construction halves are journal_begin + step_undo_capture_before
+// above.
+pub fn state_verify_with_rollback(s: State, toks: [u32]) -> Vec<f32> fails { ModelError } {
+    fail .NotPorted { what: "verify_with_rollback stepping loop (Model::step_raw, Model forward unported)" }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's rollback scenarios rebuilt at the State level
+// (see the header): save/restore across SWA ring wraps, journal
+// rollback with O(R) SWA undo, and the oracle's error cases. Row
+// writes go through the ported swa_write_row, as a Model step would.
+// ---------------------------------------------------------------------------
+
+priv fn rb_state() -> State {
+    State {
+        layers: [
+            .Attn { k: kvbuf_new(.F32), v: kvbuf_new(.F32), ik: Vec.new(), window: 4 },
+            .Attn { k: kvbuf_new(.F32), v: kvbuf_new(.F32), ik: Vec.new(), window: 0 },
+            .Recurrent { conv: [1.0, 2.0], s: [3.0] },
+        ],
+        pos: 0,
+        rope_pos: [0, 0, 0, 0],
+        kv_precision: .F32,
+        ple_hist: Vec.new(),
+        ple_prev: [-1, -1],
+        saved: .None,
+        undo: .None,
+    }
+}
+
+// Write one row (width 2) to both K and V of layer `layer` at `pos`,
+// the storage half of a Model step, and advance the position.
+priv fn rb_write(move st: State, layer: u64, pos: u64, row: Vec<f32>) -> State {
+    match st.layers[layer] {
+        .Attn { k, v, ik, window } => {
+            let nk = kvbuf_slice_clone(k, 0, kvbuf_len(k))
+            kvbuf_write_row(mut nk, pos, row.view_of(), window)
+            let nv = kvbuf_slice_clone(v, 0, kvbuf_len(v))
+            kvbuf_write_row(mut nv, pos, row.view_of(), window)
+            st.layers[layer] = .Attn { k: nk, v: nv, ik: ik.clone(), window: window }
+        },
+        .Recurrent { .. } => {},
+    }
+    st.pos = pos + 1
+    st.rope_pos = [st.pos.to_i32(), st.pos.to_i32(), st.pos.to_i32(), st.pos.to_i32()]
+    st
+}
+
+// Attention-only state for the journal tests: with a recurrent layer
+// present, the oracle's rollback() refuses by design (the journal
+// carries a DeltaNet base checkpoint and demands rollback_tokens'
+// replay), so the pure rollback path is tested without one.
+priv fn rb_state_attn() -> State {
+    State {
+        layers: [
+            .Attn { k: kvbuf_new(.F32), v: kvbuf_new(.F32), ik: Vec.new(), window: 4 },
+            .Attn { k: kvbuf_new(.F32), v: kvbuf_new(.F32), ik: Vec.new(), window: 0 },
+        ],
+        pos: 0,
+        rope_pos: [0, 0, 0, 0],
+        kv_precision: .F32,
+        ple_hist: Vec.new(),
+        ple_prev: [-1, -1],
+        saved: .None,
+        undo: .None,
+    }
+}
+
+priv fn rb_write_step(move st: State, pos: u64) -> State {
+    let row: Vec<f32> = [pos.to_f32(), (100 + pos).to_f32()]
+    let st2 = rb_write(st, 0, pos, row.clone())
+    rb_write(st2, 1, pos, row)
+}
+
+priv fn rb_layer_k(st: State, layer: u64) -> Vec<f32> {
+    match st.layers[layer] {
+        .Attn { k, .. } => kvbuf_row_to_f32(k, 0, kvbuf_len(k)),
+        .Recurrent { .. } => Vec.new(),
+    }
+}
+
+test "rollback save restore across swa ring wraps" {
+    let st = rb_state()
+    for pos in 0..3 { st = rb_write_step(st, pos) }
+    st = state_save_state(st)
+    // SWA layer copies K+V (3 rows x 2 elems x 4 B each = 48), the
+    // full layer records lengths only, recurrent copies (2 + 1) x 4.
+    assert state_saved_state_bytes(st) == 60
+    let saved_k0 = rb_layer_k(st, 0)
+    let saved_k1 = rb_layer_k(st, 1)
+    // Advance past the wrap (8 rows total) and disturb the recurrent
+    // layer, as decode would.
+    for pos in 3..8 { st = rb_write_step(st, pos) }
+    match st.layers[2] {
+        .Recurrent { .. } => st.layers[2] = .Recurrent { conv: [9.0, 9.0], s: [9.0] },
+        .Attn { .. } => {},
+    }
+    assert st.pos == 8
+    st = state_restore_state(st)?
+    assert st.pos == 3
+    assert st.rope_pos == [3, 3, 3, 3]
+    assert rb_layer_k(st, 0) == saved_k0
+    assert rb_layer_k(st, 1) == saved_k1
+    assert kvbuf_len(match st.layers[1] { .Attn { k, .. } => k, .Recurrent { .. } => kvbuf_new(.F32) }) == 6
+    match st.layers[2] {
+        .Recurrent { conv, s } => { assert conv == [1.0, 2.0]; assert s == [3.0] },
+        .Attn { .. } => assert false,
+    }
+    // The checkpoint is kept after a successful restore (oracle
+    // semantics), and the undo journal is cleared.
+    assert state_saved_state_bytes(st) == 60
+    assert state_rollback_total_bytes(st) == 0
+}
+
+test "rollback restore without save fails and precision mismatch fails" {
+    let st = rb_state()
+    let failed = try { state_restore_state(st.clone())?; false } catch { _ => true }
+    assert failed
+    let st16 = state_save_state(rb_state())
+    let st16b = State { kv_precision: .F16, ..st16 }
+    let failed2 = try { state_restore_state(st16b)?; false } catch { _ => true }
+    assert failed2
+}
+
+test "rollback journal rewinds swa and full layers" {
+    let row_width: u64 = 2
+    let toks: Vec<u32> = [10, 11, 12, 13, 14]
+    let st = rb_state_attn()
+    let j = journal_begin(st, toks.clone(), false)
+    // Five verified steps: capture-before each, then write the row.
+    for pos in 0..5 {
+        let step = step_undo_capture_before(st, row_width)
+        let steps2 = j.steps.clone()
+        steps2.push(step)
+        j = RollbackJournal { steps: steps2, end: pos + 1, ..j }
+        st = rb_write_step(st, pos)
+    }
+    st.undo = .Some(j)
+    assert st.pos == 5
+    // Journal KV scales with R (steps), not W * R: only the fifth
+    // step's capture (ring already full) holds a replaced row per SWA
+    // buffer (2 buffers x 2 elems x 4 B); the growing steps hold 0.
+    assert state_rollback_kv_bytes(st) == 2 * 2 * 4
+    // Error cases first (the oracle checks these before mutating).
+    let bad1 = try { state_rollback(st.clone(), 1, 1)?; false } catch { _ => true }
+    assert bad1
+    let bad2 = try { state_rollback(st.clone(), 0, 0)?; false } catch { _ => true }
+    assert bad2
+    let bad3 = try { state_rollback(st.clone(), 0, 6)?; false } catch { _ => true }
+    assert bad3
+    // Keep 1 of 5: state returns to just after step 0.
+    st = state_rollback(st, 0, 1)?
+    assert st.pos == 1
+    assert st.rope_pos == [1, 1, 1, 1]
+    assert rb_layer_k(st, 0) == [0.0, 100.0]
+    assert rb_layer_k(st, 1) == [0.0, 100.0]
+    assert state_rollback_kv_bytes(st) == 0
+    // commit_rollback releases the journal.
+    st = state_commit_rollback(st)
+    assert state_rollback_total_bytes(st) == 0
+    let bad4 = try { state_rollback(st, 0, 1)?; false } catch { _ => true }
+    assert bad4
+}
+
+test "rollback tokens pure path and prefix validation" {
+    let row_width: u64 = 2
+    let toks: Vec<u32> = [7, 8, 9]
+    let st = rb_state_attn()
+    let j = journal_begin(st, toks.clone(), false)
+    for pos in 0..3 {
+        let step = step_undo_capture_before(st, row_width)
+        let steps2 = j.steps.clone()
+        steps2.push(step)
+        j = RollbackJournal { steps: steps2, end: pos + 1, ..j }
+        st = rb_write_step(st, pos)
+    }
+    st.undo = .Some(j)
+    // Wrong accepted prefix must fail and keep the journal.
+    let bytes_before = state_rollback_total_bytes(st)
+    let bad = try { state_rollback_tokens(st.clone(), 0, 2, [7, 99, 9])?; false } catch { _ => true }
+    assert bad
+    assert state_rollback_total_bytes(st) == bytes_before
+    // Correct prefix, pure path: same result as rollback(0, 2).
+    st = state_rollback_tokens(st, 0, 2, toks.view_of())?
+    assert st.pos == 2
+    assert rb_layer_k(st, 1) == [0.0, 100.0, 1.0, 101.0]
+    // keep out of range fails.
+    let bad2 = try { state_rollback_tokens(st, 0, 9, toks.view_of())?; false } catch { _ => true }
+    assert bad2
+}
