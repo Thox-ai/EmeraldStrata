@@ -114,9 +114,9 @@ priv fn softmax_fp64_inner(mut x: Vec<f32>, sink: Option<f32>) {
         for i in 0..x.len() { x[i] = 0.0 }
         return
     }
-    let sum: f64 = if sink is .Some(s) { std.f32.exp(s - max).to_f64() } else { 0.0 }
+    let sum: f64 = if sink is .Some(s) { expf32(s - max).to_f64() } else { 0.0 }
     for i in 0..x.len() {
-        let e = std.f32.exp(x[i] - max)
+        let e = expf32(x[i] - max)
         x[i] = e
         sum = sum + e.to_f64()
     }
@@ -176,8 +176,8 @@ priv fn reference_softmax_f64(x: [f32], sink: Option<f32>) -> Vec<f32> {
     let max: f32 = sink ?? std.f32.NEG_INFINITY
     for v in x { max = std.f32.max(max, v) }
     let exps: Vec<f32> = Vec.new()
-    for v in x { exps.push(std.f32.exp(v - max)) }
-    let sum: f64 = if sink is .Some(s) { std.f32.exp(s - max).to_f64() } else { 0.0 }
+    for v in x { exps.push(expf32(v - max)) }
+    let sum: f64 = if sink is .Some(s) { expf32(s - max).to_f64() } else { 0.0 }
     for e in exps { sum = sum + e.to_f64() }
     let inv = (1.0 / sum).to_f32()
     for i in 0..exps.len() { exps[i] = exps[i] * inv }

@@ -1,0 +1,221 @@
+// EmeraldStrata — emerald/src/runtime_tests.emerald
+//
+// Tests of the CPU runtime, the BPE engine and the command. The expected
+// logits and token ids are the Rust oracle's own output (v1.9.1, `score` and
+// `tokenize`) for the same file, which these tests rebuild in memory.
+// Copyright (c) 2026 THOX.ai LLC, distributed under the RustingStrata
+// License 1.0. Uses RustingStrata by Vasyl Trefilov.
+
+namespace emeraldstrata
+
+// A two-layer qwen3moe model, 8 wide: a dense layer, then 2 of 3 experts.
+// Weights come from a small LCG. `drop` leaves one tensor out; `arch`
+// replaces the architecture name.
+priv fn tiny_gguf(arch: str, drop: str) -> Vec<u8> {
+    let kv: Vec<u8> = Vec.new()
+    let n: u64 = 0
+    n = push_gguf_kv(mut kv, n, "general.architecture", 8, tiny_str(arch))
+    let ints: [(str, u32); 8] = [("block_count", 2), ("embedding_length", 8), ("attention.head_count", 2), ("attention.head_count_kv", 1),
+        ("attention.key_length", 4), ("expert_count", 3), ("expert_used_count", 2), ("leading_dense_block_count", 1)]
+    for i in ints {
+        let b: Vec<u8> = Vec.new()
+        b.push_u32_le(i.1)
+        n = push_gguf_kv(mut kv, n, "${arch}.${i.0}", 4, b)
+    }
+    let eps: Vec<u8> = Vec.new()
+    eps.push_u32_le(std.f32.to_bits(1e-6))
+    n = push_gguf_kv(mut kv, n, "${arch}.attention.layer_norm_rms_epsilon", 6, eps)
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.model", 8, tiny_str("gpt2"))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.pre", 8, tiny_str("qwen2"))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.tokens", 9, tiny_strs(["a", "b", "c", "Ġ", "ab", "abc", "Ġab", "<|x|>", "<|x|>y", "!", "1", "bc"]))
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.merges", 9, tiny_strs(["a b", "ab c", "Ġ ab", "b c"]))
+    let types: Vec<u8> = Vec.new()
+    types.push_u32_le(4)
+    types.push_u64_le(12)
+    for i in 0..12 { types.push_u32_le(if i == 7 || i == 8 { 3 } else { 1 }) }
+    n = push_gguf_kv(mut kv, n, "tokenizer.ggml.token_type", 9, types)
+
+    let shapes: Vec<(str, Vec<u64>)> = [("token_embd.weight", [8, 12]), ("output_norm.weight", [8])]
+    for il in 0..2 {
+        let p = "blk.${il}."
+        let parts: [(str, u64, u64); 8] = [("attn_norm", 8, 0), ("ffn_norm", 8, 0), ("attn_q", 8, 8), ("attn_k", 8, 4), ("attn_v", 8, 4), ("attn_output", 8, 8), ("attn_q_norm", 4, 0), ("attn_k_norm", 4, 0)]
+        for t in parts {
+            let dims: Vec<u64> = [t.1]
+            if t.2 > 0 { dims.push(t.2) }
+            shapes.push(("${p}${t.0}.weight", dims))
+        }
+        if il == 0 {
+            shapes.push(("${p}ffn_gate.weight", [8, 16]))
+            shapes.push(("${p}ffn_up.weight", [8, 16]))
+            shapes.push(("${p}ffn_down.weight", [16, 8]))
+        } else {
+            shapes.push(("${p}ffn_gate_inp.weight", [8, 3]))
+            shapes.push(("${p}ffn_gate_exps.weight", [8, 16, 3]))
+            shapes.push(("${p}ffn_up_exps.weight", [8, 16, 3]))
+            shapes.push(("${p}ffn_down_exps.weight", [16, 8, 3]))
+        }
+    }
+    let infos: Vec<u8> = Vec.new()
+    let data: Vec<u8> = Vec.new()
+    let seed: u64 = 1
+    let count: u64 = 0
+    for s in shapes {
+        if s.0 == drop { continue }
+        count = count + 1
+        push_gguf_str(mut infos, s.0)
+        infos.push_u32_le(s.1.len().to_u32())
+        let elems: u64 = 1
+        for d in s.1 { infos.push_u64_le(d); elems = elems * d }
+        infos.push_u32_le(0)
+        infos.push_u64_le(data.len())
+        for _ in 0..elems {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let v = ((seed >> 16) % 256).to_f64() / 128.0 - 1.0 + (if s.0.contains("norm") { 1.0 } else { 0.0 })
+            data.push_u32_le(std.f32.to_bits(v.to_f32()))
+        }
+        while data.len() % 32 != 0 { data.push(0) }
+    }
+    let out: Vec<u8> = [71, 71, 85, 70]
+    out.push_u32_le(3)
+    out.push_u64_le(count)
+    out.push_u64_le(n)
+    out.push_bytes(kv)
+    out.push_bytes(infos)
+    while out.len() % 32 != 0 { out.push(0) }
+    out.push_bytes(data)
+    out
+}
+
+priv fn tiny_str(s: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    push_gguf_str(mut b, s)
+    b
+}
+
+priv fn tiny_strs(xs: [str]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_u32_le(8)
+    b.push_u64_le(xs.len())
+    for x in xs { push_gguf_str(mut b, x) }
+    b
+}
+
+// The message of a failed load, or "" when it loads.
+priv fn load_error(move bytes: Vec<u8>) -> str {
+    try {
+        let _ = rt_load(gguf_parse(move bytes)?)?
+        ""
+    } catch {
+        RuntimeError.Msg { msg } => msg,
+        GgufError.Msg { msg } => msg,
+        GgufError.Truncated => "truncated",
+        GgufError.NotPorted { what } => what,
+    }
+}
+
+test "runtime logits have the oracle's bits, dense and routed layers" {
+    let want: [u32; 24] = [
+        0x3f09f882, 0xbf5e14ba, 0x40125ef1, 0x3f06e0a3, 0xc041796d, 0x4026ff85,
+        0xbe997019, 0xbf9cc292, 0x3f241bf8, 0xc071cb63, 0x3ef03102, 0x404cf9e1,
+        0xbfe709e1, 0xbfeaf7d2, 0x400294bd, 0x3fd5e85a, 0xc03b7c4d, 0x403db46c,
+        0x3e3b1d76, 0x3e287010, 0xbf48944a, 0xc00f4493, 0xbf9d4b73, 0x3f5a9569,
+    ]
+    provide { std.tasks.PoolTasks } {
+        let m = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+        assert rt_vocab(m) == 12
+        let st = rt_state_new(m.cfg, .F32)
+        let a = rt_prefill(m, mut st, [1, 5, 2])
+        let b = rt_step(m, mut st, 7)
+        assert st.pos == 4
+        for i in 0..12 {
+            assert std.f32.to_bits(a[i]) == want[i]
+            assert std.f32.to_bits(b[i]) == want[12 + i]
+        }
+    }
+}
+
+test "prefill equals stepping, and a fresh state starts over" {
+    provide { std.tasks.PoolTasks } {
+        let m = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+        let s1 = rt_state_new(m.cfg, .F16)
+        let s2 = rt_state_new(m.cfg, .F16)
+        let all = rt_prefill(m, mut s1, [3, 1, 4, 1])
+        let last: Vec<f32> = Vec.new()
+        for t in [3u64, 1, 4, 1] { last = rt_step(m, mut s2, t) }
+        assert all == last
+        assert rt_prefill(m, mut s1, []).len() == 0
+        assert s1.pos == 4
+    }
+}
+
+test "a model the runtime cannot run is refused with the reason" {
+    assert load_error(tiny_gguf("qwen3moe", "blk.1.ffn_up_exps.weight")) == "missing tensor blk.1.ffn_up_exps.weight"
+    assert load_error(tiny_gguf("qwen3moe", "output_norm.weight")) == "missing tensor output_norm.weight"
+    assert load_error(tiny_gguf("deepseek41", "")) == "the Emerald runtime does not run 'deepseek41' models yet"
+    assert load_error(tiny_gguf("nosucharch", "")).starts_with("unsupported architecture 'nosucharch'")
+}
+
+test "encode has the oracle's ids: merges by rank, longest special first" {
+    let t = bpe_from_gguf(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+    assert bpe_encode(t, "abc ab<|x|>cab!")? == [5, 6, 7, 2, 4, 9]
+    assert bpe_encode(t, "<|x|>y1 abcbc")? == [8, 10, 3, 5, 11]
+    // "z" is not in the vocabulary and is dropped, as the oracle does.
+    assert bpe_encode(t, "zab")? == [4]
+    assert bpe_encode(t, "")?.len() == 0
+    let back: Vec<u8> = Vec.new()
+    for id in [5u64, 6, 7, 2, 4, 9] { back.push_bytes(tokenizer_bytes_of(t.tok, id)) }
+    assert std.text.from_utf8_lossy(back) == "abc ab<|x|>cab!"
+}
+
+test "command arguments: options, switches and what is refused" {
+    let a = cli_split(["--model", "m.gguf", "--chat", "-n", "5", "-"], ["--model", "-n"], ["--chat"])?
+    assert a.options.lookup("--model") == .Some("m.gguf")
+    assert a.options.lookup("-n") == .Some("5")
+    assert a.switches.contains("--chat")
+    assert a.operands == ["-"]
+    assert usage_of(["--gpu"]) == "unknown option --gpu"
+    assert usage_of(["--model"]) == "--model needs a value"
+    assert usage_of(["--model", "a", "--model", "b"]) == "--model given twice"
+}
+
+priv fn usage_of(args: [str]) -> str {
+    try { let _ = cli_split(args, ["--model"], [])?; "" } catch {
+        CliFault.Usage { msg } => msg,
+        CliFault.Failed { msg } => msg,
+    }
+}
+
+test "sampling options: flags win, greedy without any, bad values refused" {
+    let none: Map<str, Value> = Map.new()
+    let s = cli_sampler(cli_split([], [], [])?, none)?
+    assert s.temp == 0.0
+    let f = cli_split(["--temp", "0.7", "--top-k", "20", "--seed", "9"], ["--temp", "--top-k", "--seed"], [])?
+    let t = cli_sampler(f, none)?
+    assert t.temp == 0.7
+    assert t.top_k == 20
+    assert t.rng != 0
+    let bad = cli_split(["--top-p", "1.5"], ["--top-p"], [])?
+    let msg = try { let _ = cli_sampler(bad, none)?; "" } catch { CliFault.Usage { msg } => msg, CliFault.Failed { msg } => msg }
+    assert msg == "--top-p: 1.5 is out of range"
+}
+
+test "streamed text stops at whole characters" {
+    let e: Vec<u8> = std.bytes.of_str("a€")
+    assert utf8_whole(e) == 4
+    assert utf8_whole(e.view_of()[0..3]) == 1
+    assert utf8_whole(e.view_of()[0..2]) == 1
+    assert utf8_whole(e.view_of()[0..1]) == 1
+    assert utf8_whole([]) == 0
+    // A stray continuation byte is not held back for ever.
+    assert utf8_whole([128, 128, 128, 128]) == 4
+}
+
+test "info names the file's facts and whether it runs" {
+    let s = cli_info_text(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+    assert s.contains("architecture  qwen3moe\n")
+    assert s.contains("experts       3, 2 per token\n")
+    assert s.contains("runs here     yes, on the CPU\n")
+    assert rate(250, 1000000000) == "250.00"
+    assert rate(1, 3000000000) == "0.33"
+    assert rate(1, 20000000000) == "0.05"
+}

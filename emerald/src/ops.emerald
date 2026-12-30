@@ -104,18 +104,18 @@ pub fn l2_norm(mut x: Vec<f32>, eps: f32) {
     for i in 0..x.len() { x[i] = x[i] * s }
 }
 
-pub fn silu(x: f32) -> f32 { x / (1.0 + std.f32.exp(-x)) }
+pub fn silu(x: f32) -> f32 { x / (1.0 + expf32(-x)) }
 
-pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + expf32(-x)) }
 
-pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { std.f32.log1p(std.f32.exp(x)) } }
+pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { log1pf32(expf32(x)) } }
 
 pub fn softmax(mut x: Vec<f32>) {
     let m: f32 = std.f32.NEG_INFINITY
     for v in x { m = std.f32.max(m, v) }
     let s: f32 = 0.0
     for i in 0..x.len() {
-        x[i] = std.f32.exp(x[i] - m)
+        x[i] = expf32(x[i] - m)
         s = s + x[i]
     }
     for i in 0..x.len() { x[i] = x[i] / s }
@@ -128,9 +128,9 @@ pub fn softmax_sink(mut x: Vec<f32>, sink: Option<f32>) {
     let sk = sink ?? return softmax(mut x)
     let m: f32 = sk
     for v in x { m = std.f32.max(m, v) }
-    let s: f32 = std.f32.exp(sk - m)
+    let s: f32 = expf32(sk - m)
     for i in 0..x.len() {
-        x[i] = std.f32.exp(x[i] - m)
+        x[i] = expf32(x[i] - m)
         s = s + x[i]
     }
     for i in 0..x.len() { x[i] = x[i] / s }
@@ -158,13 +158,18 @@ pub fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + std.f32.tanh(0.79788456 * x * (1.0 + 0.044715 * x * x)))
 }
 
-// f32 powi by repeated multiplication (the oracle's powi semantics).
+// f32 powi in the multiplication order of Rust's (compiler-rt __powisf2:
+// square and multiply, reciprocal last). A plain loop rounds differently.
 priv fn powi_f32(base: f32, n: i32) -> f32 {
-    if n == 0 { return 1.0 }
-    if n < 0 { return 1.0 / powi_f32(base, -n) }
     let r: f32 = 1.0
-    for _ in 0..n { r = r * base }
-    r
+    let a = base
+    let left = if n < 0 { -n } else { n }
+    while left > 0 {
+        if left % 2 == 1 { r = r * a }
+        left = left / 2
+        if left > 0 { a = a * a }
+    }
+    if n < 0 { 1.0 / r } else { r }
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +323,8 @@ pub fn rope_vision(mut x: Vec<f32>, y: i32, x_pos: i32, base: f32) {
     for i in 0..half {
         let (pos, local) = if i < section { (y, i) } else { (x_pos, i - section) }
         let theta = pos.to_f32() * powi_f32(theta_scale, local.to_i32())
-        let s = std.f32.sin(theta)
-        let c = std.f32.cos(theta)
+        let s = sinf32(theta)
+        let c = cosf32(theta)
         let a = x[i]
         let b = x[i + half]
         x[i] = a * c - b * s
@@ -344,8 +349,8 @@ pub fn rope_mrope(mut x: Vec<f32>, n_rot: u64, pos: [i32], sections: [u64], base
     for i in 0..half {
         let sec = imrope_axis(i, sections)
         let theta = pos[sec].to_f32() * powi_f32(theta_scale, i.to_i32())
-        let s = std.f32.sin(theta)
-        let c = std.f32.cos(theta)
+        let s = sinf32(theta)
+        let c = cosf32(theta)
         let a = x[i]
         let b = x[i + half]
         x[i] = a * c - b * s
@@ -742,7 +747,7 @@ priv fn sampler_cands(s: Sampler, logits: [f32]) -> Vec<(u64, f32)> {
         let l = logits[i]
         if l >= lo {
             let x = (l - m) / s.temp
-            if x > -20.0 { c.push((i, std.f32.exp(x))) }
+            if x > -20.0 { c.push((i, expf32(x))) }
         }
     }
     filter_candidates(s, move c)
@@ -842,7 +847,7 @@ priv fn sampler_cands_from_topk(s: Sampler, topk: [(u64, f32)]) -> Option<Vec<(u
     for (i, l) in adj {
         if l >= lo {
             let x = (l - m) / s.temp
-            if x > -20.0 { c.push((i, std.f32.exp(x))) }
+            if x > -20.0 { c.push((i, expf32(x))) }
         }
     }
     .Some(filter_candidates(s, move c))
@@ -1138,8 +1143,8 @@ test "image axes match qwen interleaving" {
     rope_mrope(mut x, 64, [1, 2, 3, 4], [11, 11, 10, 0], 1.0)
     for i in 0..32 {
         let angle = (1 + i % 3).to_f32()
-        assert x[i] == std.f32.cos(angle)
-        assert x[32 + i] == std.f32.sin(angle)
+        assert x[i] == cosf32(angle)
+        assert x[32 + i] == sinf32(angle)
     }
     let axes: Vec<u64> = Vec.new()
     for i in 0..6 { axes.push(imrope_axis(i, [1, 2, 1, 2])) }

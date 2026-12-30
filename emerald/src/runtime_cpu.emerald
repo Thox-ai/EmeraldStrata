@@ -1,0 +1,614 @@
+// EmeraldStrata — emerald/src/runtime_cpu.emerald
+//
+// The CPU model runtime: load a GGUF from disk and run its forward pass.
+// Emerald port of the execution half of upstream RustingStrata src/model.rs
+// (Model::load, embed, step, block, attention, attn_mix, deltanet,
+// deltanet_mix, ffn, moe, route and head; v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port and runtime design: Copyright (c) 2026 THOX.ai LLC, distributed under
+// the same RustingStrata License 1.0 (see NOTICE.md).
+//
+// This is the oracle's reference path (`--gpu` and `--fast-cpu` both off):
+// every matrix row is decoded to f32 and multiplied in index order, so the
+// logits can be compared bit for bit with the Rust engine. The harness is
+// tools/parity.py; results are in docs/VALIDATION.md.
+//
+// Runs: qwen3, qwen3moe, minicpm5_moe, flint, qwen35, qwen35moe and
+// qwen3next, with F32 or F16 KV cache, sliding windows, attention sinks,
+// M-RoPE text positions, shared and routed experts and DeltaNet layers.
+//
+// Refused at load with a reason, never run wrongly: hyper-connections
+// (qwen4exp, sensenova_loop), per-layer n-gram embeddings, QSA, Hadamard
+// rotation, Mellum's reductions, per-expert NVFP4 scales, split GGUF files.
+// Not in this file: LoRA, control vectors, MTP and draft models, batched
+// prefill (tokens go one at a time; the oracle documents the same bits),
+// the integer kernels behind --fast-cpu, and every GPU backend.
+//
+// The file is read into memory and weights are used in place, so a model
+// needs its file size in RAM plus the KV cache.
+
+namespace emeraldstrata
+
+pub enum RuntimeError {
+    Msg { msg: str },
+}
+
+// Rows per parallel task (the oracle's par_chunks_mut(16)).
+const RT_ROWS: u64 = 16
+
+// One matrix: `at` is its byte offset in the model file, unless the loader
+// built it, when `own` holds its bytes. `rows == 0` marks an absent one.
+pub struct RtMat {
+    pub ty: GgmlType,
+    pub cols: u64,
+    pub rows: u64,
+    pub scale: f32,
+    pub at: u64,
+    pub own: Vec<u8>,
+}
+
+pub struct RtLayer {
+    pub delta: bool,
+    pub moe: bool,
+    pub attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    // Attention.
+    pub q: RtMat,
+    pub k: RtMat,
+    pub v: RtMat,
+    pub out: RtMat,
+    pub gate: RtMat,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub sinks: Vec<f32>,
+    // DeltaNet.
+    pub qkv: RtMat,
+    pub beta: RtMat,
+    pub alpha: RtMat,
+    pub ssm_out: RtMat,
+    pub dt_bias: Vec<f32>,
+    pub ssm_a: Vec<f32>,
+    pub conv1d: Vec<f32>,
+    pub ssm_norm: Vec<f32>,
+    // Feed-forward: dense, or router, routed experts and shared expert.
+    pub ff_gate: RtMat,
+    pub ff_up: RtMat,
+    pub ff_down: RtMat,
+    pub router: RtMat,
+    pub router_bias: Vec<f32>,
+    pub sh_gate: RtMat,
+    pub sh_up: RtMat,
+    pub sh_down: RtMat,
+    pub sh_router: RtMat,
+}
+
+pub struct RtModel {
+    pub cfg: ModelConfig,
+    pub w: Weights,
+    pub layers: Vec<RtLayer>,
+    pub embd: RtMat,
+    pub head: RtMat,
+    pub out_norm: Vec<f32>,
+    // Absent for M-RoPE models, which take ops.rope_mrope.
+    pub rope: Option<RopeFreq>,
+}
+
+// One layer's cache: K/V rows for attention; the conv window and one state
+// matrix per value head for DeltaNet.
+pub struct RtCache {
+    pub k: KvBuf,
+    pub v: KvBuf,
+    pub window: u64,
+    pub conv: Vec<f32>,
+    pub s: Vec<Vec<f32>>,
+}
+
+pub struct RtState {
+    pub caches: Vec<RtCache>,
+    pub pos: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Loading.
+// ---------------------------------------------------------------------------
+
+priv fn rt_none() -> RtMat {
+    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, at: 0, own: Vec.new() }
+}
+
+pub fn rt_present(t: RtMat) -> bool { t.rows > 0 }
+
+priv fn rt_gguf_msg(e: GgufError) -> str {
+    match e {
+        .Msg { msg } => msg.clone(),
+        .Truncated => "GGUF header is cut short",
+        .NotPorted { what } => "not ported: ${what}",
+    }
+}
+
+priv fn rt_weights_msg(e: WeightsError) -> str {
+    match e {
+        .Msg { msg } => msg.clone(),
+        .NotPorted { what } => "not ported: ${what}",
+    }
+}
+
+// Read and parse one GGUF file, with the oracle's truncation check.
+pub fn rt_open_gguf(path: str) -> Gguf needs { std.sys.Fs } fails { RuntimeError, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    try {
+        let g = gguf_parse(move data)?
+        if g.meta.lookup("split.count") is .Some(v) && (v.as_u64() ?? 1) > 1 {
+            fail GgufError.Msg { msg: "split GGUF files are not supported by the Emerald runtime yet; merge the parts first" }
+        }
+        gguf_validate_truncation(g, path)?
+        g
+    } catch {
+        e => fail RuntimeError.Msg { msg: rt_gguf_msg(e) },
+    }
+}
+
+// Why this runtime cannot run a model that the configuration accepts.
+pub fn rt_refusal(c: ModelConfig) -> Option<str> {
+    if c.hc_n > 0 || c.mhc_streams > 0 { return .Some("hyper-connections (${c.arch})") }
+    if c.n_embd_ple > 0 { return .Some("per-layer n-gram embeddings (${c.arch})") }
+    if c.idx_top_k > 0 { return .Some("QSA sparse attention (${c.arch})") }
+    if c.hadamard.is_some() { return .Some("prism.hadamard rotated weights") }
+    if c.arch == MELLUM_ARCH { return .Some("mellum") }
+    .None
+}
+
+// The oracle runs these families with their own forward passes, which exist
+// here only as tested parts, not as a runnable model.
+pub fn rt_foreign_arch(g: Gguf) -> Option<str> {
+    let a = rt_meta_str(g, "general.architecture") ?? return .Some("the file names no general.architecture")
+    for own in OWN_ARCHS { if own == a { return .Some("the Emerald runtime does not run '${a}' models yet") } }
+    .None
+}
+
+priv fn rt_find(w: Weights, name: str) -> Option<TensorInfo> {
+    if w.g.tensors.lookup(name) is .Some(t) { return .Some(t) }
+    for a in w.aliases {
+        if name.ends_with(a.0) {
+            let cand = "${name[0..name.len() - a.0.len()]}${a.1}"
+            if w.g.tensors.lookup(cand) is .Some(t) { return .Some(t) }
+        }
+    }
+    .None
+}
+
+// The F32 scalar beside a weight (`<stem>.scale`), else 1.
+priv fn rt_scale(g: Gguf, name: str) -> f32 fails { RuntimeError } {
+    if !name.ends_with(".weight") { return 1.0 }
+    let st = g.tensors.lookup("${name[0..name.len() - 7]}.scale") ?? return 1.0
+    let n: u64 = 1
+    for d in st.dims { n = n * d }
+    if n > 1 && name.ends_with("_exps.weight") {
+        fail .Msg { msg: "unsupported per-expert scales in ${st.name}. Use a different quantization for this model" }
+    }
+    if st.ty != 0 || n != 1 { return 1.0 }
+    quant_f32_at(g.data, g.data_offset + st.offset)
+}
+
+priv fn quant_f32_at(b: [u8], o: u64) -> f32 {
+    std.f32.from_bits(b[o].to_u32() | (b[o + 1].to_u32() << 8) | (b[o + 2].to_u32() << 16) | (b[o + 3].to_u32() << 24))
+}
+
+// The tensor `name`, or absent.
+priv fn rt_opt(w: Weights, name: str) -> RtMat fails { RuntimeError } {
+    if w.built.lookup(name) is .Some(t) {
+        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, at: 0, own: t.data }
+    }
+    let t = rt_find(w, name) ?? return rt_none()
+    let ty = try { ggml_from_u32(t.ty.to_u64())? } catch { QuantError.Msg { msg } => fail RuntimeError.Msg { msg: "tensor ${t.name}: ${msg}" } }
+    if t.dims.len() == 0 || t.dims[0] == 0 { fail .Msg { msg: "tensor ${t.name}: empty shape" } }
+    let rows: u64 = 1
+    for d in t.dims[1..t.dims.len()] { rows = rows * d }
+    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, at: w.g.data_offset + t.offset, own: Vec.new() }
+}
+
+priv fn rt_need(w: Weights, name: str) -> RtMat fails { RuntimeError } {
+    let t = rt_opt(w, name)?
+    if !rt_present(t) { fail .Msg { msg: "missing tensor ${name}" } }
+    t
+}
+
+// A matrix with the shape its use needs: a wrong shape is a load error here,
+// not a bounds trap in the forward pass.
+priv fn rt_shaped(w: Weights, name: str, cols: u64, rows: u64) -> RtMat fails { RuntimeError } {
+    let t = rt_need(w, name)?
+    if t.cols != cols || t.rows != rows {
+        fail .Msg { msg: "tensor ${name} is ${t.cols} x ${t.rows}, expected ${cols} x ${rows}" }
+    }
+    t
+}
+
+priv fn rt_floats(w: Weights, name: str) -> Vec<f32> fails { RuntimeError } {
+    let t = rt_need(w, name)?
+    let all: Vec<f32> = Vec.with_capacity(t.rows * t.cols)
+    for r in 0..t.rows { for x in rt_row(w, t, r) { all.push(x) } }
+    all
+}
+
+priv fn rt_vec(w: Weights, name: str, n: u64) -> Vec<f32> fails { RuntimeError } {
+    let v = rt_floats(w, name)?
+    if v.len() != n { fail .Msg { msg: "tensor ${name} has ${v.len()} values, expected ${n}" } }
+    v
+}
+
+priv fn rt_layer_empty() -> RtLayer {
+    RtLayer {
+        delta: false, moe: false, attn_norm: Vec.new(), ffn_norm: Vec.new(),
+        q: rt_none(), k: rt_none(), v: rt_none(), out: rt_none(), gate: rt_none(),
+        q_norm: Vec.new(), k_norm: Vec.new(), sinks: Vec.new(),
+        qkv: rt_none(), beta: rt_none(), alpha: rt_none(), ssm_out: rt_none(),
+        dt_bias: Vec.new(), ssm_a: Vec.new(), conv1d: Vec.new(), ssm_norm: Vec.new(),
+        ff_gate: rt_none(), ff_up: rt_none(), ff_down: rt_none(), router: rt_none(), router_bias: Vec.new(),
+        sh_gate: rt_none(), sh_up: rt_none(), sh_down: rt_none(), sh_router: rt_none(),
+    }
+}
+
+priv fn rt_load_layer(w: Weights, c: ModelConfig, il: u64) -> RtLayer fails { RuntimeError } {
+    let p = "blk.${il}"
+    let e = c.n_embd
+    let l = rt_layer_empty()
+    l.delta = c.layers[il] == .Delta
+    l.moe = config_is_moe_layer(c, il)
+    l.attn_norm = rt_vec(w, "${p}.attn_norm.weight", e)?
+    l.ffn_norm = rt_vec(w, "${p}.post_attention_norm.weight", e)?
+    if l.delta {
+        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank)
+        let channels = c.ssm_d_inner + 2 * nk * dk
+        l.qkv = rt_shaped(w, "${p}.attn_qkv.weight", e, channels)?
+        l.gate = rt_shaped(w, "${p}.attn_gate.weight", e, c.ssm_d_inner)?
+        l.beta = rt_shaped(w, "${p}.ssm_beta.weight", e, nv)?
+        l.alpha = rt_shaped(w, "${p}.ssm_alpha.weight", e, nv)?
+        l.ssm_out = rt_shaped(w, "${p}.ssm_out.weight", c.ssm_d_inner, e)?
+        l.dt_bias = rt_vec(w, "${p}.ssm_dt.bias", nv)?
+        l.ssm_a = rt_vec(w, "${p}.ssm_a", nv)?
+        l.conv1d = rt_vec(w, "${p}.ssm_conv1d.weight", c.ssm_conv * channels)?
+        l.ssm_norm = rt_vec(w, "${p}.ssm_norm.weight", config_ssm_dv(c))?
+    } else {
+        let hd = c.head_dim
+        l.q = rt_shaped(w, "${p}.attn_q.weight", e, c.n_head * (if c.q_gate { 2 * hd } else { hd }))?
+        l.k = rt_shaped(w, "${p}.attn_k.weight", e, c.n_head_kv * hd)?
+        l.v = rt_shaped(w, "${p}.attn_v.weight", e, c.n_head_kv * hd)?
+        l.out = rt_shaped(w, "${p}.attn_output.weight", c.n_head * hd, e)?
+        if c.arch == "minicpm5_moe" {
+            l.gate = rt_shaped(w, "${p}.attn_gate.weight", e, c.n_head * hd)?
+        } else {
+            l.q_norm = rt_vec(w, "${p}.attn_q_norm.weight", hd)?
+            l.k_norm = rt_vec(w, "${p}.attn_k_norm.weight", hd)?
+        }
+        if c.attn_sinks { l.sinks = rt_vec(w, "${p}.attn_sinks.weight", c.n_head)? }
+    }
+    if l.moe {
+        let ne = c.n_expert
+        l.router = rt_shaped(w, "${p}.ffn_gate_inp.weight", e, ne)?
+        l.ff_up = rt_need(w, "${p}.ffn_up_exps.weight")?
+        if l.ff_up.cols != e || l.ff_up.rows % ne != 0 { fail .Msg { msg: "${p}.ffn_up_exps: ${l.ff_up.cols} x ${l.ff_up.rows} for ${ne} experts" } }
+        l.ff_gate = rt_shaped(w, "${p}.ffn_gate_exps.weight", e, l.ff_up.rows)?
+        l.ff_down = rt_shaped(w, "${p}.ffn_down_exps.weight", l.ff_up.rows / ne, e * ne)?
+        if c.arch == "minicpm5_moe" { l.router_bias = rt_vec(w, "${p}.exp_probs_b.bias", ne)? }
+        l.sh_up = rt_opt(w, "${p}.ffn_up_shexp.weight")?
+        if rt_present(l.sh_up) {
+            l.sh_gate = rt_shaped(w, "${p}.ffn_gate_shexp.weight", e, l.sh_up.rows)?
+            l.sh_down = rt_shaped(w, "${p}.ffn_down_shexp.weight", l.sh_up.rows, e)?
+            l.sh_router = rt_opt(w, "${p}.ffn_gate_inp_shexp.weight")?
+        }
+    } else {
+        l.ff_up = rt_need(w, "${p}.ffn_up.weight")?
+        if l.ff_up.cols != e { fail .Msg { msg: "${p}.ffn_up: ${l.ff_up.cols} columns, expected ${e}" } }
+        l.ff_gate = rt_shaped(w, "${p}.ffn_gate.weight", e, l.ff_up.rows)?
+        l.ff_down = rt_shaped(w, "${p}.ffn_down.weight", l.ff_up.rows, e)?
+    }
+    l
+}
+
+// Model::load for the architectures listed in the header.
+pub fn rt_load(move g: Gguf) -> RtModel fails { RuntimeError } {
+    if rt_foreign_arch(g) is .Some(why) { fail .Msg { msg: why } }
+    let c = try { model_config_from_gguf(g)? } catch {
+        ConfigError.Unsupported { msg } | ConfigError.Missing { msg } => fail RuntimeError.Msg { msg: msg },
+    }
+    if rt_refusal(c) is .Some(why) { fail .Msg { msg: "the Emerald runtime does not run ${why} yet" } }
+    let w = try {
+        let w = weights_new(move g, .None)?
+        let _ = weights_validate(w, c.n_layer)?
+        w
+    } catch { e => fail RuntimeError.Msg { msg: rt_weights_msg(e) } }
+    let layers: Vec<RtLayer> = Vec.new()
+    for il in 0..c.n_layer { layers.push(rt_load_layer(w, c, il)?) }
+    let embd = rt_need(w, "token_embd.weight")?
+    if embd.cols != c.n_embd { fail .Msg { msg: "token_embd.weight has ${embd.cols} columns, expected ${c.n_embd}" } }
+    let own_head = rt_opt(w, "output.weight")?
+    let head = if rt_present(own_head) { own_head } else { rt_need(w, "token_embd.weight")? }
+    if head.cols != c.n_embd { fail .Msg { msg: "the output head has ${head.cols} columns, expected ${c.n_embd}" } }
+    let out_norm = rt_vec(w, "output_norm.weight", c.n_embd)?
+    let rope: Option<RopeFreq> = if c.mrope_sections.is_none() && c.n_rot > 0 { .Some(rope_freq_neox(c.n_rot, c.rope_base)) } else { .None }
+    RtModel { cfg: c, w: w, layers: layers, embd: embd, head: head, out_norm: out_norm, rope: rope }
+}
+
+pub fn rt_vocab(m: RtModel) -> u64 { m.embd.rows }
+
+pub fn rt_state_new(c: ModelConfig, precision: CpuKvPrecision) -> RtState {
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state
+    let caches: Vec<RtCache> = Vec.new()
+    for il in 0..c.n_layer {
+        let delta = c.layers[il] == .Delta
+        let s: Vec<Vec<f32>> = Vec.new()
+        if delta { for _ in 0..c.ssm_dt_rank { s.push(Vec.filled(config_ssm_dv(c) * c.ssm_d_state, 0.0)) } }
+        caches.push(RtCache {
+            k: kvbuf_new(precision), v: kvbuf_new(precision),
+            window: if il < c.swa.len() && c.swa[il] { c.n_swa } else { 0 },
+            conv: if delta { Vec.filled((c.ssm_conv - 1) * channels, 0.0) } else { Vec.new() },
+            s: s,
+        })
+    }
+    RtState { caches: caches, pos: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Matrix rows and products.
+// ---------------------------------------------------------------------------
+
+// The bytes of row `r`: a view into the file, or into the built copy.
+priv fn rt_row_bytes(w: Weights, t: RtMat, r: u64) -> [u8] {
+    let rb = ggml_row_bytes(t.ty, t.cols)
+    if t.own.len() > 0 { t.own.view_of()[r * rb..r * rb + rb] } else { w.g.data.view_of()[t.at + r * rb..t.at + r * rb + rb] }
+}
+
+pub fn rt_row(w: Weights, t: RtMat, r: u64) -> Vec<f32> {
+    let y = dequant_row(t.ty, rt_row_bytes(w, t, r), t.cols)
+    if t.scale != 1.0 { for i in 0..y.len() { y[i] = y[i] * t.scale } }
+    y
+}
+
+// Row `r` dot `x`, summed in index order. F32 and Q8_0 are multiplied as they
+// are read, with the same operations in the same order as decoding first.
+priv fn rt_row_dot(w: Weights, t: RtMat, r: u64, x: [f32]) -> f32 {
+    let acc: f32 = 0.0
+    if t.scale == 1.0 && t.ty == .Q8_0 {
+        let b = rt_row_bytes(w, t, r)
+        for blk in 0..(t.cols / 32) {
+            let q = b[34 * blk..34 * blk + 34]
+            let xs = x[32 * blk..32 * blk + 32]
+            let d = quant_h(q, 0)
+            for j in 0..32 { acc = acc + q[2 + j].to_i8().to_f32() * d * xs[j] }
+        }
+        return acc
+    }
+    if t.scale == 1.0 && t.ty == .F32 {
+        let b = rt_row_bytes(w, t, r)
+        for i in 0..t.cols { acc = acc + quant_f32_at(b, 4 * i) * x[i] }
+        return acc
+    }
+    let y = rt_row(w, t, r)
+    for i in 0..t.cols { acc = acc + y[i] * x[i] }
+    acc
+}
+
+// y = T x over rows [from, from + n), in parallel by groups of RT_ROWS.
+priv fn rt_mv_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS, |ci: u64, mut ys: [f32]| -> () {
+        for j in 0..ys.len() { ys[j] = rt_row_dot(w, t, from + ci * RT_ROWS + j, x) }
+    })
+    y
+}
+
+pub fn rt_mv(w: Weights, t: RtMat, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    rt_mv_rows(w, t, 0, t.rows, x)
+}
+
+priv fn rt_norm(x: [f32], weight: [f32], eps: f32) -> Vec<f32> {
+    let h: Vec<f32> = Vec.filled(x.len(), 0.0)
+    rms_norm(x, weight, eps, mut h)
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Layers.
+// ---------------------------------------------------------------------------
+
+priv fn rt_rope(m: RtModel, mut x: Vec<f32>, pos: u64, cs: Vec<(f32, f32)>) {
+    if m.cfg.mrope_sections is .Some(sections) {
+        let p = pos.to_i32()
+        rope_mrope(mut x, m.cfg.n_rot, [p, p, p, p], sections, m.cfg.rope_base)
+    } else if cs.len() > 0 {
+        apply_rope_neox_cs(mut x, cs)
+    }
+}
+
+// attention + attn_mix.
+priv fn rt_attention(m: RtModel, il: u64, h: [f32], mut cache: RtCache, pos: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let qg = rt_mv(m.w, l.q, h)
+    let kraw = rt_mv(m.w, l.k, h)
+    let v = rt_mv(m.w, l.v, h)
+    let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv)
+    let qs = if c.q_gate { 2 * hd } else { hd }
+    let use_rope = if il < c.rope_layer.len() { c.rope_layer[il] } else { true }
+    let cs = rope_cs_slice(m.rope, pos) ?? Vec.new()
+    let q: Vec<Vec<f32>> = Vec.new()
+    for i in 0..nh {
+        let raw = qg.view_of()[i * qs..i * qs + hd]
+        let qh = if l.q_norm.len() > 0 { rt_norm(raw, l.q_norm, c.eps) } else { qg.slice(i * qs, i * qs + hd) }
+        if use_rope { rt_rope(m, mut qh, pos, cs) }
+        q.push(qh)
+    }
+    let k: Vec<f32> = Vec.new()
+    for i in 0..nkv {
+        let raw = kraw.view_of()[i * hd..i * hd + hd]
+        let kh = if l.k_norm.len() > 0 { rt_norm(raw, l.k_norm, c.eps) } else { kraw.slice(i * hd, i * hd + hd) }
+        if use_rope { rt_rope(m, mut kh, pos, cs) }
+        for x in kh { k.push(x) }
+    }
+    let window = cache.window
+    kvbuf_write_row(mut cache.k, pos, k, window)
+    kvbuf_write_row(mut cache.v, pos, v, window)
+    // The visible cells: all rows so far, or a sliding layer's last n_swa.
+    let first = if window > 0 && pos + 1 > c.n_swa { pos + 1 - c.n_swa } else { 0 }
+    let n = pos + 1 - first
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let out: Vec<f32> = Vec.new()
+    for i in 0..nh {
+        let grp = i / (nh / nkv)
+        let sc: Vec<f32> = Vec.filled(n, 0.0)
+        for t in 0..n {
+            sc[t] = kvbuf_dot_slice(cache.k, (ring_slot(first + t, window) * nkv + grp) * hd, q[i]) * scale
+        }
+        softmax_sink(mut sc, if i < l.sinks.len() { .Some(l.sinks[i]) } else { .None })
+        let oh: Vec<f32> = Vec.filled(hd, 0.0)
+        for t in 0..n {
+            kvbuf_axpy_slice(cache.v, (ring_slot(first + t, window) * nkv + grp) * hd, sc[t], mut oh)
+        }
+        if c.q_gate { for j in 0..hd { oh[j] = oh[j] * sigmoid(qg[i * qs + hd + j]) } }
+        for x in oh { out.push(x) }
+    }
+    if rt_present(l.gate) {
+        let g = rt_mv(m.w, l.gate, h)
+        for i in 0..out.len() { out[i] = out[i] * sigmoid(g[i]) }
+    }
+    rt_mv(m.w, l.out, out)
+}
+
+// deltanet + deltanet_mix.
+priv fn rt_deltanet(m: RtModel, il: u64, h: [f32], mut cache: RtCache) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let qkv = rt_mv(m.w, l.qkv, h)
+    let z = rt_mv(m.w, l.gate, h)
+    let beta = rt_mv(m.w, l.beta, h)
+    let alpha = rt_mv(m.w, l.alpha, h)
+    let (dk, nk, nv, dv, kw) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank, config_ssm_dv(c), c.ssm_conv)
+    let channels = c.ssm_d_inner + 2 * nk * dk
+    // Causal depthwise conv over [state..., current], then SiLU.
+    let y: Vec<f32> = Vec.filled(channels, 0.0)
+    for ch in 0..channels {
+        let acc: f32 = 0.0
+        for k in 0..(kw - 1) { acc = acc + cache.conv[k * channels + ch] * l.conv1d[ch * kw + k] }
+        acc = acc + qkv[ch] * l.conv1d[ch * kw + kw - 1]
+        y[ch] = silu(acc)
+    }
+    for i in 0..((kw - 2) * channels) { cache.conv[i] = cache.conv[i + channels] }
+    for ch in 0..channels { cache.conv[(kw - 2) * channels + ch] = qkv[ch] }
+
+    let q: Vec<Vec<f32>> = Vec.new()
+    let k: Vec<Vec<f32>> = Vec.new()
+    for i in 0..nk {
+        let qh = y.slice(i * dk, i * dk + dk)
+        l2_norm(mut qh, c.eps)
+        q.push(qh)
+        let kh = y.slice((nk + i) * dk, (nk + i) * dk + dk)
+        l2_norm(mut kh, c.eps)
+        k.push(kh)
+    }
+    let scale = 1.0 / std.f32.sqrt(dk.to_f32())
+    let out: Vec<f32> = Vec.new()
+    for vh in 0..nv {
+        let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk }
+        let decay = expf32(softplus(alpha[vh] + l.dt_bias[vh]) * l.ssm_a[vh])
+        let vv = y.view_of()[2 * nk * dk + vh * dv..2 * nk * dk + vh * dv + dv]
+        let o = rt_delta_head(mut cache.s[vh], vv, k[kh], q[kh], decay, sigmoid(beta[vh]), scale)
+        let on = rt_norm(o, l.ssm_norm, c.eps)
+        for j in 0..dv { out.push(on[j] * silu(z[vh * dv + j])) }
+    }
+    rt_mv(m.w, l.ssm_out, out)
+}
+
+// One value head's recurrence, for any state size (delta_update in
+// model_delta.emerald is the 128 x 128 form of the oracle's AVX2 kernel).
+priv fn rt_delta_head(mut s: Vec<f32>, v: [f32], k: [f32], q: [f32], decay: f32, beta: f32, scale: f32) -> Vec<f32> {
+    let dk = k.len()
+    let o: Vec<f32> = Vec.filled(v.len(), 0.0)
+    for i in 0..s.len() { s[i] = s[i] * decay }
+    for j in 0..v.len() {
+        let sk: f32 = 0.0
+        for i in 0..dk { sk = sk + s[j * dk + i] * k[i] }
+        let d = beta * (v[j] - sk)
+        for i in 0..dk { s[j * dk + i] = s[j * dk + i] + d * k[i] }
+        let y: f32 = 0.0
+        for i in 0..dk { y = y + s[j * dk + i] * q[i] }
+        o[j] = y * scale
+    }
+    o
+}
+
+// SwiGLU over rows [from, from + nff) of gate and up and [dfrom, ..) of down.
+priv fn rt_swiglu(w: Weights, gate: RtMat, up: RtMat, down: RtMat, e: u64, nff: u64, n_embd: u64, h: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let a = rt_mv_rows(w, gate, e * nff, nff, h)
+    let u = rt_mv_rows(w, up, e * nff, nff, h)
+    for i in 0..nff { a[i] = silu(a[i]) * u[i] }
+    rt_mv_rows(w, down, e * n_embd, n_embd, a)
+}
+
+// Router scores, top-k and normalized weights.
+pub fn rt_route(m: RtModel, il: u64, h: [f32]) -> Vec<(u64, f32)> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let p = rt_mv(m.w, l.router, h)
+    if c.router_sigmoid || c.arch == "minicpm5_moe" {
+        for i in 0..p.len() { p[i] = sigmoid(p[i]) }
+    } else {
+        softmax(mut p)
+    }
+    let bias: Option<Vec<f32>> = if l.router_bias.len() > 0 { .Some(l.router_bias.clone()) } else { .None }
+    select_experts(p, bias, c.n_expert_used, c.expert_weights_scale)
+}
+
+priv fn rt_ffn(m: RtModel, il: u64, h: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let l = m.layers[il]
+    let ne = m.cfg.n_embd
+    if !l.moe { return rt_swiglu(m.w, l.ff_gate, l.ff_up, l.ff_down, 0, l.ff_up.rows, ne, h) }
+    let nff = l.ff_up.rows / m.cfg.n_expert
+    let y: Vec<f32> = Vec.filled(ne, 0.0)
+    for r in rt_route(m, il, h) {
+        let o = rt_swiglu(m.w, l.ff_gate, l.ff_up, l.ff_down, r.0, nff, ne, h)
+        for i in 0..ne { y[i] = y[i] + r.1 * o[i] }
+    }
+    if rt_present(l.sh_up) {
+        // Flint's shared expert is always on; Qwen's has a sigmoid gate.
+        let s: f32 = if rt_present(l.sh_router) { sigmoid(rt_mv(m.w, l.sh_router, h)[0]) } else { 1.0 }
+        let o = rt_swiglu(m.w, l.sh_gate, l.sh_up, l.sh_down, 0, l.sh_up.rows, ne, h)
+        for i in 0..ne { y[i] = y[i] + s * o[i] }
+    }
+    y
+}
+
+// ---------------------------------------------------------------------------
+// The model.
+// ---------------------------------------------------------------------------
+
+// Run one token. Returns the last hidden state (before output_norm).
+pub fn rt_step_hidden(m: RtModel, mut st: RtState, token: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let x = rt_row(m.w, m.embd, std.num.min(token, m.embd.rows - 1))
+    for il in 0..m.layers.len() {
+        let h = rt_norm(x, m.layers[il].attn_norm, m.cfg.eps)
+        let mix = if m.layers[il].delta { rt_deltanet(m, il, h, mut st.caches[il]) } else { rt_attention(m, il, h, mut st.caches[il], st.pos) }
+        for i in 0..x.len() { x[i] = x[i] + mix[i] }
+        let hf = rt_norm(x, m.layers[il].ffn_norm, m.cfg.eps)
+        let f = rt_ffn(m, il, hf)
+        for i in 0..x.len() { x[i] = x[i] + f[i] }
+    }
+    st.pos = st.pos + 1
+    x
+}
+
+pub fn rt_logits(m: RtModel, hidden: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    rt_mv(m.w, m.head, rt_norm(hidden, m.out_norm, m.cfg.eps))
+}
+
+pub fn rt_step(m: RtModel, mut st: RtState, token: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    rt_logits(m, rt_step_hidden(m, mut st, token))
+}
+
+// Feed `tokens` and return the logits after the last one.
+pub fn rt_prefill(m: RtModel, mut st: RtState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let hidden: Vec<f32> = Vec.new()
+    for t in tokens { hidden = rt_step_hidden(m, mut st, t) }
+    if hidden.len() == 0 { return hidden }
+    rt_logits(m, hidden)
+}

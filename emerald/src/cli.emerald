@@ -1,0 +1,356 @@
+// EmeraldStrata — emerald/src/cli.emerald
+//
+// The emeraldstrata command: info, tokenize, score and generate over the CPU
+// runtime. The option names and output forms are those of upstream
+// RustingStrata src/main.rs (v1.9.1) so the two binaries can be compared;
+// options of the oracle that are not listed in `usage` do not exist here and
+// are refused, not ignored.
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Runtime command: Copyright (c) 2026 THOX.ai LLC, distributed under the
+// same RustingStrata License 1.0 (see NOTICE.md).
+
+namespace emeraldstrata
+
+pub const CLI_VERSION: str = "0.1.0"
+
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.0: GGUF inference in Emerald, on the CPU
+Uses RustingStrata by Vasyl Trefilov.
+
+usage:
+  emeraldstrata info MODEL.gguf
+  emeraldstrata tokenize --model MODEL.gguf --input TEXT|- [--parse-special]
+  emeraldstrata generate --model MODEL.gguf --prompt TEXT|- [options]
+  emeraldstrata score    --model MODEL.gguf --input FILE.json|- [--full-logits OUT] [--kv f32|f16]
+  emeraldstrata version
+
+generate options:
+  -n N            tokens to generate, at most (default 128)
+  --chat          wrap the prompt as one user turn in the model's chat template
+  --no-think      with --chat, ask the template for a reply without reasoning
+  --kv f32|f16    precision of the KV cache (default f32)
+  --temp T --top-k K --top-p P --min-p P --seed N
+                  sampling; without --temp the file's own settings, else greedy
+"#
+
+pub enum CliFault {
+    Usage { msg: str },
+    Failed { msg: str },
+}
+
+pub struct CliArgs {
+    pub operands: Vec<str>,
+    pub options: Map<str, str>,
+    pub switches: Set<str>,
+}
+
+priv fn one_of(names: [str], a: str) -> bool {
+    for n in names { if n == a { return true } }
+    false
+}
+
+// Split `args` into operands, `--name value` options and switches; an
+// unknown or repeated name is an error.
+pub fn cli_split(args: [str], valued: [str], bare: [str]) -> CliArgs fails { CliFault } {
+    let out = CliArgs { operands: Vec.new(), options: Map.new(), switches: Set.new() }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        if a == "-" || !a.starts_with("-") { out.operands.push(a); continue }
+        if one_of(bare, a) { let _ = out.switches.insert(a); continue }
+        if !one_of(valued, a) { fail .Usage { msg: "unknown option ${a}" } }
+        if i >= args.len() { fail .Usage { msg: "${a} needs a value" } }
+        if out.options.contains(a) { fail .Usage { msg: "${a} given twice" } }
+        out.options.insert(a, args[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+priv fn cli_need(a: CliArgs, name: str) -> str fails { CliFault } {
+    a.options.lookup(name) ?? fail .Usage { msg: "${name} is required" }
+}
+
+priv fn cli_no_operands(a: CliArgs) fails { CliFault } {
+    if a.operands.len() > 0 { fail .Usage { msg: "unexpected argument ${a.operands[0]}" } }
+}
+
+priv fn cli_u64(a: CliArgs, name: str) -> Option<u64> fails { CliFault } {
+    let s = a.options.lookup(name) ?? return .None
+    .Some(std.num.parse_u64(s) ?? fail .Usage { msg: "${name}: '${s}' is not a whole number" })
+}
+
+// A float option inside [lo, hi].
+priv fn cli_f32(a: CliArgs, name: str, lo: f64, hi: f64) -> Option<f32> fails { CliFault } {
+    let s = a.options.lookup(name) ?? return .None
+    let v = std.num.parse_f64(s) ?? fail .Usage { msg: "${name}: '${s}' is not a number" }
+    if !(v >= lo && v <= hi) { fail .Usage { msg: "${name}: ${s} is out of range" } }
+    .Some(v.to_f32())
+}
+
+priv fn cli_kv(a: CliArgs) -> CpuKvPrecision fails { CliFault } {
+    match a.options.lookup("--kv") ?? "f32" {
+        "f32" => .F32,
+        "f16" => .F16,
+        other => fail .Usage { msg: "--kv: '${other}' is not f32 or f16" },
+    }
+}
+
+// The sampler for a run: flags over the file's settings over greedy.
+pub fn cli_sampler(a: CliArgs, meta: Map<str, Value>) -> Sampler fails { CliFault } {
+    let flags = Sampling {
+        temp: cli_f32(a, "--temp", 0.0, 100.0)?,
+        top_k: cli_u64(a, "--top-k")?,
+        top_p: cli_f32(a, "--top-p", 0.0, 1.0)?,
+        min_p: cli_f32(a, "--min-p", 0.0, 1.0)?,
+    }
+    let d = sampling_resolve(flags, sampling_from_meta(meta)).defaults
+    let s = sampler_greedy()
+    s.temp = d.temp
+    s.top_k = d.top_k
+    s.top_p = d.top_p
+    s.min_p = d.min_p
+    s.repeat = d.repeat
+    s.last_n = d.last_n
+    s.rng = try { seed(.Some(cli_u64(a, "--seed")? ?? 0))? } catch {
+        OpsError.Msg { msg } => fail CliFault.Failed { msg: msg },
+        OpsError.NotPorted { what } => fail CliFault.Failed { msg: what },
+        CliFault.Usage { msg } => fail CliFault.Usage { msg: msg },
+        CliFault.Failed { msg } => fail CliFault.Failed { msg: msg },
+    }
+    s
+}
+
+priv fn cli_text(arg: str) -> str needs { std.sys.Stdio } fails { CliFault, std.sys.IoError } {
+    if arg != "-" { return arg.clone() }
+    let b = std.sys.Stdio.read_all_bytes(16 << 20)?
+    b.to_str() ?? fail CliFault.Failed { msg: "standard input is not UTF-8" }
+}
+
+priv fn cli_open(path: str) -> Gguf needs { std.sys.Fs } fails { CliFault, std.sys.IoError } {
+    try { rt_open_gguf(path)? } catch {
+        // The truncation message already names the file.
+        RuntimeError.Msg { msg } => fail CliFault.Failed { msg: if msg.starts_with(path) { msg } else { "${path}: ${msg}" } },
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind: kind },
+    }
+}
+
+priv fn cli_bpe(g: Gguf) -> BpeTokenizer fails { CliFault } {
+    try { bpe_from_gguf(g)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+}
+
+priv fn cli_encode(t: BpeTokenizer, text: str, special: bool) -> Vec<u64> fails { CliFault } {
+    try { bpe_encode_special(t, text, special)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+}
+
+priv fn cli_load(move g: Gguf) -> RtModel fails { CliFault } {
+    try { rt_load(move g)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+}
+
+priv fn u64_list(xs: [u64]) -> str {
+    let s: str = "["
+    for i in 0..xs.len() {
+        if i > 0 { s.push(",") }
+        s.push("${xs[i]}")
+    }
+    s.push("]")
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Commands.
+// ---------------------------------------------------------------------------
+
+// The facts of a file, its tensor types, and whether this runtime runs it.
+pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
+    if rt_foreign_arch(g) is .Some(why) { fail .Failed { msg: why } }
+    let c = try { model_config_from_gguf(g)? } catch {
+        ConfigError.Unsupported { msg } | ConfigError.Missing { msg } => fail CliFault.Failed { msg: msg },
+    }
+    let deltas: u64 = 0
+    for k in c.layers { if k == .Delta { deltas = deltas + 1 } }
+    let s: str = ""
+    s.push("architecture  ${c.arch}\n")
+    s.push("layers        ${c.n_layer}")
+    if deltas > 0 { s.push(" (${deltas} DeltaNet)") }
+    s.push("\nembedding     ${c.n_embd}\n")
+    s.push("heads         ${c.n_head} query, ${c.n_head_kv} key/value, ${c.head_dim} wide\n")
+    if c.n_expert > 0 { s.push("experts       ${c.n_expert}, ${c.n_expert_used} per token\n") }
+    s.push("vocabulary    ${c.n_vocab}\n")
+    s.push("file bytes    ${g.data.len()}\n")
+    s.push("tensors       ${g.tensors.len()}\n")
+    let names: Vec<str> = Vec.new()
+    let counts: Map<str, u64> = Map.new()
+    for k in g.tensors.keys_view() {
+        let t = g.tensors.lookup(k) ?? continue
+        let ty = try { ggml_name(ggml_from_u32(t.ty.to_u64())?) } catch { QuantError.Msg { .. } => "type${t.ty}" }
+        if !counts.contains(ty) { names.push(ty.clone()) }
+        counts.insert(ty.clone(), (counts.lookup(ty) ?? 0) + 1)
+    }
+    names.sort()
+    for n in names { s.push("  ${n}  ${counts.lookup(n) ?? 0}\n") }
+    if rt_refusal(c) is .Some(why) { s.push("runs here     no: ${why}\n") } else { s.push("runs here     yes, on the CPU\n") }
+    s
+}
+
+priv fn cmd_info(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliFault, std.sys.IoError } {
+    let a = cli_split(args, ["--model"], [])?
+    let path = a.options.lookup("--model") ?? (if a.operands.len() == 1 { a.operands[0].clone() } else { fail .Usage { msg: "info needs one MODEL.gguf" } })
+    std.sys.Stdio.write_out(cli_info_text(cli_open(path)?)?)?
+}
+
+priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliFault, std.sys.IoError } {
+    let a = cli_split(args, ["--model", "--input"], ["--parse-special"])?
+    cli_no_operands(a)?
+    let path = cli_need(a, "--model")?
+    let text = cli_text(cli_need(a, "--input")?)?
+    let t = cli_bpe(cli_open(path)?)?
+    std.sys.Stdio.write_out("{\"tokens\":${u64_list(cli_encode(t, text, a.switches.contains("--parse-special"))?)}}\n")?
+}
+
+// The oracle's score: feed the prompt, then the continuation, and record the
+// logits that predict each continuation token.
+priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
+    let a = cli_split(args, ["--model", "--input", "--full-logits", "--kv"], [])?
+    cli_no_operands(a)?
+    let path = cli_need(a, "--model")?
+    let src = cli_need(a, "--input")?
+    let kv = cli_kv(a)?
+    let text = if src == "-" { cli_text("-")? } else {
+        std.text.from_utf8(std.sys.Fs.read(src)?) ?? fail CliFault.Failed { msg: "${src} is not UTF-8" }
+    }
+    let input = try { score_parse_input(text)? } catch { ScoreError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+    let full = a.options.lookup("--full-logits")
+    if full is .Some(p) && std.sys.Fs.exists(p)? { fail .Failed { msg: "--full-logits ${p} already exists" } }
+    let m = cli_load(cli_open(path)?)?
+    let prompt: Vec<u64> = [id.to_u64() for id in input.prompt]
+    let cont: Vec<u64> = [id.to_u64() for id in input.continuation]
+    for id in prompt { cli_check_id(m, id)? }
+    for id in cont { cli_check_id(m, id)? }
+    let st = rt_state_new(m.cfg, kv)
+    let logits = rt_prefill(m, mut st, prompt)
+    let bytes: Vec<u8> = Vec.new()
+    let am: Vec<u64> = Vec.new()
+    let tops: str = "["
+    for i in 0..cont.len() {
+        if i > 0 { logits = rt_step(m, mut st, cont[i - 1]) }
+        if full.is_some() { bytes.push_bytes(score_write_logits_f32_le(logits)) }
+        let (_, best, top) = try { score_record(score_sink_none(), logits)? } catch { ScoreError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+        am.push(best)
+        if i > 0 { tops.push(",") }
+        tops.push("[")
+        for j in 0..top.len() {
+            if j > 0 { tops.push(",") }
+            tops.push("[${top[j].0},${top[j].1}]")
+        }
+        tops.push("]")
+    }
+    tops.push("]")
+    if full is .Some(p) { std.sys.Fs.write(p, bytes)? }
+    std.sys.Stdio.write_out("{\"argmax\":${u64_list(am)},\"top5\":${tops}}\n")?
+}
+
+priv fn cli_check_id(m: RtModel, id: u64) fails { CliFault } {
+    if id >= rt_vocab(m) { fail .Failed { msg: "token id ${id} out of range (vocabulary has ${rt_vocab(m)} tokens)" } }
+}
+
+// One user turn in the model's own chat format. Templates the ported table
+// does not know are refused: a guess would change the reply silently.
+pub fn cli_chat_prompt(g: Gguf, user: str, think: bool) -> str fails { CliFault } {
+    let src = rt_meta_str(g, "tokenizer.chat_template")
+    if src is .None { fail .Failed { msg: "the file has no chat template; run without --chat" } }
+    chat_template_prompt(chat_template_detect(src), [chat_msg_new("user", user)], Vec.new(), think, false, true)
+}
+
+// How many bytes of `b` end on a whole UTF-8 character.
+pub fn utf8_whole(b: [u8]) -> u64 {
+    let n = b.len()
+    let back: u64 = 1
+    while back <= 3 && back <= n {
+        let c = b[n - back]
+        if c >= 192 {
+            let need: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+            return if need > back { n - back } else { n }
+        }
+        if c < 128 { return n }
+        back = back + 1
+    }
+    n
+}
+
+priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
+    let a = cli_split(args, ["--model", "--prompt", "-n", "--kv", "--temp", "--top-k", "--top-p", "--min-p", "--seed"], ["--chat", "--no-think"])?
+    cli_no_operands(a)?
+    let path = cli_need(a, "--model")?
+    let kv = cli_kv(a)?
+    let n = cli_u64(a, "-n")? ?? 128
+    if a.switches.contains("--no-think") && !a.switches.contains("--chat") { fail .Usage { msg: "--no-think needs --chat" } }
+    let text = cli_text(cli_need(a, "--prompt")?)?
+    let g = cli_open(path)?
+    let sampler = cli_sampler(a, g.meta)?
+    let t = cli_bpe(g)?
+    let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"))? } else { text }
+    let ids = cli_encode(t, prompt, false)?
+    if ids.len() == 0 { fail .Failed { msg: "empty prompt" } }
+    let m = cli_load(move g)?
+    let st = rt_state_new(m.cfg, kv)
+    let t0 = std.perf.now_ns()
+    let logits = rt_prefill(m, mut st, ids)
+    let t1 = std.perf.now_ns()
+    let held: Vec<u8> = Vec.new()
+    let made: u64 = 0
+    while made < n {
+        let (next_sampler, id) = try { sampler_pick(move sampler, logits)? } catch {
+            OpsError.Msg { msg } => fail CliFault.Failed { msg: msg },
+            OpsError.NotPorted { what } => fail CliFault.Failed { msg: what },
+        }
+        sampler = next_sampler
+        made = made + 1
+        if t.tok.eos.contains(id) { break }
+        held.push_bytes(tokenizer_bytes_of(t.tok, id))
+        let whole = utf8_whole(held)
+        std.sys.Stdio.write_out(held.view_of()[0..whole])?
+        held = held.slice(whole, held.len())
+        if made < n { logits = rt_step(m, mut st, id) }
+    }
+    if held.len() > 0 { std.sys.Stdio.write_out(std.text.from_utf8_lossy(held))? }
+    std.sys.Stdio.write_out("\n")?
+    let t2 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("prompt ${ids.len()} tok ${rate(ids.len(), t1 - t0)} tok/s | gen ${made} tok ${rate(made, t2 - t1)} tok/s")
+}
+
+// `n` per `ns` nanoseconds, to two decimals.
+pub fn rate(n: u64, ns: u64) -> str {
+    if ns == 0 { return "0.00" }
+    let c = (n.to_f64() * 1e11 / ns.to_f64()).to_u64()
+    let frac = c % 100
+    "${c / 100}.${if frac < 10 { "0" } else { "" }}${frac}"
+}
+
+pub fn cli_run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
+    if args.len() == 0 { fail .Usage { msg: "no command given" } }
+    let rest = args[1..args.len()]
+    match args[0].clone() {
+        "info" => cmd_info(rest)?,
+        "tokenize" => cmd_tokenize(rest)?,
+        "score" => cmd_score(rest)?,
+        "generate" => cmd_generate(rest)?,
+        "version" | "--version" | "-V" => std.sys.Stdio.write_out("emeraldstrata ${CLI_VERSION}\n")?,
+        "help" | "--help" | "-h" => std.sys.Stdio.write_out(CLI_USAGE)?,
+        other => fail .Usage { msg: "unknown command ${other}" },
+    }
+}
+
+// Exit status: 0 done, 1 failed, 2 a request that makes no sense.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            cli_run(std.os.args())?
+            0
+        } catch {
+            CliFault.Usage { msg } => { std.sys.Stdio.eprintln("emeraldstrata: ${msg}\nRun `emeraldstrata help` for usage."); 2 },
+            CliFault.Failed { msg } => { std.sys.Stdio.eprintln("emeraldstrata: ${msg}"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("emeraldstrata: ${path}: ${kind}"); 1 },
+        }
+    }
+}

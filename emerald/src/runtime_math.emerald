@@ -1,0 +1,261 @@
+// EmeraldStrata — emerald/src/runtime_math.emerald
+//
+// expf, log1pf, sinf and cosf with the results the Rust oracle gets on Linux, so that
+// logits can be compared bit for bit. Rust's f32 methods call the
+// platform's C library; Blood's own are accurate but often round the last bit
+// differently, and one changed bit spreads through
+// every later layer.
+//
+// expf32 follows the published algorithm of Arm Optimized Routines' expf
+// (also glibc's since 2.27): reduce to 2^(k/32) * 2^r in f64, a cubic for
+// 2^r, round once. sinf32 and cosf32 are from the same library: reduce by
+// pi/2 in f64 (with 4/pi as an integer from 120 up), then a polynomial. Arm Optimized Routines is Copyright (c) 2017-2024 Arm
+// Limited, MIT licensed. log1pf32 follows FreeBSD msun / fdlibm s_log1pf,
+// Copyright (c) 1993 Sun Microsystems, Inc. See NOTICE.md.
+// This file: Copyright (c) 2026 THOX.ai LLC, distributed under the
+// RustingStrata License 1.0.
+
+namespace emeraldstrata
+
+// 2^(i/32) as f64 bits, less i << 47, so that adding k << 47 for any
+// k = i mod 32 yields 2^(k/32).
+const EXP32_TABLE: [u64; 32] = [
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
+    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
+    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
+    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
+    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
+    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+]
+
+// 0x1.71547652b82fep+0 * 32 and the cubic's coefficients, as f64 bits.
+const EXP32_INV_LN2N: u64 = 0x40471547652b82fe
+const EXP32_C0: u64 = 0x3ebc6af84b912394
+const EXP32_C1: u64 = 0x3f2ebfce50fac4f3
+const EXP32_C2: u64 = 0x3f962e42ff0c52d6
+
+// e^x.
+@overflow(wrap)
+pub fn expf32(x: f32) -> f32 {
+    let ax = std.f32.to_bits(x) & 0x7fffffff
+    if ax > 0x7f800000 { return x + x }
+    if x > 88.72283 { return std.f32.INFINITY }
+    if x < -103.97208 { return 0.0 }
+    let z = std.f64.from_bits(EXP32_INV_LN2N) * x.to_f64()
+    // Round to the nearest integer, ties to even, by adding 1.5 * 2^52.
+    let shift: f64 = 6755399441055744.0
+    let kd = z + shift
+    let ki = std.f64.to_bits(kd)
+    let r = z - (kd - shift)
+    let s = std.f64.from_bits(EXP32_TABLE[ki % 32] + (ki << 47))
+    let hi = std.f64.from_bits(EXP32_C0) * r + std.f64.from_bits(EXP32_C1)
+    let lo = std.f64.from_bits(EXP32_C2) * r + 1.0
+    ((hi * (r * r) + lo) * s).to_f32()
+}
+
+// ln(1 + x), in f32 throughout as in fdlibm.
+pub fn log1pf32(x: f32) -> f32 {
+    let hx = std.f32.to_bits(x)
+    let ax = hx & 0x7fffffff
+    if x != x { return x }
+    if x <= -1.0 { return if x == -1.0 { std.f32.NEG_INFINITY } else { std.f32.from_bits(0x7fc00000) } }
+    if ax >= 0x7f800000 { return x }
+    let ln2_hi = std.f32.from_bits(0x3f317180)
+    let ln2_lo = std.f32.from_bits(0x3717f7d1)
+    if ax < 0x31000000 { return if ax < 0x24800000 { x } else { x - x * x * 0.5 } }
+    // 1 + x = 2^k (1 + f), with c the correction for rounding 1 + x.
+    let k: i32 = 0
+    let f = x
+    let c: f32 = 0.0
+    let hu: u32 = 1
+    let small = if x > 0.0 { hx < 0x3ed413d7 } else { hx <= 0xbe95f61f }
+    if !small {
+        let u = 1.0 + x
+        let ub = std.f32.to_bits(u)
+        k = (ub >> 23).to_i32() - 127
+        c = (if k > 0 { 1.0 - (u - x) } else { x - (u - 1.0) }) / u
+        hu = ub & 0x007fffff
+        if hu < 0x3504f7 {
+            u = std.f32.from_bits(hu | 0x3f800000)
+        } else {
+            k = k + 1
+            u = std.f32.from_bits(hu | 0x3f000000)
+            hu = (0x00800000 - hu) >> 2
+        }
+        f = u - 1.0
+    }
+    let kf = k.to_f32()
+    let hfsq: f32 = 0.5 * f * f
+    if hu == 0 {
+        if f == 0.0 { return if k == 0 { 0.0 } else { kf * ln2_hi + (c + kf * ln2_lo) } }
+        let r = hfsq * (1.0 - 0.6666667 * f)
+        return if k == 0 { f - r } else { kf * ln2_hi - ((r - (kf * ln2_lo + c)) - f) }
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let lp: [u32; 7] = [0x3f2aaaab, 0x3ecccccd, 0x3e924925, 0x3e638e29, 0x3e3a3325, 0x3e1cd04f, 0x3e178897]
+    let r: f32 = std.f32.from_bits(lp[6])
+    for i in 0..6 { r = std.f32.from_bits(lp[5 - i]) + z * r }
+    r = z * r
+    if k == 0 { f - (hfsq - s * (hfsq + r)) } else { kf * ln2_hi - ((hfsq - (s * (hfsq + r) + (kf * ln2_lo + c))) - f) }
+}
+
+// 4/pi: 32-bit windows, each eight bits further on.
+const INV_PIO4: [u32; 24] = [
+    0x000000a2, 0x0000a2f9, 0x00a2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44,
+    0x6e4e4415, 0x4e441529, 0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1,
+    0x2757d1f5, 0x57d1f534, 0xd1f534dd, 0xf534ddc0, 0x34ddc0db, 0xddc0db62,
+    0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041,
+]
+
+// Polynomial coefficients as f64 bits: sine s1 to s3, cosine c1 to c4.
+const SIN32: [u64; 3] = [0xbfc555545995a603, 0x3f81107605230bc4, 0xbf2994eb3774cf24]
+const COS32: [u64; 4] = [0xbfdffffffd0c621c, 0x3fa55553e1068f19, 0xbf56c087e89a359d, 0x3ef99343027bf8c3]
+
+// sin (or cos) of a reduced argument; `n` counts quarter turns.
+priv fn sincos_poly(x: f64, n: u64, negate_cos: bool) -> f32 {
+    let x2 = x * x
+    if n % 2 == 0 {
+        let x3 = x * x2
+        let a = std.f64.from_bits(SIN32[1]) + x2 * std.f64.from_bits(SIN32[2])
+        let b = x + x3 * std.f64.from_bits(SIN32[0])
+        return (b + (x3 * x2) * a).to_f32()
+    }
+    let x4 = x2 * x2
+    let hi = std.f64.from_bits(COS32[2]) + x2 * std.f64.from_bits(COS32[3])
+    let lo = 1.0 + x2 * std.f64.from_bits(COS32[0])
+    let y = ((lo + x4 * std.f64.from_bits(COS32[1])) + (x4 * x2) * hi).to_f32()
+    if negate_cos { -y } else { y }
+}
+
+// The argument less a whole number of quarter turns, that number, and the one
+// that picks the sign (the large path works on |x|).
+@overflow(wrap)
+priv fn reduce_pio2(x: f32) -> (f64, u64, u64) {
+    let bits = std.f32.to_bits(x)
+    let top = (bits & 0x7fffffff) >> 20
+    // Below the 12-bit prefix of pi/4 there is nothing to take off.
+    if top < 0x3f4 { return (x.to_f64(), 0, 0) }
+    if top < 0x42f {
+        let r = x.to_f64() * std.f64.from_bits(0x41645f306dc9c883)
+        let n = (r.to_i32() + 0x800000) >> 24
+        let turns = (n & 3).to_u64()
+        return (x.to_f64() - n.to_f64() * std.f64.from_bits(0x3ff921fb54442d18), turns, turns)
+    }
+    let at = ((bits >> 26) & 15).to_u64()
+    let m = (((bits & 0xffffff) | 0x800000) << ((bits >> 23) & 7)).to_u64()
+    let r0 = (m * INV_PIO4[at].to_u64()) & 0xffffffff
+    let r2 = m * INV_PIO4[at + 8].to_u64()
+    let sum = ((r2 >> 32) | (r0 << 32)) + m * INV_PIO4[at + 4].to_u64()
+    let n = (sum + (1 << 61)) >> 62
+    let rest = (sum - (n << 62)).to_i64()
+    (rest.to_f64() * std.f64.from_bits(0x3c1921fb54442d18), n, n + (bits >> 31).to_u64())
+}
+
+priv fn sincos32(x: f32, cos: bool) -> f32 {
+    let ax = std.f32.to_bits(x) & 0x7fffffff
+    if ax >= 0x7f800000 { return x - x }
+    if ax < 0x39800000 { return if cos { 1.0 } else { x } }
+    let (r, n, sign) = reduce_pio2(x)
+    let q = sign % 4
+    let signed = if q == 1 || q == 2 { -r } else { r }
+    sincos_poly(signed, if cos { n + 1 } else { n }, q >= 2)
+}
+
+pub fn sinf32(x: f32) -> f32 { sincos32(x, false) }
+
+pub fn cosf32(x: f32) -> f32 { sincos32(x, true) }
+
+test "expf32 returns glibc's bits" {
+    let cases: [(u32, u32)] = [
+        (0x00000000, 0x3f800000),
+        (0x3f800000, 0x402df854),
+        (0xbf800000, 0x3ebc5ab2),
+        (0x3f000000, 0x3fd3094c),
+        (0xbeaaaaab, 0x3f376e98),
+        (0x41200000, 0x46ac14ee),
+        (0xc1a40000, 0x30abd1d8),
+        (0x42b16666, 0x7f7a37fc),
+        (0xc2af0000, 0x006cb2bc),
+        (0xc2c88000, 0x00000015),
+        (0x40490fdb, 0x41b92025),
+        (0xb8d1b717, 0x3f7ff972),
+    ]
+    for c in cases { assert std.f32.to_bits(expf32(std.f32.from_bits(c.0))) == c.1 }
+    assert expf32(89.0) == std.f32.INFINITY
+    assert expf32(-104.0) == 0.0
+    assert expf32(std.f32.INFINITY) == std.f32.INFINITY
+    assert expf32(std.f32.NEG_INFINITY) == 0.0
+}
+
+test "log1pf32 returns glibc's bits" {
+    let cases: [(u32, u32)] = [
+        (0x3089705f, 0x3089705f),
+        (0x3727c5ac, 0x3727c575),
+        (0x3dcccccd, 0x3dc331fc),
+        (0xbdcccccd, 0xbdd7c741),
+        (0xbe947ae1, 0xbeaf5ae3),
+        (0xbe99999a, 0xbeb69e1a),
+        (0x3ed1eb85, 0x3eafeafd),
+        (0x3ed70a3d, 0x3eb3894c),
+        (0x3f800000, 0x3f317218),
+        (0x40200000, 0x3fa05a8a),
+        (0x447a0000, 0x40dd1485),
+        (0x4d8f0d18, 0x419c2783),
+        (0xbf7fbe77, 0xc0dd0c70),
+        (0x60ad78ec, 0x423834f1),
+    ]
+    for c in cases { assert std.f32.to_bits(log1pf32(std.f32.from_bits(c.0))) == c.1 }
+}
+
+test "sinf32 returns glibc's bits" {
+    let cases: [(u32, u32)] = [
+        (0x3727c5ac, 0x3727c5ac),
+        (0x3e99999a, 0x3e974e6d),
+        (0xbe99999a, 0xbe974e6d),
+        (0x3f48f5c3, 0x3f34f27f),
+        (0x3f4a3d71, 0x3f35d9b7),
+        (0x3fcccccd, 0x3f7fe40e),
+        (0xc0200000, 0xbf193578),
+        (0x404ccccd, 0xbd6f19c7),
+        (0x40800000, 0xbf41bdcf),
+        (0x40b00000, 0xbf349e4a),
+        (0xc0c00000, 0x3e8f0f8c),
+        (0x42c88000, 0xbe8df805),
+        (0x42efcccd, 0x3efe2bff),
+        (0x42f10000, 0x3f665e1a),
+        (0xc2f20000, 0xbf7fb25b),
+        (0x447a3000, 0x3f7d0507),
+        (0xc6ea6100, 0x3f7d877f),
+        (0x49742400, 0xbeb33259),
+        (0x4f32d05e, 0x3f7cac5a),
+    ]
+    for c in cases { assert std.f32.to_bits(sinf32(std.f32.from_bits(c.0))) == c.1 }
+}
+
+test "cosf32 returns glibc's bits" {
+    let cases: [(u32, u32)] = [
+        (0x3727c5ac, 0x3f800000),
+        (0x3e99999a, 0x3f7490ef),
+        (0xbe99999a, 0x3f7490ef),
+        (0x3f48f5c3, 0x3f351765),
+        (0x3f4a3d71, 0x3f342f35),
+        (0x3fcccccd, 0xbcef33e3),
+        (0xc0200000, 0xbf4d17bf),
+        (0x404ccccd, 0xbf7f903f),
+        (0x40800000, 0xbf275530),
+        (0x40b00000, 0x3f356b62),
+        (0xc0c00000, 0x3f75cdb8),
+        (0x42c88000, 0x3f75f639),
+        (0x42efcccd, 0x3f5e3a4d),
+        (0x42f10000, 0x3edf4f36),
+        (0xc2f20000, 0xbd47537e),
+        (0x447a3000, 0xbe1bcc54),
+        (0xc6ea6100, 0xbe0dec98),
+        (0x49742400, 0x3f6fcefd),
+        (0x4f32d05e, 0xbe248bfc),
+    ]
+    for c in cases { assert std.f32.to_bits(cosf32(std.f32.from_bits(c.0))) == c.1 }
+}
