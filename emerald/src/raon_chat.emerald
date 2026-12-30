@@ -1,0 +1,689 @@
+// EmeraldStrata — emerald/src/raon_chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/raon/chat.rs (397 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 16): PURE SURFACE complete, with the
+// oracle's one test ported verbatim (template_and_calls,
+// all four assertion groups).
+//   - raon_render: the ChatML SFT template in full — the
+//     tools header (the tools themselves arrive as
+//     caller-supplied dump texts, the nemochonk_chat
+//     precedent: Json::dump has no Blood equivalent; the
+//     header text, the first-system fold-in and the
+//     IM_END close are the oracle's byte-for-byte), the
+//     system/user blocks, the assistant split (explicit
+//     reasoning, or a leading <think>...</think> block
+//     split with the oracle's newline-only trims), the
+//     preserve/thinking truncation rule over the last
+//     non-tool-response user index, tool_call rendering
+//     (call arguments arrive as (key, rendered value)
+//     pairs: the oracle renders v.as_str() or v.dump()
+//     per value, which the caller supplies), the tool
+//     role grouping into one user block, and the final
+//     assistant open with THINK_OPEN / THINK_EMPTY.
+//   - raon_parse_calls: complete over a hand-rolled JSON
+//     validator — parse_after_think's exact control flow
+//     (open-match, close-span filter, after-close scan),
+//     the block scanner with the oracle's continue /
+//     hard-fail split (a missing <tool_call> prefix or
+//     close tag fails the whole parse; a malformed
+//     function block is skipped), valid_tool_name, and
+//     the parameter reader. Argument values: a value
+//     that parses as JSON is kept as its source text and
+//     anything else becomes a JSON string, then the
+//     object is emitted compact with keys sorted (the
+//     oracle builds a serde_json::Map, whose default
+//     ordering is sorted; duplicate keys keep the last
+//     value). Declared differences: valid JSON is kept
+//     verbatim where serde would re-emit it normalised
+//     (string escapes / number spellings inside nested
+//     values can differ in edge cases), and the
+//     whitespace tests in the trims are ASCII (the
+//     oracle's are Unicode).
+//   - decode's pure decisions: raon_spec_on (the
+//     STRATA_RAON_SPEC / STRATA_SPEC resolution arrives
+//     as a caller-supplied value; a grammar limit turns
+//     speculation off), raon_gen_len, raon_prompt_ok,
+//     raon_prefix_keep (the chat/serve prefix-reuse
+//     rule) and raon_emit_check (the decode emit gate:
+//     no trailing U+FFFD, growth past `shown`, and a
+//     char boundary at `shown`).
+//
+// NOT PORTED (declared): decode's loop itself and the
+// generate / chat / serve bodies — RaonModel and
+// RaonDFlash execution, the tokenizer, the grammar
+// Constraint (its presence is a supplied flag above;
+// the install point is recorded, the inkling2/nemochonk
+// precedent), gpu_defaults (re-exported from
+// deepseek::chat in the oracle; the device defaults are
+// CUDA-bound), the ngram suffix draft, stdin/stdout and
+// the HTTP/SSE server runtime. No server or device
+// execution is claimed.
+
+namespace emeraldstrata
+
+pub const RAON_IM_START: str = "<|im_start|>"
+pub const RAON_IM_END: str = "<|im_end|>"
+pub const RAON_THINK_OPEN: str = "<think>\n"
+pub const RAON_THINK_EMPTY: str = "<think></think>\n\n"
+pub const RAON_THINK_END: str = "</think>"
+pub const RAON_CALL_TAG: str = "<tool_call>"
+
+@derive(Show)
+pub struct RaonCall {
+    pub name: str,
+    // (key, rendered value) pairs in client order.
+    pub args: Vec<(str, str)>,
+}
+
+@derive(Show)
+pub struct RaonMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<RaonCall>,
+}
+
+pub fn raon_msg_new(role: str, content: str) -> RaonMsg {
+    RaonMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new() }
+}
+
+priv fn raon_cat(a: str, b: str) -> str { std.text.join([a.clone(), b.clone()], "") }
+
+priv fn raon_is_ws_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+// trim_start over ASCII whitespace (see the header).
+priv fn raon_trim_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && raon_is_ws_byte(b[i]) { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+// trim_matches('\n') / trim_start_matches('\n'): the
+// newline-only trims of the assistant think split.
+priv fn raon_trim_newlines(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && b[i] == 10 { i = i + 1 }
+    let j = b.len()
+    while j > i && b[j - 1] == 10 { j = j - 1 }
+    s[i..j].clone()
+}
+
+priv fn raon_trim_start_newlines(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && b[i] == 10 { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn raon_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+priv fn raon_split_once(s: str, needle: str) -> Option<(str, str)> {
+    if raon_find_from(s.clone(), needle.clone(), 0) is .Some(p) {
+        .Some((s[0..p].clone(), s[p + needle.len()..s.len()].clone()))
+    } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// render
+// ---------------------------------------------------------------------------
+
+// Render messages + optional tools using KRAFTON Raon-1
+// mini's ChatML SFT template. `tool_dumps` are the
+// tools' dump() texts in order (see the header).
+pub fn raon_render(msgs: [RaonMsg], tool_dumps: [str], think: bool, preserve: Option<bool>) -> str {
+    let truncate_history = if preserve is .Some(p) { !p } else { false }
+    let parts: Vec<str> = Vec.new()
+    let has_tools = !tool_dumps.is_empty()
+    let first_sys = !msgs.is_empty() && msgs[0].role == "system"
+    if has_tools {
+        parts.push(raon_cat(RAON_IM_START, "system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"))
+        for t in tool_dumps {
+            parts.push("\n")
+            parts.push(t.clone())
+        }
+        parts.push("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
+        if first_sys {
+            let c = std.text.trim(msgs[0].content.clone())
+            if !c.is_empty() {
+                parts.push("\n\n")
+                parts.push(c)
+            }
+        }
+        parts.push(raon_cat(RAON_IM_END, "\n"))
+    } else if first_sys {
+        parts.push(raon_cat(RAON_IM_START, "system\n"))
+        parts.push(std.text.trim(msgs[0].content.clone()))
+        parts.push(raon_cat(RAON_IM_END, "\n"))
+    }
+    let last_query_idx = if msgs.is_empty() { 0 } else { msgs.len() - 1 }
+    let ri = msgs.len()
+    while ri > 0 {
+        ri = ri - 1
+        let m = msgs[ri]
+        if m.role == "user" {
+            let c = std.text.trim(m.content.clone())
+            if !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>")) {
+                last_query_idx = ri
+                break
+            }
+        }
+    }
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        let content = std.text.trim(m.content.clone())
+        if m.role == "system" {
+            if i > 0 {
+                parts.push(raon_cat(RAON_IM_START, "system\n"))
+                parts.push(content.clone())
+                parts.push(raon_cat(RAON_IM_END, "\n"))
+            }
+        } else if m.role == "user" {
+            parts.push(raon_cat(RAON_IM_START, "user\n"))
+            parts.push(content.clone())
+            parts.push(raon_cat(RAON_IM_END, "\n"))
+        } else if m.role == "assistant" {
+            let reasoning = ""
+            let body = content.clone()
+            if m.reasoning is .Some(r) {
+                reasoning = r.clone()
+            } else if content.starts_with("<think>") && content.contains(RAON_THINK_END) {
+                if raon_split_once(content.clone(), RAON_THINK_END) is .Some((a, b)) {
+                    reasoning = raon_trim_newlines(a[7..a.len()].clone())
+                    body = raon_trim_start_newlines(b)
+                }
+            }
+            parts.push(raon_cat(RAON_IM_START, "assistant\n"))
+            let keep_r = !truncate_history || i > last_query_idx
+            if keep_r && !std.text.trim(reasoning.clone()).is_empty() {
+                parts.push("<think>\n")
+                parts.push(std.text.trim(reasoning.clone()))
+                parts.push("\n</think>\n\n")
+            } else {
+                parts.push(RAON_THINK_EMPTY.clone())
+            }
+            parts.push(body.clone())
+            for ci in 0..m.calls.len() {
+                let c = m.calls[ci]
+                if ci == 0 {
+                    if !std.text.trim(body.clone()).is_empty() { parts.push("\n\n") }
+                } else {
+                    parts.push("\n")
+                }
+                parts.push("<tool_call>\n<function=")
+                parts.push(c.name.clone())
+                parts.push(">\n")
+                for kv in c.args {
+                    parts.push("<parameter=")
+                    parts.push(kv.0.clone())
+                    parts.push(">\n")
+                    parts.push(kv.1.clone())
+                    parts.push("\n</parameter>\n")
+                }
+                parts.push("</function>\n</tool_call>")
+            }
+            parts.push(raon_cat(RAON_IM_END, "\n"))
+        } else if m.role == "tool" {
+            let prev_tool = i > 0 && msgs[i - 1].role == "tool"
+            let next_tool = i + 1 < msgs.len() && msgs[i + 1].role == "tool"
+            if !prev_tool { parts.push(raon_cat(RAON_IM_START, "user")) }
+            parts.push("\n<tool_response>\n")
+            parts.push(content.clone())
+            parts.push("\n</tool_response>")
+            if !next_tool { parts.push(raon_cat(RAON_IM_END, "\n")) }
+        }
+    }
+    parts.push(raon_cat(RAON_IM_START, "assistant\n"))
+    parts.push(if think { RAON_THINK_OPEN.clone() } else { RAON_THINK_EMPTY.clone() })
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// JSON value handling for parse_calls (see the header)
+// ---------------------------------------------------------------------------
+
+priv fn raon_json_ws(b: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i = i + 1 }
+    i
+}
+
+priv fn raon_json_hex(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn raon_json_string_end(b: [u8], i0: u64) -> Option<u64> {
+    if i0 >= b.len() || b[i0] != 34 { return .None }
+    let j = i0 + 1
+    while j < b.len() {
+        let c = b[j]
+        if c == 34 { return .Some(j + 1) }
+        if c == 92 {
+            if j + 1 >= b.len() { return .None }
+            let e = b[j + 1]
+            if e == 117 {
+                if j + 5 >= b.len() { return .None }
+                for t in 0..4 { if !raon_json_hex(b[j + 2 + t]) { return .None } }
+                j = j + 6
+            } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                j = j + 2
+            } else { return .None }
+        } else if c < 32 { return .None } else { j = j + 1 }
+    }
+    .None
+}
+
+priv fn raon_json_number_end(b: [u8], i0: u64) -> Option<u64> {
+    let j = i0
+    if j < b.len() && b[j] == 45 { j = j + 1 }
+    if j >= b.len() { return .None }
+    if b[j] == 48 {
+        j = j + 1
+    } else if b[j] >= 49 && b[j] <= 57 {
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    } else { return .None }
+    if j < b.len() && b[j] == 46 {
+        j = j + 1
+        if j >= b.len() || !(b[j] >= 48 && b[j] <= 57) { return .None }
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    }
+    if j < b.len() && (b[j] == 101 || b[j] == 69) {
+        j = j + 1
+        if j < b.len() && (b[j] == 43 || b[j] == 45) { j = j + 1 }
+        if j >= b.len() || !(b[j] >= 48 && b[j] <= 57) { return .None }
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 { j = j + 1 }
+    }
+    .Some(j)
+}
+
+priv fn raon_json_kw_end(b: [u8], i0: u64, word: str) -> Option<u64> {
+    let w = std.bytes.of_str(word)
+    if i0 + w.len() > b.len() { return .None }
+    for t in 0..w.len() { if b[i0 + t] != w[t] { return .None } }
+    .Some(i0 + w.len())
+}
+
+priv fn raon_json_value_end(b: [u8], i0: u64) -> Option<u64> {
+    let i = raon_json_ws(b, i0)
+    if i >= b.len() { return .None }
+    let c = b[i]
+    if c == 123 {
+        let j = raon_json_ws(b, i + 1)
+        if j < b.len() && b[j] == 125 { return .Some(j + 1) }
+        let cur = j
+        let done = false
+        while !done {
+            let se = raon_json_string_end(b, cur)?
+            let j2 = raon_json_ws(b, se)
+            if j2 >= b.len() || b[j2] != 58 { return .None }
+            let ve = raon_json_value_end(b, j2 + 1)?
+            let j3 = raon_json_ws(b, ve)
+            if j3 < b.len() && b[j3] == 44 {
+                cur = raon_json_ws(b, j3 + 1)
+            } else if j3 < b.len() && b[j3] == 125 {
+                return .Some(j3 + 1)
+            } else { return .None }
+        }
+        .None
+    } else if c == 91 {
+        let j = raon_json_ws(b, i + 1)
+        if j < b.len() && b[j] == 93 { return .Some(j + 1) }
+        let cur = j
+        let done = false
+        while !done {
+            let ve = raon_json_value_end(b, cur)?
+            let j3 = raon_json_ws(b, ve)
+            if j3 < b.len() && b[j3] == 44 {
+                cur = raon_json_ws(b, j3 + 1)
+            } else if j3 < b.len() && b[j3] == 93 {
+                return .Some(j3 + 1)
+            } else { return .None }
+        }
+        .None
+    } else if c == 34 {
+        raon_json_string_end(b, i)
+    } else if c == 116 {
+        raon_json_kw_end(b, i, "true")
+    } else if c == 102 {
+        raon_json_kw_end(b, i, "false")
+    } else if c == 110 {
+        raon_json_kw_end(b, i, "null")
+    } else {
+        raon_json_number_end(b, i)
+    }
+}
+
+pub fn raon_json_valid(s: str) -> bool {
+    let b = std.bytes.of_str(s.clone())
+    if raon_json_value_end(b.view_of(), 0) is .Some(e) {
+        raon_json_ws(b.view_of(), e) == b.len()
+    } else { false }
+}
+
+priv fn raon_hex_digit(v: u8) -> str {
+    let digits: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    digits[v.to_u64()].clone()
+}
+
+// serde_json::to_string for a string value: quotes,
+// the short escapes, \u00XX for other control bytes,
+// non-ASCII kept raw (flushed as whole runs of the
+// source text so UTF-8 sequences stay intact).
+pub fn raon_json_quote(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let parts: Vec<str> = Vec.new()
+    parts.push("\"")
+    let run = 0u64
+    for i in 0..b.len() {
+        let c = b[i]
+        let esc = if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else if c == 10 { "\\n" } else if c == 13 { "\\r" } else if c == 9 { "\\t" } else if c == 8 { "\\b" } else if c == 12 { "\\f" } else { "" }
+        if !esc.is_empty() {
+            if i > run { parts.push(s[run..i].clone()) }
+            parts.push(esc)
+            run = i + 1
+        } else if c < 32 {
+            if i > run { parts.push(s[run..i].clone()) }
+            parts.push("\\u00")
+            parts.push(raon_hex_digit(c >> 4))
+            parts.push(raon_hex_digit(c & 15))
+            run = i + 1
+        }
+    }
+    if b.len() > run { parts.push(s[run..b.len()].clone()) }
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+// A parameter value as the oracle stores it: the parsed
+// JSON when the trimmed value parses, else the string.
+pub fn raon_json_value_text(val: str) -> str {
+    if raon_json_valid(val.clone()) { val.clone() } else { raon_json_quote(val) }
+}
+
+priv fn raon_str_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a.clone())
+    let bb = std.bytes.of_str(b.clone())
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+    }
+    ab.len() < bb.len()
+}
+
+// The compact object text for one call's arguments:
+// keys sorted (see the header), last value winning.
+pub fn raon_args_json(pairs: [(str, str)]) -> str {
+    let keys: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    for p in pairs {
+        let at = keys.len()
+        for i in 0..keys.len() { if keys[i] == p.0 { at = i } }
+        if at == keys.len() {
+            keys.push(p.0.clone())
+            vals.push(p.1.clone())
+        } else {
+            vals[at] = p.1.clone()
+        }
+    }
+    // Stable insertion sort of the indices by key.
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..keys.len() { idx.push(i) }
+    for i in 1..idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0 && raon_str_lt(keys[cur].clone(), keys[idx[j - 1]].clone()) {
+            idx[j] = idx[j - 1]
+            j = j - 1
+        }
+        idx[j] = cur
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push("{")
+    for n in 0..idx.len() {
+        if n > 0 { parts.push(",") }
+        parts.push(raon_json_quote(keys[idx[n]].clone()))
+        parts.push(":")
+        parts.push(vals[idx[n]].clone())
+    }
+    parts.push("}")
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// parse_calls
+// ---------------------------------------------------------------------------
+
+pub fn raon_valid_tool_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b = std.bytes.of_str(name.clone())
+    for c in b {
+        if raon_is_ws_byte(c) || c == 60 || c == 62 { return false }
+    }
+    true
+}
+
+// The block scanner of parse_calls' closure: scans
+// <tool_call> blocks from byte offset `from`; returns
+// (first valid block start, last valid block end,
+// content before the first tag trimmed, calls) or None
+// when the hard-fail conditions fire or no valid block
+// exists.
+priv fn raon_scan_from(text: str, from: u64) -> Option<(u64, u64, str, Vec<(str, str)>)> {
+    let start = raon_find_from(text.clone(), RAON_CALL_TAG, from)?
+    let rest = text[start..text.len()].clone()
+    let calls: Vec<(str, str)> = Vec.new()
+    let valid_start: Option<u64> = .None
+    let valid_end = start
+    while !raon_trim_start(rest.clone()).is_empty() {
+        let trimmed = raon_trim_start(rest.clone())
+        let block_start = text.len() - trimmed.len()
+        if !trimmed.starts_with(RAON_CALL_TAG) { return .None }
+        let after_open = trimmed[RAON_CALL_TAG.len()..trimmed.len()].clone()
+        let (inner, tail) = raon_split_once(after_open, "</tool_call>")?
+        let block_end = text.len() - tail.len()
+        rest = tail
+        // One function block; every failure below skips
+        // the block (the oracle's `continue`s).
+        let after_fn0 = raon_trim_start(inner.clone())
+        let got_name: Option<str> = .None
+        let got_args = ""
+        if after_fn0.starts_with("<function=") {
+            let after_fn = after_fn0[10..after_fn0.len()].clone()
+            if raon_split_once(after_fn, ">") is .Some((name_raw, fn_rest)) {
+                let name = std.text.trim(name_raw)
+                if raon_valid_tool_name(name.clone()) {
+                    if raon_split_once(fn_rest, "</function>") is .Some((fbody, fn_tail)) {
+                        if std.text.trim(fn_tail).is_empty() {
+                            let pairs: Vec<(str, str)> = Vec.new()
+                            let p_rest = fbody.clone()
+                            let ok = true
+                            while ok && !raon_trim_start(p_rest.clone()).is_empty() {
+                                let t = raon_trim_start(p_rest.clone())
+                                if !t.starts_with("<parameter=") {
+                                    ok = false
+                                } else {
+                                    let after_p = t[11..t.len()].clone()
+                                    if raon_split_once(after_p, ">") is .Some((k_raw, vrest)) {
+                                        let k = std.text.trim(k_raw)
+                                        if k.is_empty() {
+                                            ok = false
+                                        } else if raon_split_once(vrest, "</parameter>") is .Some((val_raw, next_p)) {
+                                            pairs.push((k, raon_json_value_text(std.text.trim(val_raw))))
+                                            p_rest = next_p
+                                        } else { ok = false }
+                                    } else { ok = false }
+                                }
+                            }
+                            if ok {
+                                got_name = .Some(name)
+                                got_args = raon_args_json(pairs.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if got_name is .Some(name2) {
+            if valid_start is .None { valid_start = .Some(block_start) }
+            valid_end = block_end
+            calls.push((name2, got_args.clone()))
+        }
+    }
+    if valid_start is .Some(vs) {
+        .Some((vs, valid_end, std.text.trim(text[from..start].clone()), calls))
+    } else { .None }
+}
+
+// Parse `<tool_call><function=name><parameter=k>v
+// </parameter></function></tool_call>` blocks, after
+// skipping any leading think block (parse_after_think
+// with "<think>" / "</think>").
+pub fn raon_parse_calls(text: str) -> Option<(str, Vec<(str, str)>)> {
+    let trimmed0 = raon_trim_start(text.clone())
+    let open_pos: Option<u64> = if text.starts_with("<think>") {
+        .Some(7)
+    } else if trimmed0.starts_with("<think>") {
+        .Some(text.len() - trimmed0.len() + 7)
+    } else { .None }
+    if open_pos is .Some(pos) {
+        let after = text[pos..text.len()].clone()
+        if raon_find_from(after, RAON_THINK_END, 0) is .Some(rel) {
+            if raon_scan_from(text.clone(), pos + rel + 8) is .Some(r) { return .Some((r.2, r.3)) }
+        }
+        return .None
+    }
+    if raon_find_from(text.clone(), RAON_THINK_END, 0) is .Some(close_pos) {
+        if raon_scan_from(text.clone(), 0) is .Some(r) {
+            if r.0 < close_pos && close_pos + 8 <= r.1 { return .Some((r.2, r.3)) }
+        }
+        if raon_scan_from(text.clone(), close_pos + 8) is .Some(r2) { return .Some((r2.2, r2.3)) }
+        return .None
+    }
+    if raon_scan_from(text.clone(), 0) is .Some(r) { return .Some((r.2, r.3)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// decode's pure decisions
+// ---------------------------------------------------------------------------
+
+// Speculation master switch: a grammar/bias limit turns
+// the drafts off; otherwise the resolved env value
+// (STRATA_RAON_SPEC, falling back to STRATA_SPEC,
+// supplied by the caller) disables only on "0".
+pub fn raon_spec_on(has_limit: bool, env_spec: Option<str>) -> bool {
+    if has_limit { return false }
+    if env_spec is .Some(v) { v != "0" } else { true }
+}
+
+// generate/serve's token budget: n capped by the room
+// left in the context.
+pub fn raon_gen_len(n: u64, max_ctx: u64, ids_len: u64) -> u64 {
+    let room = max_ctx - ids_len
+    if n < room { n } else { room }
+}
+
+// generate's prompt guard: non-empty and inside ctx.
+pub fn raon_prompt_ok(ids_len: u64, max_ctx: u64) -> bool {
+    ids_len > 0 && ids_len < max_ctx
+}
+
+// The prefix-reuse rule of chat/serve: keep the live
+// prefix when the new prompt extends the model's toks.
+pub fn raon_prefix_keep(toks_len: u64, ids_len: u64, ids_start_with_toks: bool) -> Option<u64> {
+    if toks_len < ids_len && ids_start_with_toks { .Some(toks_len) } else { .None }
+}
+
+// decode's emit gate over the text decoded so far: not
+// ending in U+FFFD, longer than what was shown, and
+// `shown` on a char boundary.
+pub fn raon_emit_check(decoded: str, shown: u64) -> bool {
+    if decoded.ends_with("�") { return false }
+    if !(decoded.len() > shown) { return false }
+    if shown == 0 { return true }
+    let b = std.bytes.of_str(decoded.clone())
+    (b[shown] & 192) != 128
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's one test ported verbatim, plus the
+// port's own for the tools header, the call rendering,
+// the tool grouping and the pure decisions.
+// ---------------------------------------------------------------------------
+
+test "raon template and calls" {
+    let user: Vec<RaonMsg> = [raon_msg_new("user", "hi")]
+    assert raon_render(user.view_of(), [], false, .None) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
+    assert raon_render(user.view_of(), [], true, .None) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    let reply = "<think>\nplan\n</think>\n\nok\n\n<tool_call>\n<function=get>\n<parameter=city>\nSeoul\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>"
+    if raon_parse_calls(reply) is .Some(pr) {
+        assert pr.0 == "ok"
+        assert pr.1 == [("get", "{\"city\":\"Seoul\",\"n\":3}")]
+    } else { assert false }
+    // One malformed tool_call block must not discard valid sibling blocks.
+    let mixed = "<tool_call>malformed</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+    if raon_parse_calls(mixed) is .Some(pm2) {
+        assert pm2.0 == ""
+        assert pm2.1 == [("ping", "{}")]
+    } else { assert false }
+    // Multi-turn history with think=true preserves reasoning block properly.
+    let hist: Vec<RaonMsg> = [raon_msg_new("user", "hi"), raon_msg_new("assistant", "<think>\nplan\n</think>\n\nhello"), raon_msg_new("user", "next")]
+    let rendered = raon_render(hist.view_of(), [], true, .Some(false))
+    assert rendered.contains("<|im_start|>assistant\n<think></think>\n\nhello<|im_end|>\n")
+}
+
+test "raon render tools header and calls" {
+    let msgs: Vec<RaonMsg> = [raon_msg_new("system", "Be nice."), raon_msg_new("user", "hi")]
+    let tools: Vec<str> = ["{\"name\":\"get\"}"]
+    let want: Vec<str> = Vec.new()
+    want.push("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>")
+    want.push("\n{\"name\":\"get\"}")
+    want.push("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
+    want.push("\n\nBe nice.")
+    want.push("<|im_end|>\n")
+    want.push("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n")
+    assert raon_render(msgs.view_of(), tools.view_of(), false, .None) == std.text.join(want, "")
+    // An assistant turn with reasoning and one call.
+    let call = RaonCall { name: "get", args: [("city", "Seoul")] }
+    let a = RaonMsg { role: "assistant", content: "answer", reasoning: .Some("plan"), calls: [call] }
+    let hist2: Vec<RaonMsg> = [raon_msg_new("user", "hi"), a]
+    let want2 = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nplan\n</think>\n\nanswer\n\n<tool_call>\n<function=get>\n<parameter=city>\nSeoul\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
+    assert raon_render(hist2.view_of(), [], false, .None) == want2
+}
+
+test "raon render tool grouping" {
+    let msgs: Vec<RaonMsg> = [raon_msg_new("user", "q"), raon_msg_new("tool", "r1"), raon_msg_new("tool", "r2"), raon_msg_new("user", "next")]
+    let want = "<|im_start|>user\nq<|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response><|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
+    assert raon_render(msgs.view_of(), [], false, .None) == want
+}
+
+test "raon chat json values and decisions" {
+    assert raon_json_value_text("3") == "3"
+    assert raon_json_value_text("Seoul") == "\"Seoul\""
+    assert raon_json_value_text("true") == "true"
+    assert raon_json_value_text("[1, 2]") == "[1, 2]"
+    assert raon_json_value_text("a\"b") == "\"a\\\"b\""
+    assert raon_args_json([("n", "3"), ("city", "\"Seoul\"")]) == "{\"city\":\"Seoul\",\"n\":3}"
+    assert raon_valid_tool_name("get") && !raon_valid_tool_name("a b") && !raon_valid_tool_name("")
+    assert raon_spec_on(false, .None) && !raon_spec_on(false, .Some("0")) && raon_spec_on(false, .Some("1")) && !raon_spec_on(true, .None)
+    assert raon_gen_len(100, 1000, 950) == 50 && raon_gen_len(10, 1000, 950) == 10
+    assert raon_prompt_ok(5, 100) && !raon_prompt_ok(0, 100) && !raon_prompt_ok(100, 100)
+    assert raon_prefix_keep(3, 10, true) == .Some(3)
+    assert raon_prefix_keep(3, 10, false) is .None
+    assert raon_prefix_keep(10, 10, true) is .None
+    assert raon_emit_check("hello", 2)
+    assert !raon_emit_check("hello", 5)
+    assert !raon_emit_check("abc�", 0)
+}
