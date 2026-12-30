@@ -1,6 +1,45 @@
-# Agent Handoff — EmeraldStrata
+# Agent handoff: EmeraldStrata
 
-Last verified: 2026-12-30, by Sadie Weaving (CAO) via the Phase 7 oracle-retirement lane.
+Last verified: 2026-12-30 by Odette Lark (runtime slice). Earlier entries below are Sadie Weaving's lane, kept as written.
+Policy: THOX-REPO-001 v1.0
+
+## Now
+
+- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 702 of 702 tests on Linux x86-64 and Apple silicon. README, guides, validation report, decisions, queue and graphics
+- In progress: nothing claimed. Before you start, say which files you take on the bridge or in this file; two lanes pushed to `main` on 2026-12-30
+- Next: item 1 of [docs/QUEUE.md](../docs/QUEUE.md)
+
+| Path | Role |
+|---|---|
+| `emerald/src/runtime_cpu.emerald` | Load and forward pass; start here |
+| `emerald/src/runtime_bpe.emerald` | Text to tokens |
+| `emerald/src/runtime_math.emerald` | glibc-exact math. Use it, not `std.f32.exp`, in anything that reaches a logit |
+| `emerald/src/cli.emerald` | The command |
+| `emerald/src/runtime_tests.emerald` | Tests with the oracle's values |
+| `tools/gate.sh`, `tools/parity.py`, `tools/synthetic.py` | Check, compare, make models |
+| `docs/DEVELOPMENT.md` | Setup, conventions, how to add an architecture |
+| `docs/VALIDATION.md` | Evidence and limits |
+
+- Test command: `tools/gate.sh`. Build command: `tools/gate.sh build`. Both work on a renamed copy
+- After any engine change, run `tools/parity.py` too
+
+### Open contradictions, not resolved here
+
+- The phase history below says "no working Emerald engine" and names missing Blood features. Both are superseded; see the last section of the specification
+- The specification allowed retiring the Rust tree only when every gate was green. It was retired on 2026-12-30 by decision, with gates open. The record is in Phase 7
+- "35 fully ported" counts modules whose headers still list omissions. Read the header before relying on one
+
+### Compliance
+
+| Section | State |
+|---|---|
+| Description, topics, README, badges, previews, guides, NOTICE | present |
+| LICENSE | present as `LICENSE.md`; upstream's license is required, so there is no THOX license text |
+| Release | missing: needs a ruling on what 0.1.0 promises |
+
+---
+
+# History
 
 ## Status
 

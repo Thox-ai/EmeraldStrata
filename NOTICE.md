@@ -122,6 +122,10 @@ Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, C
 5. No upstream Rust source file was ever modified. At the moment of its retirement from `main` (Phase 7, 2026-12-30) the Rust tree on `main` was byte-identical to the oracle branch (diff 0 lines).
 6. Phase 7 — Oracle retirement (2026-12-30): the Rust tree was removed from `main` so the Emerald rewrite is `main`'s content. Removed (698 files, commits `4e923fac` + `03f2d5a5`): `src/`, `tests/`, `examples/`, `tools/`, `.github/workflows/` (`ci.yml`, `image.yml`, `release.yml`), `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `Dockerfile`, `.dockerignore`, `install.sh`, `install.ps1`. The unmodified Rust engine is preserved permanently on branch `rust-oracle-v1.9.1` and at archive tag `pre-oracle-retirement-2026-12-30` (the exact pre-retirement `main`). `LICENSE.md` remains in this repository, unchanged, as the license requires. Decision: Sadie Weaving, CAO, under Tommy Xaypanya's order, 2026-12-30; reversal is a one-checkout restore from the tag or the branch.
 
+7. First runnable engine (2026-12-30, Odette Lark, THOX.ai): new files `emerald/src/runtime_cpu.emerald` (loading and the CPU forward pass, from `src/model.rs`), `emerald/src/runtime_bpe.emerald` (the BPE engine behind `src/tokenizer.rs`), `emerald/src/runtime_math.emerald` (see Third-party components), `emerald/src/cli.emerald` (from `src/main.rs`), `emerald/src/runtime_tests.emerald`, `emerald/package.lock`, and `tools/gate.sh`, `tools/parity.py`, `tools/synthetic.py`. `ops.emerald` and `ops_reductions.emerald` changed to use the exact math functions, and `powi_f32` in `ops.emerald` corrected. README and guides rewritten.
+
+THOX.ai LLC's original contributions: Copyright (c) 2026 THOX.ai LLC. They are distributed under the RustingStrata License 1.0, as that license requires. The THOX, THOX.ai and Emerald names and marks, and the artwork in `docs/assets/`, remain the property of THOX.ai LLC.
+
 ## No endorsement
 
 Nothing in this repository implies endorsement by Vasyl Trefilov or RustingStudio of THOX.ai, EmeraldStrata, or any THOX product. The RustingStrata name is used only for attribution and to describe the upstream origin, as the license requires and permits.
@@ -129,3 +133,13 @@ Nothing in this repository implies endorsement by Vasyl Trefilov or RustingStudi
 ## Third-party components
 
 Third-party libraries, tools, models and assets remain subject to their own license terms (RustingStrata License 1.0, Section 7). The Rust oracle's dependency set is recorded in `Cargo.toml` / `Cargo.lock` on branch `rust-oracle-v1.9.1`.
+
+`emerald/src/runtime_math.emerald` contains ports of two libraries:
+
+- `expf`, `sinf` and `cosf` from **Arm Optimized Routines**, https://github.com/ARM-software/optimized-routines, Copyright (c) 1999-2024, Arm Limited. MIT license:
+
+  > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+- `log1pf` from **fdlibm**: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
+
+The built program links **Blood**'s standard library and its `regex` package, https://github.com/anomalyco/blood, MIT license.

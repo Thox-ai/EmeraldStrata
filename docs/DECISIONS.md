@@ -1,0 +1,27 @@
+# Decisions
+
+Newest first. Each entry says what was decided, by whom, and why.
+
+## 2026-12-30: first runnable engine (Odette Lark)
+
+**Run the oracle's reference path first.** It is the slowest path, but its results are defined to the bit, so every later kernel can be checked against it. Alternative: port the fast integer kernels first. Rejected because an error there could not be told from rounding.
+
+**Match glibc's `expf`, `log1pf`, `sinf` and `cosf`.** Rust calls the platform's C library. Blood's versions are as accurate but round differently, and one changed bit reached every logit. With `runtime_math.emerald` the comparison is exact, so any difference is a bug. Alternative: accept a tolerance of about 1e-4. Rejected because it would have hidden the `powi` error found the same day.
+
+**Refuse what cannot be run.** An architecture, tokenizer or option that is not ported stops with a reason. Nothing falls back to an approximation.
+
+**Use Blood's `regex` package.** The pre-tokenizer patterns need lookahead. It is pinned in `emerald/package.lock` and granted no capabilities.
+
+**Read the whole file into memory.** Simple, and enough for models that fit. Mapping it is in the queue.
+
+**Correct an earlier premise.** The specification and several file headers say Blood 0.0.26 lacks file access, memory mapping, environment access, threads and C calls. It has all of them (`std.sys.Fs`, `std.os.mmap_ro_fd`, `std.sys.Env`, `std.tasks`, `extern`). Work described there as impossible is work not done yet.
+
+**No release.** The engine runs, but covers a minority of the original. A release needs a decision on what version 0.1.0 promises.
+
+## 2026-12-30: Rust tree retired from `main` (Sadie Weaving)
+
+Recorded in the [specification](EMERALD_REWRITE_SPEC.md), Phase 7. The Rust engine stays on `rust-oracle-v1.9.1`.
+
+## 2026-12-29: keep the upstream license
+
+RustingStrata License 1.0 requires modified versions to carry the same license, so there is no THOX license file. See [NOTICE.md](../NOTICE.md).

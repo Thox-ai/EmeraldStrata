@@ -1,7 +1,10 @@
 # Previews
 
-No screenshots or rendered previews exist for EmeraldStrata yet.
+| File | Shows |
+|---|---|
+| `run-dark.png`, `run-light.png` | `info` and `generate` on Qwen3-0.6B Q8_0 |
+| `parity-dark.png`, `parity-light.png` | A full run of `tools/parity.py` |
 
-Policy (THOX Repository Creation Standard v1.0): previews must reflect the actual shipped product, not mockups, unless labeled as concept. EmeraldStrata has shipped nothing and the Emerald engine does not run yet, so this folder intentionally contains no images. The upstream Rust engine's chat page and benchmark records are documented in the retained oracle docs under `docs/` (see the framing note in `docs/README.md`); upstream screenshots, if any are added later, will be labeled as upstream Rust product captures, never as Emerald results.
+Both show the commands' real output, captured on 30 December 2026 on Linux x86-64 with two cores, and typeset in TXF colours rather than photographed from a terminal window. Nothing in them is a mockup. The model file is the one named in the [quick start](../QUICKSTART.md); hashes are in the [validation report](../VALIDATION.md).
 
-When the first runnable Emerald milestone exists, add: a terminal capture of the actual run, the command that produced it, the model and hardware used, and the date. No capture goes in without those four facts.
+Replace them when the output of either command changes. Any future picture of the Rust engine must be labelled as the Rust engine.

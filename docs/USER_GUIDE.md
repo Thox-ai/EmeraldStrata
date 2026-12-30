@@ -1,85 +1,110 @@
-# EmeraldStrata — User Guide
+# User guide
 
-## What EmeraldStrata is
+EmeraldStrata runs GGUF language models on your computer's CPU. This guide covers the `emeraldstrata` command. To install it, follow the [quick start](QUICKSTART.md).
 
-EmeraldStrata is THOX.ai's Emerald-language rewrite of RustingStrata (by Vasyl Trefilov), a pure GGUF LLM inference engine built for Mixture-of-Experts models that do not fit in VRAM: experts that miss VRAM run on the CPU alongside GPU work. Backends: CUDA, Vulkan, and HIP (experimental upstream). It provides an interactive chat, one-shot generation, benchmarking, calibration, and an OpenAI/Anthropic-compatible HTTP server with a built-in chat page.
+It suits people who want to try the Emerald engine, or need logits they can compare exactly with another engine. If you need a GPU, a server or one of the models that do not run here yet, use the [Rust engine](#the-rust-engine).
 
-## Who it is for
+## Models that run
 
-- Developers and researchers running large GGUF MoE models on a single workstation GPU (the upstream headline case is a 12 GB RTX 3060 running a 25 GiB model file).
-- THOX engineers working on the Emerald language: EmeraldStrata is the flagship real-world port used to drive Emerald/Blood toolchain requirements.
+| Architecture in the file | Models |
+|---|---|
+| `qwen3`, `qwen3moe` | Qwen3 |
+| `qwen3next` | Qwen3-Next |
+| `qwen35`, `qwen35moe` | Qwen3.5 and Qwen3.6, text only |
+| `minicpm5_moe` | MiniCPM5 |
+| `flint` | Recursive Flint |
 
-## Honest status
+Any GGUF quantization the Rust engine reads will load, from 1-bit to 32-bit. Ask about a file with `info`:
 
-The **Emerald** engine does not exist yet. What runs today is the **Rust oracle** in this same repository (upstream v1.9.1, unmodified). The Emerald sources in `emerald/` are Phase 1 ports: readable, spec-checked by hand against the Rust originals, not compiled and not runnable. Anyone evaluating EmeraldStrata for inference today should use the Rust oracle and upstream's own documentation.
-
-## Workflows (Rust oracle, today)
-
-All commands below are the upstream Rust binary `rustingstrata`, built from this repository (see QUICKSTART). Full flag reference: `docs/USAGE.md` (upstream oracle reference).
-
-### Chat
-
-```bash
-rustingstrata --model model.gguf chat            # CPU reference path
-rustingstrata --model model.gguf chat --gpu      # GPU; experts that miss VRAM stay on CPU
+```sh
+emeraldstrata info MODEL.gguf
 ```
 
-Sampling defaults come from the GGUF's `general.sampling.*` metadata when present; `--temp 0` forces greedy. This precedence (request field, then CLI flag, then GGUF value, then built-in default) is exactly what `emerald/src/sampling.emerald` ports.
+Its last line is `runs here     yes, on the CPU` or `no:` with the reason.
 
-### One-shot generation
+A model needs free memory for its whole file, plus its context. Large models work if they fit, but slowly: expect a few tokens a second from a 0.6B model on two cores, and less as models grow.
 
-```bash
-rustingstrata --model model.gguf generate --prompt "Hello" -n 128
+## Generate text
+
+```sh
+emeraldstrata generate --model MODEL.gguf --prompt "Once upon a time" -n 200
+emeraldstrata generate --model MODEL.gguf --chat --prompt "Explain tides in one paragraph."
+cat notes.txt | emeraldstrata generate --model MODEL.gguf --prompt -
 ```
 
-### Serve (OpenAI / Anthropic compatible)
+Without `--chat` the model continues your text. With it, your text becomes one user message in the model's own chat format, which is what instruction-tuned models expect. Each run is one message: there is no conversation memory yet.
 
-```bash
-rustingstrata serve --model model.gguf           # 127.0.0.1:8080, chat page at GET /
-# POST /v1/chat/completions, GET /v1/models, POST /v1/messages (Anthropic)
-rustingstrata serve --models-dir ~/models        # offer a folder of models on the chat page
+| Option | Meaning | Default |
+|---|---|---|
+| `-n N` | Most tokens to generate | 128 |
+| `--chat` | Treat the prompt as a chat message | off |
+| `--no-think` | With `--chat`, ask for a reply without reasoning | off |
+| `--temp T` | Randomness; 0 always picks the likeliest token | the file's, else 0 |
+| `--top-k K` | Choose among the K likeliest tokens | the file's, else all |
+| `--top-p P` | Choose among tokens making up probability P | the file's, else 1 |
+| `--min-p P` | Drop tokens less likely than P times the best | the file's, else 0 |
+| `--seed N` | Same seed, same text | 0 |
+| `--kv f16` | Store the context in half the memory, slightly less precisely | `f32` |
+
+The answer goes to standard output. The speed line goes to standard error, so `> answer.txt` saves only the answer.
+
+## Count tokens
+
+```sh
+emeraldstrata tokenize --model MODEL.gguf --input "Hello world"
 ```
 
-Set an API key with `--api-key` or the `STRATA_API_KEY` environment variable. Hosting guidance for other people: `docs/HOSTING.md` (oracle reference).
+This prints `{"tokens":[9707,1879]}` for a Qwen3 model. `--parse-special` puts the model's start token in front when it has one. `--input -` reads standard input.
 
-### Inspect, tokenize, score
+## Compare logits
 
-```bash
-rustingstrata info --model model.gguf
-rustingstrata tokenize --model model.gguf --input "Hello"
-rustingstrata check --model model.gguf --backend vulkan   # SPIR-V shared-memory preflight
+`score` feeds a prompt and a continuation, and reports what the model predicted at each step of the continuation:
+
+```sh
+echo '{"prompt":[785,6722,315,9625,374],"continuation":[12095,13]}' > in.json
+emeraldstrata score --model MODEL.gguf --input in.json --full-logits out.bin
 ```
 
-### Benchmark and calibrate
+It prints the best token and the top five with log-probabilities. `--full-logits` also writes every logit as little-endian 32-bit floats, one row per continuation token. It never overwrites a file.
 
-```bash
-rustingstrata bench --model model.gguf --pp 512,4096 --tg 128
-rustingstrata calibrate --model model.gguf       # writes the model's calibration file
-```
+## Exit status
 
-Upstream benchmark records (Rust results, not Emerald results): `docs/BENCHMARKS.md`.
-
-### Supported models (oracle)
-
-Qwen3 / Qwen3-MoE, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4 / Hy4.1, Inkling 2 Mini, Kolibri 1.1, GigaChat 4, Muse Glimmer 1.5, NemoChonk Nano, Spark V1 / V1.1, Ternary Bonsai 2. Per-model GGUF types and notes: `docs/MODELS.md` (oracle reference).
-
-## Configuration that matters
-
-- Sampling: `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--penalty-last-n`, plus presence/frequency penalties and DRY. Defaults resolve as described above.
-- Execution: `--gpu`, `--backend cuda|vulkan|hip`, `--ctx`, `--chunk`, `--threads`, `--mtp` (speculative decoding with the model's MTP head), `--fixed-experts` (deterministic expert placement for parity runs), `--llama-numerics` (llama.cpp-matching numerics for parity runs).
-- Environment: `STRATA_VERBOSE` (prints the greedy-default warning), `STRATA_API_KEY`, `STRATA_NVRTC`, `STRATA_CHUNK_MIN` / `STRATA_CHUNK_MAX`.
+| Status | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | The work failed: the message says what and where |
+| 2 | The request was wrong, such as an unknown option |
 
 ## Troubleshooting
 
-- **Vulkan driver refused at start:** the engine lists the missing Vulkan 1.3 features; update the driver or use CUDA. Intel Arc notes: `docs/INTEL_ARC.md`.
-- **CUDA falls back to Vulkan:** NVRTC was not found (`libnvrtc.so`, or `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` on Windows); set `STRATA_NVRTC` or install the CUDA toolkit. Pascal/Volta cards need the 12.x toolkit.
-- **Replies look greedy/repetitive:** no temperature was set anywhere; run with `STRATA_VERBOSE=1` to see the warning, or pass `--temp`.
-- **Emerald files will not build:** expected. There is no working Emerald compiler yet and the Blood toolchain gate (`blood check` / `blood lint`) has not been run on this tree. See `docs/EMERALD_REWRITE_SPEC.md`.
+**"the Emerald runtime does not run '...' models yet"**: the file is fine, but this engine lacks that model's forward pass. Use the Rust engine.
 
-## FAQ
+**"GGUF truncated ... re-download it"**: the download stopped early. Fetch the file again.
 
-**Can I sell a service built on EmeraldStrata?** You may sell applications, tools, services and generated output that use EmeraldStrata, including a paid chat or API service answered by it. You may not sell EmeraldStrata itself as an inference engine. See the License section of the README and `LICENSE.md`.
+**"split GGUF files are not supported"**: the model comes in parts. Merge them first with llama.cpp's `llama-gguf-split --merge`.
 
-**Is EmeraldStrata affiliated with RustingStudio?** No. It is a fork under the RustingStrata License 1.0, with attribution; no endorsement is implied.
+**"unsupported tokenizer model" or "pre-tokenizer ... is not supported"**: the file's vocabulary format is not ported.
 
-**When will the Emerald engine run?** Phase by phase per `docs/EMERALD_REWRITE_SPEC.md`. No date is promised; the spec's gates, not a calendar, decide when the Rust oracle can retire.
+**The reply rambles or ignores the question**: add `--chat`. Without it the model only continues text.
+
+**The reply repeats itself**: greedy output does this with small models. Try `--temp 0.7 --top-p 0.9`.
+
+## Questions
+
+**Does it send anything over the network?** The command opens no network connection. Building it downloads one compiler package.
+
+**Can I sell a product that uses it?** Yes, including a paid service that answers with it, if you include the line "Uses RustingStrata by Vasyl Trefilov." in its credits. You may not sell EmeraldStrata itself as an inference engine. The [license](../LICENSE.md) has the exact terms.
+
+**Is it as fast as the Rust engine?** Only in one mode. It has the Rust engine's accurate CPU path, at a similar speed in our tests. It has no equivalent of `--fast-cpu` or `--gpu`, which are much faster.
+
+## The Rust engine
+
+The original, unchanged, with GPU support, a server, a chat page and every model family:
+
+```sh
+git clone --depth 1 --branch rust-oracle-v1.9.1 https://github.com/Thox-ai/EmeraldStrata strata-rust
+cd strata-rust && cargo build --release
+./target/release/rustingstrata --help
+```
+
+It needs Rust 1.95 or later. Its guide is [USAGE.md](USAGE.md), and current versions are [upstream](https://github.com/RustingStudio/RustingStrata).

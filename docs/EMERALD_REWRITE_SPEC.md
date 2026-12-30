@@ -1,6 +1,6 @@
 # EmeraldStrata — Emerald Rewrite Specification
 
-**Status:** Rewrite in progress. Phase 28 pass landed 2026-12-30 (the `vision/` group, `sandbox.rs` and `score.rs` at their pure surfaces; Phase 6 continues); all landed ports compiler-checked and unit-tested under Blood 0.0.26 (690 in-language tests); no working Emerald engine yet.
+**Status:** Rewrite in progress. Phase 28 pass landed 2026-12-30 (the `vision/` group, `sandbox.rs` and `score.rs` at their pure surfaces; Phase 6 continues); all landed ports compiler-checked and unit-tested under Blood 0.0.26 (702 in-language tests). **Since 2026-12-30 the CPU engine runs seven architectures, bit-identical to the oracle: see "Runtime slice" at the end.**
 **Upstream oracle:** RustingStrata v1.9.1, upstream HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`, preserved on branch `rust-oracle-v1.9.1`.
 **Original author:** Vasyl Trefilov / RustingStudio. **License:** RustingStrata License 1.0 (see `LICENSE.md`, `NOTICE.md`).
 **Emerald language:** THOX fork-track of Blood 0.0.26 (pre-alpha). Emerald syntax is Blood 0.0.26 syntax exactly; commands run as `blood` until the compiler rename lands.
@@ -378,7 +378,18 @@ All rows below are verified with Blood 0.0.26 (`blood check` OK, `blood test` gr
 
 ## Honest boundaries
 
-- The landed Emerald ports have been compiler-checked and unit-tested with the real Blood 0.0.26 toolchain (690 in-language tests, all passing, 2026-12-30), via a scratch copy with `.blood` file names; the `.emerald` files in this repo are byte-identical to the checked copies. Emerald/Blood is pre-alpha.
-- There is still no working Emerald engine: 35 of 138 Rust modules are fully ported and 81 are core-ported (per-module status in the coverage table above, which is the record of detail), and 22 modules are untouched. Nothing in `emerald/` loads or runs a model. Since Phase 7 (2026-12-30) the Rust tree no longer lives on `main`; it is preserved on branch `rust-oracle-v1.9.1` and at archive tag `pre-oracle-retirement-2026-12-30`.
-- No benchmark in this repo is an Emerald result. Upstream Rust numbers quoted in the README are labelled as upstream Rust results.
+- The landed Emerald ports have been compiler-checked and unit-tested with the real Blood 0.0.26 toolchain (702 in-language tests, all passing, 2026-12-30), via a scratch copy with `.blood` file names; the `.emerald` files in this repo are byte-identical to the checked copies. Emerald/Blood is pre-alpha.
+- The Emerald engine runs seven architectures on the CPU and nothing else: 35 of 138 Rust modules are fully ported and 81 are core-ported (per-module status in the coverage table above, which is the record of detail), and 22 modules are untouched. Since Phase 7 (2026-12-30) the Rust tree no longer lives on `main`; it is preserved on branch `rust-oracle-v1.9.1` and at archive tag `pre-oracle-retirement-2026-12-30`.
+- The only Emerald measurements are in `docs/VALIDATION.md`. Every other benchmark in this repo is an upstream Rust result.
 - EmeraldStrata may not be sold as an inference engine under the RustingStrata License 1.0 (see README and NOTICE).
+
+## Runtime slice (2026-12-30, Odette Lark)
+
+This section supersedes earlier statements that no Emerald engine exists, and the reasons given for some `NOT PORTED` boundaries.
+
+- **What runs:** `cli.emerald` (info, tokenize, score, generate) over `runtime_cpu.emerald`, `runtime_bpe.emerald` and `runtime_math.emerald`. Architectures: `qwen3`, `qwen3moe`, `minicpm5_moe`, `flint`, `qwen35`, `qwen35moe`, `qwen3next`.
+- **Oracle code covered:** `Model::load`, `embed`, `step`, `block`, `attention`, `attn_mix`, `deltanet`, `deltanet_mix`, `ffn`, `moe`, `route` and `head` of `src/model.rs`, on the reference path; the GPT-2 half of `Tokenizer::from_gguf`, `encode` and `encode_special` of `src/tokenizer.rs`; the file handling of `src/score.rs`.
+- **Gate:** the Phase 2 and 3 gates (exact token ids, token-exact greedy output) are met for these architectures, and exceeded: logits are equal bit for bit. Evidence: `docs/VALIDATION.md`.
+- **Module counts are unchanged** (35 complete, 81 core-ported, 22 untouched). `model.rs`, `tokenizer.rs` and `main.rs` move forward but stay core-ported.
+- **Correction, platform:** the Phase 4 close-out and several headers say Blood 0.0.26 has no defined way to do C calls, threads, atomics, file IO, memory mapping or environment access. It does: `extern` with `caps`, `std.tasks`, `std.sync.Atomic`, `std.sys.Fs`, `std.os.mmap_ro_fd` and `std.sys.Env`. Those boundaries are unfinished work, except where they need a GPU to test.
+- **Correction, port:** `powi_f32` in `ops.emerald` was described as having the oracle's semantics. It did not (loop against square-and-multiply), and is fixed.

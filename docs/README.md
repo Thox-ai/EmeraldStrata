@@ -1,6 +1,8 @@
-# Docs — EmeraldStrata framing note
+# Upstream documentation
 
-> **EmeraldStrata note (THOX, 2026-12-29):** This `docs/` tree is the **upstream RustingStrata documentation, retained unchanged as parity-oracle reference**. It describes the upstream **Rust** engine (RustingStrata by Vasyl Trefilov, v1.9.1), not a working Emerald product. EmeraldStrata's own front door is the repository [README](../README.md); the rewrite plan, module map and parity gates are in [EMERALD_REWRITE_SPEC.md](EMERALD_REWRITE_SPEC.md); THOX's own guides are [USER_GUIDE.md](USER_GUIDE.md), [QUICKSTART.md](QUICKSTART.md) and [DEVELOPMENT.md](DEVELOPMENT.md). Benchmarks and model notes below are upstream Rust results and records.
+> These pages describe the **Rust engine**, RustingStrata 1.9.1 by Vasyl Trefilov, and are kept unchanged for reference. Their commands, benchmarks and supported hardware are not EmeraldStrata's. For EmeraldStrata, start at the [README](../README.md).
+>
+> EmeraldStrata's own pages in this folder: [QUICKSTART](QUICKSTART.md), [USER_GUIDE](USER_GUIDE.md), [VALIDATION](VALIDATION.md), [DEVELOPMENT](DEVELOPMENT.md), [DECISIONS](DECISIONS.md), [QUEUE](QUEUE.md), [ecosystem_map](ecosystem_map.md) and [EMERALD_REWRITE_SPEC](EMERALD_REWRITE_SPEC.md).
 
 ---
 

@@ -1,56 +1,48 @@
-# EmeraldStrata — Quickstart
+# Quick start
 
-Five minutes from zero to a running oracle engine, plus a first look at the Emerald rewrite. Commands below were verified against the upstream v1.9.1 tree in this repository; the Emerald steps are inspection only (no Emerald compiler exists yet).
+From nothing to a model answering on your computer. Allow about 1.5 GB of disk space: 100 MB for the source, 640 MB for the model, and room for the compiler and build.
 
-## 1. Clone
+## 1. Install the compiler
 
-```bash
-git clone https://github.com/Thox-ai/EmeraldStrata.git
-cd EmeraldStrata
-```
+EmeraldStrata is built with Blood 0.0.26, the engine under [Emerald](https://github.com/ttracx/emerald). It needs Linux x86-64 or an Apple silicon Mac, Clang 16 or later, and Git.
 
-## 2. Run the Rust oracle (works today)
-
-```bash
-cargo build --release        # Rust 2024 edition, rust >= 1.95
-./target/release/rustingstrata --help
-./target/release/rustingstrata --model /path/to/model.gguf info
-./target/release/rustingstrata --model /path/to/model.gguf chat --gpu
-./target/release/rustingstrata serve --model /path/to/model.gguf   # http://127.0.0.1:8080
-```
-
-The pristine upstream state is also pinned for parity work:
-
-```bash
-git checkout rust-oracle-v1.9.1
-```
-
-GPU notes: `--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda|vulkan|hip` chooses explicitly. First CUDA run compiles kernels (~15 s upstream) and caches them.
-
-## 3. Look at the Emerald rewrite
-
-```bash
-cat emerald/package.emerald
-sed -n '1,60p' emerald/src/sampling.emerald    # complete port of src/sampling.rs
-sed -n '1,60p' emerald/src/config.emerald      # summarised-but-faithful; header lists elisions
-cat docs/EMERALD_REWRITE_SPEC.md               # module map, phases, parity gates
-```
-
-## 4. When a Blood toolchain is available (Phase 1 finish gate, not yet run)
-
-Emerald Phase 1 uses the upstream Blood 0.0.26 toolchain and syntax; commands run as `blood`, not `emerald`:
-
-```bash
+```sh
+git clone --depth 1 https://github.com/ttracx/emerald
+sh emerald/tools/install/install.sh --version 0.0.26
+export PATH="$HOME/.blood/bin:$PATH"
 blood --version
-blood check    # over the emerald/ tree — NOT yet run; current state is syntax-spec-only
-blood lint
-blood test
 ```
 
-Do not report these as passing until they have actually run and been recorded in `.agents/HANDOFF.md`.
+The last line prints `blood 0.0.26` and a build number.
+
+## 2. Build EmeraldStrata
+
+```sh
+git clone --depth 1 https://github.com/Thox-ai/EmeraldStrata && cd EmeraldStrata
+tools/gate.sh build
+./emeraldstrata version
+```
+
+The first build downloads Blood's `regex` package.
+
+## 3. Get a model
+
+```sh
+curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+./emeraldstrata info qwen3-0.6b.gguf
+```
+
+The last line of `info` says whether this engine can run the file.
+
+## 4. Ask it something
+
+```sh
+./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Why is the sky blue?"
+```
+
+The answer appears as it is written. The model runs on your computer, and the prompt is not sent anywhere.
 
 ## Next
 
-- Full guide: `docs/USER_GUIDE.md`
-- Development: `docs/DEVELOPMENT.md`
-- Upstream oracle usage reference: `docs/USAGE.md`
+- [User guide](USER_GUIDE.md): every option, which models run, and what the errors mean
+- [Validation report](VALIDATION.md): how the output was checked

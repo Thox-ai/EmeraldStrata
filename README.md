@@ -1,110 +1,113 @@
-# EmeraldStrata
+<div align="center">
 
-![License: RustingStrata License 1.0](https://img.shields.io/badge/License-RustingStrata%201.0-05A451.svg)
-![THOX](https://img.shields.io/badge/THOX-05A451.svg)
-![Status: Emerald rewrite on main](https://img.shields.io/badge/Status-Emerald%20rewrite%20on%20main-05A451.svg)
-![Upstream: RustingStrata v1.9.1](https://img.shields.io/badge/Upstream-RustingStrata%20v1.9.1-05A451.svg)
-[![Last commit](https://img.shields.io/github/last-commit/Thox-ai/EmeraldStrata?color=05A451)](https://github.com/Thox-ai/EmeraldStrata/commits/main)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
+  <img src="docs/assets/banner-light.png" alt="EmeraldStrata. A GGUF inference engine, being rewritten in Emerald. Your AI. Your Data. Your Rules." width="100%">
+</picture>
 
-EmeraldStrata is THOX.ai's Emerald-language rewrite of [RustingStrata](https://github.com/RustingStudio/RustingStrata) by Vasyl Trefilov: a pure GGUF LLM inference engine built for MoE models bigger than VRAM, with CUDA, Vulkan and HIP backends and an OpenAI/Anthropic-compatible server. The engine was ported, module by module, to Emerald (THOX's fork-track of the Blood language). Since 2026-12-30 (Phase 7, oracle retirement) `main` carries the Emerald rewrite only; the Rust original is retained in this repository on branch `rust-oracle-v1.9.1` as the permanent parity oracle.
+[![License: RustingStrata 1.0](https://img.shields.io/badge/license-RustingStrata%201.0-05A451)](LICENSE.md)
+[![Last commit](https://img.shields.io/github/last-commit/Thox-ai/EmeraldStrata/main?color=05A451)](https://github.com/Thox-ai/EmeraldStrata/commits/main)
+[![THOX.ai](https://img.shields.io/badge/THOX.ai-05A451)](https://thox.ai)
+[![Tests: 702 passing](https://img.shields.io/badge/tests-702%20passing-05A451)](docs/VALIDATION.md)
+[![Parity: bit-identical on CPU](https://img.shields.io/badge/CPU%20parity-bit--identical-05A451)](docs/VALIDATION.md)
+[![Emerald, Blood engine 0.0.26](https://img.shields.io/badge/Emerald-Blood%20engine%200.0.26-3F3F46)](https://github.com/ttracx/emerald)
+[![Upstream: RustingStrata 1.9.1](https://img.shields.io/badge/upstream-RustingStrata%201.9.1-3F3F46)](https://github.com/RustingStudio/RustingStrata)
+[![Status: rewrite in progress](https://img.shields.io/badge/status-rewrite%20in%20progress-B45309)](#status)
+
+[Quick start](#quick-start) · [Status](#status) · [User guide](docs/USER_GUIDE.md) · [Validation](docs/VALIDATION.md) · [Development](docs/DEVELOPMENT.md)
+
+</div>
+
+EmeraldStrata runs GGUF language models on your own computer. It is THOX.ai's rewrite of [RustingStrata](https://github.com/RustingStudio/RustingStrata) by Vasyl Trefilov, from Rust into [Emerald](https://github.com/ttracx/emerald). The CPU engine works today, and its output is bit-for-bit the same as the Rust original's on every model tested. The GPU engines, the server and twelve model families are not running yet.
 
 > Uses RustingStrata by Vasyl Trefilov.
 
-## Status — read this first
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/previews/run-dark.png">
+  <img src="docs/previews/run-light.png" alt="Terminal output. The info command lists a Qwen3 0.6B file and says it runs on the CPU. The generate command then answers a question about why the sky is blue, at 4.36 tokens a second." width="100%">
+</picture>
 
-**The Emerald rewrite is now the content of `main`. There is still no working Emerald engine yet.**
-
-- The upstream Rust engine (v1.9.1) is fully preserved and unchanged on branch `rust-oracle-v1.9.1` (pinned at upstream HEAD `ac53d84a03a0b4cc72eac992d3504fdc473b35a0`) and at archive tag `pre-oracle-retirement-2026-12-30` (the exact pre-retirement `main`). It is no longer on `main`: the Rust tree was retired from `main` on 2026-12-30 (Phase 7), after a fresh 690/690 gate on the combined tree and with the post-removal gate on the new tree also passing 690/690. Cargo parity runs from a checkout of the oracle branch.
-- The Emerald rewrite lives in [`emerald/`](emerald/). Landed ports: the package manifest, the CLI command surface (`main`), `config` (complete, including Mellum validation), `sampling` (complete), the `gguf` parsing core (plus its truncation check and expert ranges), the `tokenizer` pure logic, `quant` (complete, including the data tables) and the `weights` pure core, `ops` and `ops/reductions` (complete, including the full Sampler) and the `model` pure core, and (Phase 5, 2026-12-29) the whole `model/` group: `cpu_kv` and `swa` complete, `delta_avx2` as its scalar equivalent, `rollback` save/restore/rollback logic wired into `model`'s State, and the `flash_attention` pure math core, and (Phase 6, 2026-12-29) the whole `cpu_moe` CPU-engine group: `q8o` complete, `kquant_fma` policy + scalar-equivalent FMA references, the `kprefill` pure surface, the `mxfp4` pure core, `partial_q8k` complete, `avx_vnni` as its scalar equivalent, and the `cpu_moe` scalar core (the SIMD kernels, runtime dispatch and threaded experts forward are declared NOT PORTED in the file headers), and (Phase 7, 2026-12-29) the rest of the Phase 3 CPU-engine group: `cpu_worker` pure logic (mailbox geometry, tail-skip ranking, wait decision predicates; the worker thread is declared NOT PORTED), the `expert_cache` policy core plus `expert_cache/indirect` slot/segment logic (Backend placement and resize are declared NOT PORTED), `memory` pure logic (the full RAM-watchdog predicate set and governor target math; OS reads and threads are declared NOT PORTED) and the `memory/windows_controls` pagefile parser, and (Phase 8, 2026-12-29) the first Phase 4 GPU group: the `backend` pure core (dispatch, capability predicates, margin rule, buffer-view arithmetic; every device operation declared NOT PORTED), the whole `gpu_arena` group in canonical form (storage strategy, offset/range allocators, segment plans, weight-chunk packing, and the budget/ledger/reservation accounting as pure functions), and `cuda/nvrtc`'s library-name construction (the NVRTC FFI declared NOT PORTED). and (Phase 9, 2026-12-29) the first GPU pure surfaces of Phase 4's remainder: the `vulkan/spv_smem` SPIR-V shared-memory parser (complete over supplied shader bytes; the committed shader byte table is not ported), the `gpu_model/host_share` arithmetic and `gpu_model/pf_prof` profiler core, the `vulkan/preflight` pair accounting, and the `cuda` and `vulkan` entry modules' capability surfaces as data plus pure functions (KV modes, architecture predicates, kernel-name tables, subgroup/attention/memory predicates; every driver FFI, kernel/shader body and device runtime is declared NOT PORTED in the file headers).  and (Phase 10, 2026-12-29) the `hip` capability surface (launch geometry, MoE sizing, gfx-target predicates, device derivations, FFI constants and the kernel-name table as data; the HIP driver FFI and device work are declared NOT PORTED) and the committed SPIR-V shader byte table as generated data (153 shaders as word tables with a SHA-256 manifest, generated by `emerald/tools/gen_spv_data.py`), which let the oracle's six committed-shader `spv_smem` tests run in Blood as well — they caught and fixed a wrong SPV_MAGIC constant in the Phase 9 parser port. Spec Phase 4 (GPU) is closed out in the spec at the pure/host-runnable boundary: the `gpu_model` runtime body and all driver FFI stay declared device-bound. And (Phase 11, 2026-12-29) the first model family, DeepSeek: `deepseek/ops` complete (YaRN RoPE, hyper-connection Sinkhorn mixing, the sqrt-softplus router, all 6 oracle tests), the `deepseek` config surface complete (DsConfig derivation from GGUF with the oracle's exact validation, the full expected-tensor table and its validator), and the `deepseek/mat` pure core (the host DsMat matvec forms, q8_roundtrip, chain_ok, the reserve arithmetic and the pure dev helpers, with 14 of the oracle's dev tests ported; the Dev device manager and every GPU entry point are declared NOT PORTED). Two ported-constant catches this phase: the reserve table's arch strings are the families' ARCH constants (`kolibri1`, `raon1`), not their directory names, and the gpu_fraction decimal parser is mantissa-and-divide so its values are correctly rounded like Rust's parse. And (Phase 12, 2026-12-29) DeepSeek's host/server surface: `deepseek/host_pins` complete (the PinTable registration policy over a supplied backend, all 6 oracle tests), `deepseek/host_prefill`'s pure surface complete (coefficients/rotate/pad/transpose and the slab workspace policy, all 4 oracle tests bit-exact) and `deepseek/chat`'s pure surface (the device-defaults string, image-mark placement, the follow-up turn template, ctx-limit arithmetic, the SSE-head decision), which closes DeepSeek out at the pure/host-runnable boundary (its forward and device-manager files stay declared); and Inkling 2 started, its `mod` config complete for both GGUF layouts (4 tests). And (Phase 13, 2026-12-29) the Inkling 2 core: `inkling2/dspark`'s pure/host core (the Q8_0 requantisation with the oracle's test, the DSparkSpec derivation, feature mixing and the host inject form; the GPU sections and draft loop declared), `inkling2/chat`'s pure surface (the prompt template, effort and call parsing, the prefix-reuse policy, the request sampler's seed resolution; the HTTP/SSE runtime declared), `inkling2/forward/pool` and `inkling2/forward/worker` host logic (pool accounting and the adapt decision; worker mailbox arithmetic and scheduling predicates; device bodies and threads declared), and `inkling2/forward`'s pure/host core (the scalar exp/tanh/sigmoid, clip, mix, convolve, situ, route, the host run_experts form and the staged-split arithmetic; the device forward body and forward/device declared). And (Phase 14, 2026-12-29) the NemoChonk family, closed out at the pure/host-runnable boundary: `nemochonk/mod` config complete (both oracle tests), `nemochonk/chat`'s pure surface (the prompt template, effort mapping, tool-call parsing, the Parts state machine, Steer forcing, the request sampler and the checkpoint policy; the server runtime declared), `nemochonk/dev`'s host-side surface (chunk geometry and residency gates; the device body declared), `nemochonk/forward`'s pure/host core (the chunk option, the router, the recurrent scan at runtime lane width and the stream host forms, all 7 oracle tests; the device forward body declared) and `nemochonk/forward/mtp`'s pure surface (the draft gate and rollback arithmetic; the model-bound bodies declared). This pass also fixed a real bug in the Phase 4 `ops` port: `seed` trapped on overflow where the oracle wraps. And (Phase 15, 2026-12-29) the Muse Glimmer family, closed out at the pure/host-runnable boundary: muse_glimmer/forward config complete plus its pure core (rope, heads-per-task, softcap, greedy prefix, window trim), muse_glimmer/dev host-side surface (placement arithmetic), muse_glimmer/dflash spec derivation plus its rope and conv kernels, and muse_glimmer/mod chat pure surface (the prompt template, effort, reply parsing, the stream state machine; decode and the server bodies declared NOT PORTED); and Raon started with raon/mod config complete (the hybrid RDA/MLA derivation and effort steering). And (Phase 16, 2026-12-29) the Raon family, closed out at the pure/host-runnable boundary: `raon/chat`'s pure surface (the ChatML template and the tool-call parser over a hand-rolled JSON validator, the oracle test ported), `raon/dflash`'s spec derivation plus its rope and conv kernels and the selector scoring core, and `raon/forward`'s pure/host core (the mHC coefficients, the RDA recurrence, the sigmoid router, the MLA attention over supplied rows and the verify prefix rule - all 5 oracle tests ported; the model execution bodies stay declared); and Gemma 4 started: `gemma4/mod` config complete (the per-layer array-or-broadcast rule, shared-KV mapping) plus its chat template and visual prefix-cache surface, with all 5 of the file's oracle tests ported. And (Phase 17, 2026-12-29) the Gemma 4 forward group at its pure/host boundary, which closes Gemma 4 out at the pure/host-runnable boundary: `gemma4/forward`'s pure/host core (gelu, the NEOX rope, the router, the attention core over supplied cache rows and the PLE math; the model-execution bodies declared), `gemma4/forward/gpu`'s capability/dispatch surface (the SWA compaction planner and the resident-open gates as data; every device body declared) and `gemma4/forward/gpu_prefill`'s pure arithmetic and expert-grouping geometry; and Hy4 started: `hy4/mod` config complete (the MTP block exclusion, the Engram block, the sparse indexer). And (Phase 18, 2026-12-29) the Hy4 family, closed out at the pure/host-runnable boundary: `hy4/warmup`'s host surface (the budget rule, the range plan, the ranged reader in host form; the reader thread declared), `hy4/placement`'s policy and arithmetic (the smooth weighted round robin and the output merge, both oracle tests; the device probe and placement execution declared), `hy4/chat`'s pure surface (both marker namespaces, the full template render and tool-call parser over a hand-rolled JSON reader, both oracle tests; the server bodies declared) and `hy4/forward`'s pure/host core (the router, the attention mix over supplied rows, the window and key-row arithmetic with the oracle test, the hyper-connection surface, the kpool indexer core and the Engram arithmetic; the device execution bodies declared); and GigaChat 4 started: `gigachat4/mod` config complete (the MLA/YaRN derivation and mscale). And (Phase 19, 2026-12-29) GigaChat 4, closed out at the pure/host-runnable boundary: `gigachat4/chat`'s pure surface (the full template render with the TypeScript tool namespace, the GCML call parser, tool_def, both oracle tests) and `gigachat4/forward`'s pure/host core (the gated norm, the DeltaNet host loop, the MLA host core, the router from glm, the assembly and runtime decisions; the device execution bodies and the MTP machinery declared); and Spark started: `spark/mod` config + host (the kazet/spark11 arch surface, the host vector core, Fusion and FFN over supplied weights, memory_rows with the oracle test, the load plan and the runtime decisions; the Loader, Mixer and GPU rows declared). And (Phase 20, 2026-12-29) Spark, closed out at the pure/host-runnable boundary: `spark/weights`' host surface (Tensor read/lookup over supplied bytes, check_context, the Loader's pure decisions; all 3 oracle tests; the GGUF/JSON validation body declared), `spark/mixer`'s pure/host math (the kind selection and load plan, rope, and the Delta/Attention/Mla run bodies over supplied weights and caches; the oracle's window test), and `spark/gpu`'s capability/dispatch surface (BATCH, kernel names, geometry, the linear dispatch and forward decisions; every device body declared); and GLM started: `glm/mod` config complete (the glm5-next derivation, the full expected-tensor table and its validator; the chat template family and the forward row declared). And (Phase 21, 2026-12-29) GLM and Mellum, both closed out at the pure/host-runnable boundary: `glm/forward`'s pure/host core (the KDA conv/gate/recurrence, the DSA indexer and attention core, the sigmoid router, hc_expand, dense swiglu; both oracle tests; the Mat-bound execution bodies declared), `glm_chat` (the chat template surface from `glm/mod.rs` — there is no `glm/chat.rs` — with the oracle's call-parsing test; the two llama-reference tests stay Rust-side), `mellum/cpu`'s pure/host surface (the portable router, the policy selectors, the RoPE profiles; the AVX kernels declared) and `mellum/gguf`'s fixture and header tests (the Mellum-Tiny byte builder and the production headers; the Model-execution and tokenizer tests stay Rust-side), and (Phase 22, 2026-12-29) the last two model families, which closes the family inventory: Kolibri (config complete, the chat pure surface with the oracle's template test, and the forward pure/host core — NVFP4 rounding, NeoX RoPE, routing and sparse selection with 4 oracle tests; the model execution body is declared) and Cascade (config plus the recurrent scan and router with both oracle tests, and the chat pure surface — begin/serve decisions and decode's UTF-8 piece assembly; the Jinja engine and the execution bodies are declared). And (Phase 23, 2026-12-29) the first Phase 6 non-family module: `serve`'s pure surface (the request reader over caller-supplied bytes with the oracle's take() windows as budgets, ChatRequest construction and validation with exact error strings, the Stats live fields with their serde JSON and Prometheus forms, Usage totals with the printed table and civil date, the model-list core, and the Anthropic `messages_body` translation, with local copies of the chat.rs Msg/tool_def surface; the connection runtime, model dispatch and streaming IO are declared NOT PORTED in the file header). And (Phase 24, 2026-12-29) the shared `chat` module, complete and canonical at its pure surface: the order-preserving `Json` value with its dump/tool_args/param spellings, `Msg`/`Call` and `from_json` with the oracle's exact error texts, `tool_def`, the whole Template family (detect, all seven renders, the effort mapping), the reply parsers (the XML family with schema repair and the streaming holdback, DSML markup, Flint, JSON calls, MiniCpm5 CDATA), the streaming `Hold` and `Think` machines, and the pure Jinja-support helpers; the Jinja engine itself is declared NOT PORTED in the file header, and the family ports' and serve's local chat copies are mapped to this canonical port in the spec (not refactored). And (Phase 25, 2026-12-29) the next three Phase 6 modules: `chats` at its pure surface over a supplied store (the listing/sort, write/delete and project logic, with sandbox's chat_ok/query transcribed canonically; all filesystem IO is declared NOT PORTED in the file header), the `mcp` pure protocol surface (config parse, JSON-RPC shapes, the SSE and stdio step logic, tools pagination and call/list shaping; both transports are declared NOT PORTED), and `grammar` complete at its pure surface (the GBNF parser and stack matcher, the JSON schema writer and response_format derivation with the embedded grammar texts byte-identical to the oracle source, parse_bias as the canonical port, and the Constraint sampling logic; all 10 oracle tests ported verbatim). And (Phase 26, 2026-12-30) the next three Phase 6 modules: `ngram` complete at its pure surface (the n-gram speculative drafters over supplied token sequences, the cache format as byte builder + parser; fs loads and drafter construction declared), the `main` bodies (the KV cluster, value parsers, the preset/router layer, the calibration search surface, the bench/perplexity cluster, model targets, the dockerignore matcher and `Engine::with` over a supplied view; the clap entry, process entry and engine invocation declared), and `stream_cli` at its pure surface (WeightStreamConfig parse/validate/resolve, the Engine streaming validations, the CalibSettings streaming methods, calibration merge/JSON and the bench JSON over supplied stats; device opening and bench spawning declared). And (Phase 27, 2026-12-30) the next three Phase 6 modules: `term` at its pure surface (the styling decision, counters, formatters, paired layout, Braille graph and the draw message computation; the stream globals, bar handles, worker thread and lifecycles declared), `update` at its pure surface (version compare, the release body parse, the managed-install gate, the run plan and swap paths; the network calls, download and self-replacement declared), and the `calibrate` search core (the Objective and aggregate score, the Halton sweep and the three-stage search over a supplied measure; the calibrate types stay canonical in `main` and the candidate helpers in `stream_cli`). And (Phase 28, 2026-12-30) the rest of Phase 6: the whole `vision/` group at its pure surface (the CLIP projector config derivation, image resize/preprocess math and the SSRF guard, the DeepSeek layout, prompt expansion, the projector compositions and attention core, video probe/sampling/argument builders; the codecs, model execution and process spawning declared), `sandbox` at its pure boundary (the folder/path policy as decisions over supplied facts, docker_args verbatim, the git mount decisions, the Busy state machine and answer's decision tree; process execution and filesystem operations declared), and `score` at its pure surface (input parsing, the logit byte builder, position recording over a supplied sink, the writer decisions; file IO declared). No GPU is present on the build host and no device execution is claimed. As of Phase 8 every landed port is **compiler-checked and unit-tested** with the real Blood 0.0.26 toolchain: `blood check` OK, `blood test` 690/690 passing, `blood lint` warnings only (expected not-yet-wired exports plus declared advice mirroring oracle signatures). Verification runs over a scratch copy with `.blood` file names (the toolchain's expected names); the `.emerald` files here are byte-identical to the checked copies. And (Phase 7, 2026-12-30) the oracle retirement: the Rust tree (`src/`, `tests/`, `examples/`, `tools/`, the Rust CI workflows, `Cargo.toml`/`Cargo.lock`, `.cargo/config.toml`, `Dockerfile`, `.dockerignore`, the install scripts; 698 files) was removed from `main`; the Emerald tree is `main`'s content; the oracle remains permanently on `rust-oracle-v1.9.1`, with archive tag `pre-oracle-retirement-2026-12-30` preserving the exact pre-retirement `main` and a one-checkout reversal path.
-- That is verification of the ported modules, not a working engine: 35 of 138 Rust modules are fully ported, 81 are core-ported, 22 are untouched, and nothing in `emerald/` loads or runs a model.
-- Emerald is THOX's fork-track of Blood 0.0.26, which is pre-alpha. Emerald syntax is Blood 0.0.26 syntax exactly.
-- The full module map, rewrite phases and parity gates are in [docs/EMERALD_REWRITE_SPEC.md](docs/EMERALD_REWRITE_SPEC.md).
-
-## Preview
-
-No screenshots or rendered previews exist for EmeraldStrata yet. See [docs/previews/README.md](docs/previews/README.md). No fake or mockup previews are shipped. The upstream Rust engine's own documentation (including its benchmark records) is retained under `docs/` as oracle reference, framed by the note at the top of [docs/README.md](docs/README.md).
-
-## Upstream Rust results (not Emerald results)
-
-The numbers below were measured by the upstream project with the **Rust** engine. They are quoted so the oracle's capability is on record; they are **not** EmeraldStrata Emerald results, and no Emerald benchmark exists.
-
-Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same file. Neither file fits in VRAM. Source: upstream README, v1.9.1.
-
-| | RustingStrata (Rust) | llama.cpp |
-|---|---|---|
-| UD-Q5_K_M (25.2 GiB), decode after a 4K prompt | 80.5 tok/s | 64.4 |
-| UD-Q5_K_M, prefill of a 4K prompt | 1530 tok/s | 1118-1122 |
-| UD-Q2_K_XL (11.7 GiB), decode after a 4K prompt | 113.4 tok/s | 66.5 |
-| UD-Q2_K_XL, prefill of a 4K prompt | 2216 tok/s | ~2236 |
+*Real output on a two-core Linux machine, set in TXF colours.*
 
 ## Quick start
 
-Two different things can be run today: the **Rust oracle** (works, upstream engine) and the **Emerald sources** (readable, not yet runnable).
+You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) (Emerald's compiler), Clang 16 or later, and Git. The [quick start guide](docs/QUICKSTART.md) covers installing them.
 
-```bash
-# The fork: main is the Emerald rewrite; the Rust oracle lives on its branch
-git clone https://github.com/Thox-ai/EmeraldStrata.git
-cd EmeraldStrata
-
-# --- Rust oracle (upstream engine, unchanged) ---
-git checkout rust-oracle-v1.9.1   # or the archive tag pre-oracle-retirement-2026-12-30
-cargo build --release             # Rust 2024 edition, rust >= 1.95
-./target/release/rustingstrata --model /path/to/model.gguf chat
-# Full upstream usage: docs/USAGE.md (oracle reference)
-
-# --- Emerald rewrite (ports verified, engine not runnable yet) ---
-ls emerald/ emerald/src/          # package.emerald, main, config, sampling, gguf, tokenizer, quant, quant_tables, weights, ops, ops_reductions, model + the model/ group ports
-# The module gate (Blood 0.0.26; run over a scratch copy with .blood names):
-#   blood check + blood lint + blood test   # last run 2026-12-30: check OK, 690/690 tests
+```sh
+git clone --depth 1 https://github.com/Thox-ai/EmeraldStrata && cd EmeraldStrata
+tools/gate.sh build
+curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Why is the sky blue?"
 ```
 
-Emerald-focused guides: [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+| Command | Does |
+|---|---|
+| `emeraldstrata info MODEL` | Lists what is in a file and whether this engine runs it |
+| `emeraldstrata generate` | Continues a prompt, or answers it with `--chat` |
+| `emeraldstrata tokenize` | Prints the token ids of a text |
+| `emeraldstrata score` | Writes the model's raw logits, for comparing engines |
+
+## Status
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/coverage-dark.png">
+  <img src="docs/assets/coverage-light.png" alt="Of 138 Rust modules, 35 are complete, 81 have their core logic ported, and 22 are not started." width="100%">
+</picture>
+
+| Part | State |
+|---|---|
+| Qwen3, Qwen3-MoE, Qwen3-Next, Qwen3.5 (dense and MoE), MiniCPM5-MoE, Flint | **Run on the CPU**, bit-identical to Rust |
+| Quantized formats | All 38 decode. The parity runs cover 18 |
+| DeepSeek, Gemma 4, GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
+| CUDA, Vulkan and HIP | Policy and tables are ported. No GPU code runs |
+| HTTP server, chat page, vision, tools | Request handling is ported and tested in parts. They do not run |
+| Speed | The accurate reference path only: 2 to 6 tokens a second for the small models above on two cores. The fast integer kernels are not ported |
+
+If you need those today, use the Rust engine. It is kept unchanged on the [`rust-oracle-v1.9.1`](https://github.com/Thox-ai/EmeraldStrata/tree/rust-oracle-v1.9.1) branch. The order of the remaining work is in the [queue](docs/QUEUE.md).
+
+> [!WARNING]
+> Emerald is early pre-alpha, and so is this engine. Do not use it in production.
+
+## How it is checked
+
+The engine is compared with the Rust original: same file, same tokens, every bit of every logit.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/previews/parity-dark.png">
+  <img src="docs/previews/parity-light.png" alt="Parity results: five public models and seven synthetic ones, each with all token ids and all logit bits equal to the Rust engine's." width="100%">
+</picture>
+
+The method, hardware, file hashes and limits are in the [validation report](docs/VALIDATION.md).
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `emerald/` | The Emerald rewrite: `package.emerald` + `src/` ports |
-| `rust-oracle-v1.9.1` (branch) | Upstream Rust engine, unchanged (the parity oracle); not on `main` since Phase 7. Archive tag `pre-oracle-retirement-2026-12-30` preserves the last `main` that carried it |
-| `docs/EMERALD_REWRITE_SPEC.md` | Module map (138 files, 137,749 LOC), phases, parity gates |
-| `docs/` (other files) | Upstream oracle documentation, retained as reference (see framing note in `docs/README.md`) plus the THOX guides below |
-| `docs/USER_GUIDE.md` | EmeraldStrata user guide |
-| `docs/QUICKSTART.md` | Five-minute path |
-| `docs/DEVELOPMENT.md` | Development handoff |
-| `docs/previews/` | Previews policy (none yet) |
-| `.agents/HANDOFF.md` | Agent handoff |
-| `LICENSE.md` | RustingStrata License 1.0, verbatim from upstream |
-| `NOTICE.md` | Attribution and THOX modifications |
+| `emerald/src/cli.emerald` | The command |
+| `emerald/src/runtime_*.emerald` | The CPU engine: model, tokenizer, exact math, tests |
+| `emerald/src/` (other files) | The ported modules, each naming the Rust file it comes from |
+| `emerald/src/spv_data_*.emerald` | Generated shader tables, 52 MB of the tree |
+| `tools/` | `gate.sh` checks, tests and builds; `parity.py` compares engines |
+| `docs/` | Guides, and the upstream Rust documentation for reference |
 
-## Documentation map
+## Documentation
 
-- User guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- Quick start: [docs/QUICKSTART.md](docs/QUICKSTART.md)
-- Development: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
-- Rewrite spec: [docs/EMERALD_REWRITE_SPEC.md](docs/EMERALD_REWRITE_SPEC.md)
-- Upstream oracle docs index: [docs/README.md](docs/README.md)
+| For | Read |
+|---|---|
+| Using it | [Quick start](docs/QUICKSTART.md), [User guide](docs/USER_GUIDE.md) |
+| Trusting it | [Validation report](docs/VALIDATION.md) |
+| Working on it | [Development](docs/DEVELOPMENT.md), [Decisions](docs/DECISIONS.md), [Queue](docs/QUEUE.md), [Ecosystem map](docs/ecosystem_map.md) |
+| Module by module | [Rewrite specification](docs/EMERALD_REWRITE_SPEC.md) |
+| The Rust engine | [Upstream documentation](docs/README.md) |
 
 ## Releases
 
-No EmeraldStrata release has been cut and nothing has shipped. No speculative release will be created. The upstream project's own releases live in the [upstream repository](https://github.com/RustingStudio/RustingStrata/releases). Formal GitHub releases for EmeraldStrata will be created per version only when a version actually ships.
+There is no EmeraldStrata release yet. The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
 
 ## Agent handoff
 
-See [.agents/HANDOFF.md](.agents/HANDOFF.md).
-
-## Governance note
-
-Public publishing (social posts, website, store listings, public repo visibility flips, registries, campaigns) requires Craig Ross's explicit approval via craig@thox.ai, CC tommy@thox.ai. A public release order means a release announcement, never public code; repository visibility changes only on an explicit order naming this exact repository.
+Agents: start at [.agents/HANDOFF.md](.agents/HANDOFF.md).
 
 ## License
 
-EmeraldStrata is distributed under the **RustingStrata License 1.0** — see [LICENSE.md](LICENSE.md), preserved verbatim from upstream. Copyright (c) 2026 Vasyl Trefilov.
-
-What that license means in plain terms:
-
-- Use, copy, study, modify and distribute are allowed, including commercial use, and you may build and sell applications, tools, services and other works that use EmeraldStrata, and sell what you generate with it.
-- **Resale restriction:** you may **not** sell, license for a fee, rent, or charge for access to EmeraldStrata itself, in original or modified form, when the product or service offered is substantially EmeraldStrata / RustingStrata or is marketed as a substitute for it. Running a paid chat or API service that answers requests with EmeraldStrata is allowed; selling EmeraldStrata itself as an inference engine is not.
-- Every distributed copy must include the license, clearly identify **Vasyl Trefilov** as the original author of RustingStrata, clearly describe any significant modifications, and be distributed under this same license.
-- The license grants no right to use the author's name, the RustingStrata name, or RustingStrata branding to imply endorsement.
-
-THOX's modifications are described in [NOTICE.md](NOTICE.md). There is no MIT license on this repository; earlier THOX Emerald (Blood fork-track) material is a separate project with its own license.
+EmeraldStrata is a modified version of RustingStrata, Copyright (c) 2026 Vasyl Trefilov, and is distributed under the same [RustingStrata License 1.0](LICENSE.md). You may use it in commercial products and services. You may not sell it, or access to it, as an inference engine. THOX.ai LLC's changes and third-party notices are in [NOTICE.md](NOTICE.md). THOX.ai is not affiliated with or endorsed by RustingStudio.
