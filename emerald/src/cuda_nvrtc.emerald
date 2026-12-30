@@ -1,0 +1,81 @@
+// EmeraldStrata — emerald/src/cuda_nvrtc.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/cuda/nvrtc.rs
+// (180 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 8): the module's one pure function — names(), the
+// NVRTC library candidate list construction — is ported COMPLETELY with
+// the oracle's own test. Paths are plain strings joined with "/"
+// (the oracle's PathBuf::join; on a Windows host the separator differs,
+// declared). cudarc's get_lib_name_candidates base list has no Blood
+// counterpart: it arrives as the `base` parameter (the oracle seeds the
+// list with it, then extends it — on Windows with both DLL names, on
+// Linux with SOS[1..], the bare "libnvrtc.so" already being cudarc's).
+//
+// NOT PORTED (declared, never faked): candidates()/toolkit_roots()
+// (env vars, PATH scan, directory reads), open()/lib() (libloading FFI
+// and the NVRTC symbol table), present()/version() (FFI calls),
+// missing() (wraps the FFI probe), cubin() (NVRTC compilation itself),
+// extra_opts() (env read; the value arrives as a parameter wherever a
+// caller needs it).
+
+namespace emeraldstrata
+
+pub fn nvrtc_dll_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("nvrtc64_130_0.dll")
+    v.push("nvrtc64_120_0.dll")
+    v
+}
+
+pub fn nvrtc_so_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for n in ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.alt.so.13", "libnvrtc.alt.so.12", "libnvrtc.alt.so"] { v.push(n.clone()) }
+    v
+}
+
+// The oracle's names(): the ordered candidate list for the NVRTC
+// library. A forced path (STRATA_NVRTC) short-circuits to itself.
+pub fn nvrtc_names(windows: bool, forced: Option<str>, roots: [str], base: [str]) -> Vec<str> {
+    match forced {
+        .Some(p) => { let one: Vec<str> = Vec.new(); one.push(p.clone()); return one }
+        .None => {}
+    }
+    let out = Vec.new()
+    for b in base { out.push(b.clone()) }
+    if windows {
+        for dll in nvrtc_dll_names() { out.push(dll.clone()) }
+        for root in roots {
+            for dir in ["bin", "bin/x64"] {
+                for dll in nvrtc_dll_names() { let p = root.clone(); p.push("/"); p.push(dir); p.push("/"); p.push(dll); out.push(p) }
+            }
+        }
+    } else {
+        let sos = nvrtc_so_names()
+        let i = 1
+        while i < sos.len() { out.push(sos[i].clone()); i = i + 1 }
+        for root in roots {
+            for dir in ["lib64", "lib", "targets/x86_64-linux/lib", "targets/sbsa-linux/lib"] {
+                for so in sos { let p = root.clone(); p.push("/"); p.push(dir); p.push("/"); p.push(so); out.push(p) }
+            }
+        }
+    }
+    out
+}
+
+test "windows names cover cuda12 and cuda path" {
+    // The oracle test (issue 35), with cudarc's base list supplied empty:
+    // every asserted entry is one names() itself appends.
+    let v = nvrtc_names(true, .None, ["C:/cuda"], [])
+    assert v.contains("nvrtc64_120_0.dll")
+    assert v.contains("nvrtc64_130_0.dll")
+    assert v.contains("C:/cuda/bin/nvrtc64_120_0.dll")
+    assert v.contains("C:/cuda/bin/x64/nvrtc64_130_0.dll")
+    let linux = nvrtc_names(false, .None, ["/home/u/cuda-13.0"], [])
+    for p in linux { assert !p.contains("120_0") }
+    assert linux.contains("libnvrtc.so.13")
+    assert linux.contains("libnvrtc.alt.so")
+    assert linux.contains("/home/u/cuda-13.0/lib64/libnvrtc.alt.so.13")
+    assert nvrtc_names(true, .Some("x.dll"), [], []) == ["x.dll".clone()]
+}

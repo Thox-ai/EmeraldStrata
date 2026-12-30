@@ -1,0 +1,1246 @@
+// EmeraldStrata — emerald/src/gpu_arena_budget.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/gpu_arena/budget.rs (1,323 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 8): the module's PURE ACCOUNTING is ported
+// completely — the reserve / headroom / room / WDDM-slack sizing
+// rules, ExpertBudgetReservation (constructors and checked
+// arithmetic), DeviceBudget / DeviceBudgetParts (build,
+// plan_expert_budget, reclaim_for_growth, target_expert_bytes,
+// committed_bytes, check_invariants), the DeviceLedger accounting
+// (categories, expert commit with evicted / restored telemetry,
+// host-memory composition, reconcile against a supplied free_now,
+// ledger plan_expert_budget), and the transactional reservation
+// lifecycle (begin / record / commit / commit-expert / retain /
+// release / abort / retained_bytes / check_replacement_peak /
+// clear_pending_peak) as pure functions over a GaDeviceLedger
+// value threaded through `mut` parameters. GaStorageStrategy is
+// declared in gpu_arena.emerald (the canonical gpu_arena form);
+// this file is its budget half and does not redeclare it.
+//
+// NOT PORTED (declared, grouped):
+// - Anything that reads live device state: there is no Backend
+//   call, VRAM probe or free_now() read anywhere in this port —
+//   every live figure (free_now, total VRAM) arrives as a
+//   parameter, exactly as the oracle's own functions take it.
+//   wddm_slack_bytes' env read (STRATA_WDDM_SLACK_MB) and its
+//   cfg!(target_os = "windows") arrive as parameters
+//   (ga_wddm_slack_bytes: the parsed MiB value and an is_windows
+//   flag); an unparseable env value and an absent one both fall
+//   back to the platform default in the oracle, and both are
+//   .None here.
+// - DeviceLedger::detail_summary's formatted String: ported as
+//   its numeric parts (ga_device_ledger_detail_summary_parts, the
+//   cpu_worker.emerald tail_skip_report_parts pattern). The oracle
+//   tests' summary.contains(...) assertions are ported as
+//   assertions on those parts (MiB values, the UMA flag, the
+//   retained figure).
+// - DeviceBudget::build's anyhow::ensure! formatted exceeded
+//   message: build returns .None on exceed (and on checked-sum
+//   overflow); the committed / available MiB figures the message
+//   prints are available from ga_device_budget_parts_committed
+//   and the parts value itself.
+//
+// Representational adaptations (declared, not silent):
+//   - usize becomes u64 throughout, as in every port in this
+//     package.
+//   - anyhow::Result becomes Option<T> (.None on the oracle's
+//     checked-overflow / exceeded failures); the oracle's plain
+//     anyhow strings are carried verbatim as the GA_BUDGET_ERR_*
+//     constants below.
+//   - ReservationError is DATA, per the phase brief: an enum
+//     value (GaReservationError) returned inside Option<>
+//     (.None = the oracle's Ok). Its variants carry the oracle's
+//     payloads; the Rust Debug strings a caller would print are
+//     the variant names / field names themselves.
+//   - Result<(), ReservationError> functions return
+//     Option<GaReservationError>; record_reservation_alloc
+//     returns (Option<GaReservationError>, u64), the u64 being
+//     the oracle's Ok(allocated_bytes) payload (0 on error);
+//     check_replacement_peak's Result<(), usize> becomes
+//     Option<u64> (.None = Ok, .Some(shortfall) = Err(shortfall)).
+//   - DeviceLedger::reconcile_pending is private in the oracle
+//     (its tests sit inside the module); it is pub here so the
+//     ported in-file tests can drive it, and is marked as such.
+//   - saturating arithmetic is written with
+//     std.u64.saturating_* exactly where the oracle saturates
+//     (the memory.emerald pattern); checked arithmetic is a
+//     private checked_add helper returning Option<u64>.
+
+namespace emeraldstrata
+
+// The oracle's plain anyhow error strings in budget.rs, verbatim.
+pub const GA_BUDGET_ERR_SEGMENTED_OVERHEAD: str = "segmented expert cache overhead overflow"
+pub const GA_BUDGET_ERR_METADATA_OVERFLOW: str = "expert metadata bytes overflow"
+pub const GA_BUDGET_ERR_ADDRESSING_OVERHEAD: str = "expert addressing overhead overflow"
+pub const GA_BUDGET_ERR_PROTECTED_OVERFLOW: str = "protected expert cache budget overflow"
+pub const GA_BUDGET_ERR_DEVICE_SUM_OVERFLOW: str = "device budget sum overflow"
+
+priv fn ga_b_clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn ga_b_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+// ---------------------------------------------------------------------------
+// Reserve sizing.
+// ---------------------------------------------------------------------------
+
+// Minimum device-dependent reserve on constrained GPUs (64 MiB;
+// the oracle's MIN_DEVICE_RESERVE).
+pub const GA_MIN_DEVICE_RESERVE: u64 = 64 << 20
+
+// Empirically measured reserve floor on large discrete GPUs
+// (650 MiB; the oracle's DISCRETE_RESERVE_FLOOR).
+pub const GA_DISCRETE_RESERVE_FLOOR: u64 = 650 << 20
+
+// VRAM threshold from which the full GA_DISCRETE_RESERVE_FLOOR
+// applies automatically (12 GiB; the oracle's LARGE_GPU_THRESHOLD).
+pub const GA_LARGE_GPU_THRESHOLD: u64 = 12 << 30
+
+// Upper bound of the dynamic tier headroom reserve on large
+// discrete GPUs (2.5 GiB, legacy 5 << 29; the oracle's
+// MAX_TIER_HEADROOM).
+pub const GA_MAX_TIER_HEADROOM: u64 = 5 << 29
+
+// Minimum tier headroom reserve when VRAM size is known and
+// constrained (128 MiB; the oracle's MIN_TIER_HEADROOM).
+pub const GA_MIN_TIER_HEADROOM: u64 = 128 << 20
+
+// Compute a device-dependent VRAM reserve instead of reserving a
+// fixed large amount on small GPUs (the oracle's
+// device_reserve_bytes): an explicit --vram-margin always wins as
+// a floor; unknown (0) or large discrete (>= 12 GiB) keeps
+// GA_DISCRETE_RESERVE_FLOOR; smaller GPUs scale to total / 16,
+// clamped to [64 MiB, 650 MiB].
+pub fn ga_device_reserve_bytes(total_vram: u64, explicit_margin: u64) -> u64 {
+    let base = if total_vram == 0 || total_vram >= GA_LARGE_GPU_THRESHOLD { GA_DISCRETE_RESERVE_FLOOR } else { ga_b_clamp(total_vram / 16, GA_MIN_DEVICE_RESERVE, GA_DISCRETE_RESERVE_FLOOR) }
+    if base > explicit_margin { base } else { explicit_margin }
+}
+
+// Compute the headroom left outside a sparse expert tier when
+// opening it (the oracle's tier_headroom_bytes): large discrete
+// GPUs keep up to 2.5 GiB (total / 6 clamped at 2.5 GiB); smaller
+// GPUs scale to total / 8, clamped to [128 MiB, 1024 MiB]; always
+// at least `reserve`. Unknown total (0) is MAX_TIER_HEADROOM.
+pub fn ga_tier_headroom_bytes(total_vram: u64, reserve: u64) -> u64 {
+    let scaled = if total_vram == 0 { GA_MAX_TIER_HEADROOM } else if total_vram >= GA_LARGE_GPU_THRESHOLD { ga_b_clamp(total_vram / 6, GA_DISCRETE_RESERVE_FLOOR, GA_MAX_TIER_HEADROOM) } else { ga_b_clamp(total_vram / 8, GA_MIN_TIER_HEADROOM, 1024 << 20) }
+    if scaled > reserve { scaled } else { reserve }
+}
+
+// Compute the bytes this process may still take on a device from
+// its baseline free/used readings (the oracle's room_from_usage).
+pub fn ga_room_from_usage(free0: u64, opened_used: u64, used_now: u64, reserve: u64) -> u64 {
+    std.u64.saturating_sub(free0, std.u64.saturating_add(std.u64.saturating_sub(used_now, opened_used), reserve))
+}
+
+// Platform-specific WDDM slack reserved on Windows or when
+// STRATA_WDDM_SLACK_MB is set (the oracle's wddm_slack_bytes).
+// The env read and the Windows cfg arrive as parameters (see
+// header): `env_mb` is the parsed env value in MiB.
+pub fn ga_wddm_slack_bytes(env_mb: Option<u64>, is_windows: bool) -> u64 {
+    let mb = match env_mb {
+        .Some(v) => v,
+        .None => if is_windows { 64 } else { 0 },
+    }
+    mb << 20
+}
+
+// ---------------------------------------------------------------------------
+// ExpertBudgetReservation.
+// ---------------------------------------------------------------------------
+
+// Shared memory-budget reservation describing routed-expert cache
+// requirements (the oracle's ExpertBudgetReservation).
+@derive(Copy, Eq, Show)
+pub struct GaExpertBudgetReservation {
+    pub min_protected_bytes: u64,
+    pub target_bytes: u64,
+    pub metadata_bytes: u64,
+    pub segment_slack_bytes: u64,
+    pub slot_granularity_bytes: u64,
+    pub strategy: GaStorageStrategy,
+}
+
+pub fn ga_expert_budget_reservation_contiguous(min_protected_bytes: u64, target_bytes: u64, slot_granularity_bytes: u64) -> GaExpertBudgetReservation {
+    GaExpertBudgetReservation { min_protected_bytes: min_protected_bytes, target_bytes: target_bytes, metadata_bytes: 0, segment_slack_bytes: 0, slot_granularity_bytes: slot_granularity_bytes, strategy: .Contiguous }
+}
+
+// .None on the oracle's segment_slack + metadata checked-overflow
+// failure (GA_BUDGET_ERR_SEGMENTED_OVERHEAD).
+pub fn ga_expert_budget_reservation_segmented(min_protected_bytes: u64, target_bytes: u64, segment_slack_bytes: u64, metadata_bytes: u64, slot_granularity_bytes: u64) -> Option<GaExpertBudgetReservation> {
+    match ga_b_checked_add(segment_slack_bytes, metadata_bytes) {
+        .Some(_) => .Some(GaExpertBudgetReservation { min_protected_bytes: min_protected_bytes, target_bytes: target_bytes, metadata_bytes: metadata_bytes, segment_slack_bytes: segment_slack_bytes, slot_granularity_bytes: slot_granularity_bytes, strategy: .Segmented }),
+        .None => .None,
+    }
+}
+
+pub fn ga_expert_budget_reservation_mapped() -> GaExpertBudgetReservation {
+    GaExpertBudgetReservation { min_protected_bytes: 0, target_bytes: 0, metadata_bytes: 0, segment_slack_bytes: 0, slot_granularity_bytes: 0, strategy: .Mapped }
+}
+
+// The oracle's with_metadata_bytes: .None on the metadata
+// checked-overflow failure (GA_BUDGET_ERR_METADATA_OVERFLOW) or
+// when the resulting addressing overhead overflows
+// (GA_BUDGET_ERR_ADDRESSING_OVERFLOW).
+pub fn ga_expert_budget_reservation_with_metadata_bytes(r: GaExpertBudgetReservation, metadata_bytes: u64) -> Option<GaExpertBudgetReservation> {
+    let out = r
+    match ga_b_checked_add(r.metadata_bytes, metadata_bytes) {
+        .Some(m) => out.metadata_bytes = m,
+        .None => return .None,
+    }
+    match ga_expert_budget_reservation_addressing_overhead_bytes(out) {
+        .Some(_) => .Some(out),
+        .None => .None,
+    }
+}
+
+// .None on overflow (GA_BUDGET_ERR_ADDRESSING_OVERFLOW).
+pub fn ga_expert_budget_reservation_addressing_overhead_bytes(r: GaExpertBudgetReservation) -> Option<u64> {
+    ga_b_checked_add(r.metadata_bytes, r.segment_slack_bytes)
+}
+
+// .None on overflow (GA_BUDGET_ERR_ADDRESSING_OVERFLOW from the
+// overhead, or GA_BUDGET_ERR_PROTECTED_OVERFLOW from the final
+// checked add).
+pub fn ga_expert_budget_reservation_effective_protected_bytes(r: GaExpertBudgetReservation) -> Option<u64> {
+    let base = if r.min_protected_bytes > r.target_bytes { r.min_protected_bytes } else { r.target_bytes }
+    match ga_expert_budget_reservation_addressing_overhead_bytes(r) {
+        .Some(overhead) => ga_b_checked_add(base, overhead),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeviceBudget / DeviceBudgetParts.
+// ---------------------------------------------------------------------------
+
+// Separate per-device VRAM budget components passed to
+// ga_device_budget_build (the oracle's DeviceBudgetParts).
+@derive(Copy, Eq, Show)
+pub struct GaDeviceBudgetParts {
+    pub available_bytes: u64,
+    pub resident_dense_bytes: u64,
+    pub staging_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub saved_state_bytes: u64,
+    pub prefill_scratch_bytes: u64,
+    pub after_pools_bytes: u64,
+    pub expert_cache_bytes: u64,
+    pub expert_metadata_bytes: u64,
+    pub expert_segment_slack_bytes: u64,
+    pub reserve_bytes: u64,
+    pub strategy: GaStorageStrategy,
+}
+
+// Unified per-device VRAM budget accounting (the oracle's
+// DeviceBudget).
+@derive(Copy, Eq, Show)
+pub struct GaDeviceBudget {
+    pub available_bytes: u64,
+    pub resident_dense_bytes: u64,
+    pub staging_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub saved_state_bytes: u64,
+    pub prefill_scratch_bytes: u64,
+    pub after_pools_bytes: u64,
+    pub expert_cache_bytes: u64,
+    pub expert_metadata_bytes: u64,
+    pub expert_segment_slack_bytes: u64,
+    pub reserve_bytes: u64,
+    pub uncommitted_bytes: u64,
+    pub strategy: GaStorageStrategy,
+}
+
+// The committed sum of a parts value (every category plus the
+// reserve), .None on checked overflow
+// (GA_BUDGET_ERR_DEVICE_SUM_OVERFLOW in build).
+pub fn ga_device_budget_parts_committed(parts: GaDeviceBudgetParts) -> Option<u64> {
+    let fields: [u64; 10] = [parts.resident_dense_bytes, parts.staging_bytes, parts.kv_cache_bytes, parts.saved_state_bytes, parts.prefill_scratch_bytes, parts.after_pools_bytes, parts.expert_cache_bytes, parts.expert_metadata_bytes, parts.expert_segment_slack_bytes, parts.reserve_bytes]
+    let total: u64 = 0
+    for f in fields {
+        total = match ga_b_checked_add(total, f) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    }
+    .Some(total)
+}
+
+// The oracle's DeviceBudget::build: .None on checked-sum overflow
+// (GA_BUDGET_ERR_DEVICE_SUM_OVERFLOW) or when committed exceeds
+// available (the formatted ensure message is NOT PORTED, see
+// header).
+pub fn ga_device_budget_build(parts: GaDeviceBudgetParts) -> Option<GaDeviceBudget> {
+    let committed = match ga_device_budget_parts_committed(parts) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if committed > parts.available_bytes { return .None }
+    .Some(GaDeviceBudget {
+        available_bytes: parts.available_bytes,
+        resident_dense_bytes: parts.resident_dense_bytes,
+        staging_bytes: parts.staging_bytes,
+        kv_cache_bytes: parts.kv_cache_bytes,
+        saved_state_bytes: parts.saved_state_bytes,
+        prefill_scratch_bytes: parts.prefill_scratch_bytes,
+        after_pools_bytes: parts.after_pools_bytes,
+        expert_cache_bytes: parts.expert_cache_bytes,
+        expert_metadata_bytes: parts.expert_metadata_bytes,
+        expert_segment_slack_bytes: parts.expert_segment_slack_bytes,
+        reserve_bytes: parts.reserve_bytes,
+        uncommitted_bytes: parts.available_bytes - committed,
+        strategy: parts.strategy,
+    })
+}
+
+// Authoritative post-load expert pool sizing (the oracle's
+// DeviceBudget::plan_expert_budget): charges every non-expert
+// category before granting the remaining headroom to expert
+// slots; an explicit override is clamped to the headroom.
+// Returns the budget and whether the override was clamped.
+pub fn ga_device_budget_plan_expert_budget(parts: GaDeviceBudgetParts, requested_override: Option<u64>) -> (GaDeviceBudget, bool) {
+    let non_expert = std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(parts.resident_dense_bytes, parts.staging_bytes), parts.kv_cache_bytes), parts.saved_state_bytes), parts.prefill_scratch_bytes), parts.after_pools_bytes), parts.expert_metadata_bytes), parts.expert_segment_slack_bytes), parts.reserve_bytes)
+    let headroom = std.u64.saturating_sub(parts.available_bytes, non_expert)
+    let (expert_cache_bytes, clamped) = match requested_override {
+        .Some(req) => (if req < headroom { req } else { headroom }, req > headroom),
+        .None => (headroom, false),
+    }
+    let committed = std.u64.saturating_add(non_expert, expert_cache_bytes)
+    (GaDeviceBudget {
+        available_bytes: parts.available_bytes,
+        resident_dense_bytes: parts.resident_dense_bytes,
+        staging_bytes: parts.staging_bytes,
+        kv_cache_bytes: parts.kv_cache_bytes,
+        saved_state_bytes: parts.saved_state_bytes,
+        prefill_scratch_bytes: parts.prefill_scratch_bytes,
+        after_pools_bytes: parts.after_pools_bytes,
+        expert_cache_bytes: expert_cache_bytes,
+        expert_metadata_bytes: parts.expert_metadata_bytes,
+        expert_segment_slack_bytes: parts.expert_segment_slack_bytes,
+        reserve_bytes: parts.reserve_bytes,
+        uncommitted_bytes: std.u64.saturating_sub(parts.available_bytes, committed),
+        strategy: parts.strategy,
+    }, clamped)
+}
+
+// Authoritative reclamation size for dynamic KV growth (the
+// oracle's DeviceBudget::reclaim_for_growth).
+pub fn ga_device_budget_reclaim_for_growth(need_bytes: u64, free_bytes: u64, reserve_bytes: u64, slack_bytes: u64) -> u64 {
+    std.u64.saturating_add(std.u64.saturating_sub(std.u64.saturating_add(need_bytes, reserve_bytes), free_bytes), slack_bytes)
+}
+
+// Authoritative expert slot target for runtime reclamation (the
+// oracle's DeviceBudget::target_expert_bytes).
+pub fn ga_device_budget_target_expert_bytes(current_expert_bytes: u64, expert_metadata_bytes: u64, expert_segment_slack_bytes: u64, free_bytes: u64, reserve_bytes: u64) -> u64 {
+    std.u64.saturating_sub(std.u64.saturating_sub(std.u64.saturating_sub(std.u64.saturating_add(current_expert_bytes, free_bytes), reserve_bytes), expert_metadata_bytes), expert_segment_slack_bytes)
+}
+
+pub fn ga_device_budget_committed_bytes(b: GaDeviceBudget) -> u64 {
+    std.u64.saturating_sub(b.available_bytes, b.uncommitted_bytes)
+}
+
+// The oracle's DeviceBudget::check_invariants: the checked sum of
+// every category, the reserve and the uncommitted bytes equals
+// available exactly.
+pub fn ga_device_budget_check_invariants(b: GaDeviceBudget) -> bool {
+    let fields: [u64; 11] = [b.resident_dense_bytes, b.staging_bytes, b.kv_cache_bytes, b.saved_state_bytes, b.prefill_scratch_bytes, b.after_pools_bytes, b.expert_cache_bytes, b.expert_metadata_bytes, b.expert_segment_slack_bytes, b.reserve_bytes, b.uncommitted_bytes]
+    let total: u64 = 0
+    for f in fields {
+        total = match ga_b_checked_add(total, f) {
+            .Some(v) => v,
+            .None => return false,
+        }
+    }
+    total == b.available_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Reservation types (data, per the header).
+// ---------------------------------------------------------------------------
+
+// Authoritative consumer category tracked by GaDeviceLedger (the
+// oracle's BudgetCategory).
+@derive(Copy, Eq, Show)
+pub enum GaBudgetCategory {
+    ResidentDense,
+    Staging,
+    KvCache,
+    SavedState,
+    PrefillScratch,
+    AfterPools,
+    ExpertCache,
+}
+
+// Lifecycle state of a single outstanding GPU allocation
+// reservation (the oracle's ReservationState).
+@derive(Copy, Eq, Show)
+pub enum GaReservationState {
+    Reserved,
+    Allocated,
+    Retained,
+}
+
+// Active transactional GPU allocation reservation tracked by
+// GaDeviceLedger (the oracle's AllocationReservation).
+@derive(Copy, Eq, Show)
+pub struct GaAllocationReservation {
+    pub category: GaBudgetCategory,
+    pub reserved_bytes: u64,
+    pub allocated_bytes: u64,
+    pub allow_half_margin: bool,
+    pub state: GaReservationState,
+}
+
+// Error returned when a transactional reservation cannot be
+// acquired or advanced (the oracle's ReservationError), as data:
+// ActiveReservation carries the conflicting reservation,
+// NoActiveReservation covers a missing or already-Retained
+// reservation's absence, InsufficientHeadroom carries the exact
+// shortfall in bytes.
+@derive(Copy, Eq, Show)
+pub enum GaReservationError {
+    ActiveReservation(GaAllocationReservation),
+    NoActiveReservation,
+    InsufficientHeadroom { shortfall: u64 },
+}
+
+// ---------------------------------------------------------------------------
+// DeviceLedger.
+// ---------------------------------------------------------------------------
+
+// Live, per-device VRAM and host-memory budget ledger (the
+// oracle's DeviceLedger; one per GPU part, owned by GpuModel in
+// the oracle — here a plain value the caller threads through).
+pub struct GaDeviceLedger {
+    pub budget: GaDeviceBudget,
+    pub total_vram_bytes: u64,
+    pub free_at_open: u64,
+    pub external_pressure_bytes: u64,
+    pub pending_peak_bytes: u64,
+    pub active_reservation: Option<GaAllocationReservation>,
+    pub sparse_reserved_bytes: u64,
+    pub sparse_bound_bytes: u64,
+    pub host_pinned_bytes: u64,
+    pub host_mapped_bytes: u64,
+    pub expert_evicted_bytes: u64,
+    pub expert_restored_bytes: u64,
+    pub uma: bool,
+}
+
+pub fn ga_device_ledger_new(total_vram_bytes: u64, free_now: u64, reserve_bytes: u64, uma: bool, strategy: GaStorageStrategy) -> GaDeviceLedger {
+    GaDeviceLedger {
+        budget: GaDeviceBudget {
+            available_bytes: free_now,
+            resident_dense_bytes: 0,
+            staging_bytes: 0,
+            kv_cache_bytes: 0,
+            saved_state_bytes: 0,
+            prefill_scratch_bytes: 0,
+            after_pools_bytes: 0,
+            expert_cache_bytes: 0,
+            expert_metadata_bytes: 0,
+            expert_segment_slack_bytes: 0,
+            reserve_bytes: reserve_bytes,
+            uncommitted_bytes: std.u64.saturating_sub(free_now, reserve_bytes),
+            strategy: strategy,
+        },
+        total_vram_bytes: total_vram_bytes,
+        free_at_open: free_now,
+        external_pressure_bytes: 0,
+        pending_peak_bytes: 0,
+        active_reservation: .None,
+        sparse_reserved_bytes: 0,
+        sparse_bound_bytes: 0,
+        host_pinned_bytes: 0,
+        host_mapped_bytes: 0,
+        expert_evicted_bytes: 0,
+        expert_restored_bytes: 0,
+        uma: uma,
+    }
+}
+
+// Bytes committed to device allocations (excluding reserve and
+// uncommitted headroom; the oracle's DeviceLedger::allocated_bytes).
+pub fn ga_device_ledger_allocated_bytes(l: GaDeviceLedger) -> u64 {
+    let fields: [u64; 9] = [l.budget.resident_dense_bytes, l.budget.staging_bytes, l.budget.kv_cache_bytes, l.budget.saved_state_bytes, l.budget.prefill_scratch_bytes, l.budget.after_pools_bytes, l.budget.expert_cache_bytes, l.budget.expert_metadata_bytes, l.budget.expert_segment_slack_bytes]
+    let total: u64 = 0
+    for f in fields { total = std.u64.saturating_add(total, f) }
+    total
+}
+
+priv fn ga_device_ledger_recompute_uncommitted(mut l: GaDeviceLedger) {
+    let live_res = match l.active_reservation {
+        .Some(r) => r.allocated_bytes,
+        .None => 0,
+    }
+    let committed = std.u64.saturating_add(std.u64.saturating_add(ga_device_ledger_allocated_bytes(l), live_res), l.budget.reserve_bytes)
+    l.budget.uncommitted_bytes = std.u64.saturating_sub(l.budget.available_bytes, committed)
+}
+
+// Update a consumer category's live committed byte count after a
+// successful allocation or release (the oracle's
+// DeviceLedger::set_category).
+pub fn ga_device_ledger_set_category(mut l: GaDeviceLedger, cat: GaBudgetCategory, bytes: u64) {
+    match cat {
+        .ResidentDense => l.budget.resident_dense_bytes = bytes,
+        .Staging => l.budget.staging_bytes = bytes,
+        .KvCache => l.budget.kv_cache_bytes = bytes,
+        .SavedState => l.budget.saved_state_bytes = bytes,
+        .PrefillScratch => l.budget.prefill_scratch_bytes = bytes,
+        .AfterPools => l.budget.after_pools_bytes = bytes,
+        .ExpertCache => l.budget.expert_cache_bytes = bytes,
+    }
+    ga_device_ledger_recompute_uncommitted(mut l)
+}
+
+// Commit live expert pool bytes, lookup/addressing metadata, and
+// segment slack after a successful load, resize, shrink, or grow
+// operation (the oracle's DeviceLedger::commit_expert_cache),
+// with its evicted / restored telemetry.
+pub fn ga_device_ledger_commit_expert_cache(mut l: GaDeviceLedger, slot_bytes: u64, metadata_bytes: u64, segment_slack_bytes: u64, strategy: GaStorageStrategy) {
+    let prev = l.budget.expert_cache_bytes
+    if slot_bytes < prev {
+        l.expert_evicted_bytes = std.u64.saturating_add(l.expert_evicted_bytes, prev - slot_bytes)
+    } else if prev > 0 && slot_bytes > prev {
+        l.expert_restored_bytes = std.u64.saturating_add(l.expert_restored_bytes, slot_bytes - prev)
+    }
+    l.budget.expert_cache_bytes = slot_bytes
+    l.budget.expert_metadata_bytes = metadata_bytes
+    l.budget.expert_segment_slack_bytes = segment_slack_bytes
+    l.budget.strategy = strategy
+    ga_device_ledger_recompute_uncommitted(mut l)
+}
+
+// Record host RAM pinned or mapped for this device separately
+// from discrete VRAM (the oracle's
+// DeviceLedger::record_host_memory).
+pub fn ga_device_ledger_record_host_memory(mut l: GaDeviceLedger, pinned_bytes: u64, mapped_bytes: u64) {
+    l.host_pinned_bytes = pinned_bytes
+    l.host_mapped_bytes = mapped_bytes
+}
+
+// Update one subsystem's contribution to the host pinned and
+// mapped counters without overwriting bytes recorded by other
+// subsystems (the oracle's DeviceLedger::update_host_memory).
+pub fn ga_device_ledger_update_host_memory(mut l: GaDeviceLedger, prev_pinned: u64, new_pinned: u64, prev_mapped: u64, new_mapped: u64) {
+    l.host_pinned_bytes = std.u64.saturating_add(std.u64.saturating_sub(l.host_pinned_bytes, prev_pinned), new_pinned)
+    l.host_mapped_bytes = std.u64.saturating_add(std.u64.saturating_sub(l.host_mapped_bytes, prev_mapped), new_mapped)
+}
+
+// Reconcile the ledger against a supplied live free_now without
+// double-counting our own committed allocations (the oracle's
+// DeviceLedger::reconcile; the free_now reading itself is the
+// caller's Backend work, NOT PORTED).
+pub fn ga_device_ledger_reconcile(mut l: GaDeviceLedger, free_now: u64) {
+    ga_device_ledger_reconcile_pending(mut l, free_now, 0)
+}
+
+// The oracle's private reconcile_pending, pub here so the ported
+// tests can drive it (see header).
+pub fn ga_device_ledger_reconcile_pending(mut l: GaDeviceLedger, free_now: u64, pending: u64) {
+    let live_res = match l.active_reservation {
+        .Some(r) => r.allocated_bytes,
+        .None => 0,
+    }
+    let allocated = std.u64.saturating_sub(std.u64.saturating_add(ga_device_ledger_allocated_bytes(l), live_res), pending)
+    let expected_free = std.u64.saturating_sub(l.free_at_open, allocated)
+    l.external_pressure_bytes = std.u64.saturating_sub(expected_free, free_now)
+    l.budget.available_bytes = if l.uma {
+        let grown = std.u64.saturating_add(allocated, free_now)
+        if grown < l.total_vram_bytes { grown } else { l.total_vram_bytes }
+    } else {
+        std.u64.saturating_sub(l.free_at_open, l.external_pressure_bytes)
+    }
+    ga_device_ledger_recompute_uncommitted(mut l)
+}
+
+// Plan the expert pool budget from the current ledger state (the
+// oracle's DeviceLedger::plan_expert_budget): reconciles first,
+// then plans, restoring the previously committed expert bytes in
+// the ledger's own budget (the plan is a sizing answer, not a
+// commit). Returns (planned expert bytes, clamped).
+pub fn ga_device_ledger_plan_expert_budget(mut l: GaDeviceLedger, free_now: u64, pending: u64, metadata_bytes: u64, segment_slack_bytes: u64, strategy: GaStorageStrategy, requested_override: Option<u64>) -> (u64, bool) {
+    ga_device_ledger_reconcile_pending(mut l, free_now, pending)
+    let parts = GaDeviceBudgetParts {
+        available_bytes: l.budget.available_bytes,
+        resident_dense_bytes: l.budget.resident_dense_bytes,
+        staging_bytes: l.budget.staging_bytes,
+        kv_cache_bytes: l.budget.kv_cache_bytes,
+        saved_state_bytes: l.budget.saved_state_bytes,
+        prefill_scratch_bytes: l.budget.prefill_scratch_bytes,
+        after_pools_bytes: l.budget.after_pools_bytes,
+        expert_cache_bytes: 0,
+        expert_metadata_bytes: metadata_bytes,
+        expert_segment_slack_bytes: segment_slack_bytes,
+        reserve_bytes: l.budget.reserve_bytes,
+        strategy: strategy,
+    }
+    let prev_committed = l.budget.expert_cache_bytes
+    let (planned, clamped) = ga_device_budget_plan_expert_budget(parts, requested_override)
+    let planned_bytes = planned.expert_cache_bytes
+    l.budget = planned
+    l.budget.expert_cache_bytes = prev_committed
+    ga_device_ledger_recompute_uncommitted(mut l)
+    (planned_bytes, clamped)
+}
+
+// Begin a single outstanding transactional replacement
+// reservation against `category` (the oracle's
+// DeviceLedger::begin_reservation). Returns .None on success, or
+// the ReservationError as data: ActiveReservation when another
+// reservation is active or retained, InsufficientHeadroom with
+// the exact shortfall (including any existing deficit below the
+// strict or half-margin floor).
+pub fn ga_device_ledger_begin_reservation(mut l: GaDeviceLedger, category: GaBudgetCategory, reserved_bytes: u64, allow_half_margin: bool) -> Option<GaReservationError> {
+    match l.active_reservation {
+        .Some(active) => return .Some(.ActiveReservation(active)),
+        .None => {},
+    }
+    let margin = l.budget.reserve_bytes
+    let floor = if allow_half_margin { margin / 2 } else { margin }
+    let available = l.budget.available_bytes
+    let committed = std.u64.saturating_add(ga_device_ledger_allocated_bytes(l), floor)
+    let room = std.u64.saturating_sub(available, committed)
+    let deficit = std.u64.saturating_sub(committed, available)
+    let shortfall = std.u64.saturating_add(std.u64.saturating_sub(reserved_bytes, room), deficit)
+    if shortfall > 0 { return .Some(.InsufficientHeadroom { shortfall: shortfall }) }
+    l.active_reservation = .Some(GaAllocationReservation { category: category, reserved_bytes: reserved_bytes, allocated_bytes: 0, allow_half_margin: allow_half_margin, state: .Reserved })
+    l.pending_peak_bytes = reserved_bytes
+    .None
+}
+
+// Record `bytes` of a successfully allocated buffer under the
+// active reservation (the oracle's
+// DeviceLedger::record_reservation_alloc). Returns the error as
+// data (.None on success) and, on success, the reservation's new
+// allocated total (the oracle's Ok payload; 0 on error).
+pub fn ga_device_ledger_record_reservation_alloc(mut l: GaDeviceLedger, bytes: u64) -> (Option<GaReservationError>, u64) {
+    let res = match l.active_reservation {
+        .Some(r) => r,
+        .None => return (.Some(.NoActiveReservation), 0),
+    }
+    if res.state == .Retained { return (.Some(.ActiveReservation(res)), 0) }
+    let updated = res
+    updated.allocated_bytes = std.u64.saturating_add(res.allocated_bytes, bytes)
+    updated.state = .Allocated
+    l.active_reservation = .Some(updated)
+    let allocated = updated.allocated_bytes
+    l.pending_peak_bytes = if updated.reserved_bytes > allocated { updated.reserved_bytes } else { allocated }
+    ga_device_ledger_recompute_uncommitted(mut l)
+    (.None, allocated)
+}
+
+// Commit the active reservation, updating its owning category to
+// `new_category_bytes` and clearing the pending peak (the
+// oracle's DeviceLedger::commit_reservation). .None when no
+// reservation is active.
+pub fn ga_device_ledger_commit_reservation(mut l: GaDeviceLedger, new_category_bytes: u64) -> Option<GaAllocationReservation> {
+    let res = match l.active_reservation {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    l.active_reservation = .None
+    l.pending_peak_bytes = 0
+    ga_device_ledger_set_category(mut l, res.category, new_category_bytes)
+    .Some(res)
+}
+
+// Atomically commit an active ExpertCache reservation into the
+// expert cache fields (the oracle's
+// DeviceLedger::commit_expert_reservation), preserving the
+// evicted / restored telemetry with no temporary undercount.
+pub fn ga_device_ledger_commit_expert_reservation(mut l: GaDeviceLedger, slot_bytes: u64, metadata_bytes: u64, segment_slack_bytes: u64, strategy: GaStorageStrategy) -> Option<GaAllocationReservation> {
+    let res = match l.active_reservation {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    l.active_reservation = .None
+    l.pending_peak_bytes = 0
+    ga_device_ledger_commit_expert_cache(mut l, slot_bytes, metadata_bytes, segment_slack_bytes, strategy)
+    .Some(res)
+}
+
+// Mark the active reservation's allocated buffers as retained
+// after a failure where synchronization did not complete safely
+// (the oracle's DeviceLedger::retain_reservation). A reservation
+// with nothing allocated is simply cleared, as in the oracle.
+pub fn ga_device_ledger_retain_reservation(mut l: GaDeviceLedger) -> Option<GaAllocationReservation> {
+    let res = match l.active_reservation {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if res.allocated_bytes == 0 {
+        l.active_reservation = .None
+        l.pending_peak_bytes = 0
+        return .Some(res)
+    }
+    let updated = res
+    updated.state = .Retained
+    l.active_reservation = .Some(updated)
+    l.pending_peak_bytes = res.allocated_bytes
+    .Some(updated)
+}
+
+// Release retained buffers ONLY after the caller has
+// synchronized and dropped them (the oracle's
+// DeviceLedger::release_retained).
+pub fn ga_device_ledger_release_retained(mut l: GaDeviceLedger) -> Option<GaAllocationReservation> {
+    let res = match l.active_reservation {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    l.active_reservation = .None
+    l.pending_peak_bytes = 0
+    ga_device_ledger_recompute_uncommitted(mut l)
+    .Some(res)
+}
+
+// Abort an active reservation after the caller has safely
+// synchronized and dropped any partial allocations (the oracle's
+// DeviceLedger::abort_reservation). Never discards a Retained
+// reservation (returns .None then; use release_retained).
+pub fn ga_device_ledger_abort_reservation(mut l: GaDeviceLedger) -> Option<GaAllocationReservation> {
+    let res = match l.active_reservation {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if res.state == .Retained { return .None }
+    l.active_reservation = .None
+    l.pending_peak_bytes = 0
+    ga_device_ledger_recompute_uncommitted(mut l)
+    .Some(res)
+}
+
+// Bytes currently retained after a failed replacement that could
+// not yet be safely freed (the oracle's
+// DeviceLedger::retained_bytes).
+pub fn ga_device_ledger_retained_bytes(l: GaDeviceLedger) -> u64 {
+    match l.active_reservation {
+        .Some(r) => if r.state == .Retained { r.allocated_bytes } else { 0 },
+        .None => 0,
+    }
+}
+
+// Check whether a replacement allocation peaking at
+// `peak_additional` extra bytes fits without eroding the reserve
+// (or half of it when `allow_half_margin` is set) — the oracle's
+// DeviceLedger::check_replacement_peak. .None is the oracle's
+// Ok(()) (the reservation is begun and pending_peak_bytes
+// recorded); .Some(shortfall) is its Err(shortfall), with the
+// oracle's ActiveReservation mapping (the active reservation's
+// reserved.max(allocated)) and NoActiveReservation mapping (the
+// peak itself).
+pub fn ga_device_ledger_check_replacement_peak(mut l: GaDeviceLedger, peak_additional: u64, allow_half_margin: bool) -> Option<u64> {
+    match ga_device_ledger_begin_reservation(mut l, .KvCache, peak_additional, allow_half_margin) {
+        .None => .None,
+        .Some(.InsufficientHeadroom { shortfall }) => .Some(shortfall),
+        .Some(.ActiveReservation(r)) => .Some(if r.reserved_bytes > r.allocated_bytes { r.reserved_bytes } else { r.allocated_bytes }),
+        .Some(.NoActiveReservation) => .Some(peak_additional),
+    }
+}
+
+// Clear a non-retained pending peak reservation (the oracle's
+// DeviceLedger::clear_pending_peak). Does not discard Retained
+// allocations whose buffers are still live after a failed sync.
+pub fn ga_device_ledger_clear_pending_peak(mut l: GaDeviceLedger) {
+    if ga_device_ledger_retained_bytes(l) == 0 {
+        l.active_reservation = .None
+        l.pending_peak_bytes = 0
+        ga_device_ledger_recompute_uncommitted(mut l)
+    }
+}
+
+// The detail_summary snapshot as its numeric parts (see header):
+// every MiB figure the oracle's formatted line prints, in its
+// order, plus the UMA flag and the retained figure the oracle
+// appends only when nonzero (here always present, 0 when none).
+pub struct GaLedgerSummaryParts {
+    pub uma: bool,
+    pub resident_dense_mib: u64,
+    pub staging_mib: u64,
+    pub kv_cache_mib: u64,
+    pub saved_state_mib: u64,
+    pub prefill_scratch_mib: u64,
+    pub after_pools_mib: u64,
+    pub expert_cache_mib: u64,
+    pub expert_metadata_mib: u64,
+    pub expert_segment_slack_mib: u64,
+    pub expert_evicted_mib: u64,
+    pub expert_restored_mib: u64,
+    pub reserve_mib: u64,
+    pub external_pressure_mib: u64,
+    pub uncommitted_mib: u64,
+    pub host_pinned_mib: u64,
+    pub host_mapped_mib: u64,
+    pub retained_mib: u64,
+}
+
+pub fn ga_device_ledger_detail_summary_parts(l: GaDeviceLedger) -> GaLedgerSummaryParts {
+    GaLedgerSummaryParts {
+        uma: l.uma,
+        resident_dense_mib: l.budget.resident_dense_bytes >> 20,
+        staging_mib: l.budget.staging_bytes >> 20,
+        kv_cache_mib: l.budget.kv_cache_bytes >> 20,
+        saved_state_mib: l.budget.saved_state_bytes >> 20,
+        prefill_scratch_mib: l.budget.prefill_scratch_bytes >> 20,
+        after_pools_mib: l.budget.after_pools_bytes >> 20,
+        expert_cache_mib: l.budget.expert_cache_bytes >> 20,
+        expert_metadata_mib: l.budget.expert_metadata_bytes >> 20,
+        expert_segment_slack_mib: l.budget.expert_segment_slack_bytes >> 20,
+        expert_evicted_mib: l.expert_evicted_bytes >> 20,
+        expert_restored_mib: l.expert_restored_bytes >> 20,
+        reserve_mib: l.budget.reserve_bytes >> 20,
+        external_pressure_mib: l.external_pressure_bytes >> 20,
+        uncommitted_mib: l.budget.uncommitted_bytes >> 20,
+        host_pinned_mib: l.host_pinned_bytes >> 20,
+        host_mapped_mib: l.host_mapped_bytes >> 20,
+        retained_mib: ga_device_ledger_retained_bytes(l) >> 20,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle budget.rs tests (14), ported in-language with
+// their oracle names (spaces for underscores). All 14 are ported;
+// the two detail_summary string assertions inside
+// device_ledger_uma_external_pressure_and_replacement_peak,
+// transactional_reservation_rejects_conflicts_and_protects_retained
+// and device_ledger_expert_eviction_and_restoration_after_kv_and_
+// prefill_release are ported as detail_summary_parts assertions
+// (see header). One extra test covers ga_wddm_slack_bytes and
+// ga_room_from_usage, which the oracle tests only indirectly.
+// ---------------------------------------------------------------------------
+
+test "gpu_arena_budget pending runtime buffers do not hide external pressure" {
+    let ledger = ga_device_ledger_new(1024 << 20, 1024 << 20, 128 << 20, false, .Contiguous)
+    ga_device_ledger_set_category(mut ledger, .ResidentDense, 512 << 20)
+    ga_device_ledger_set_category(mut ledger, .AfterPools, 64 << 20)
+    // Another process took 128 MiB. The runtime still needs 64 MiB after the pool.
+    let (pool, clamped) = ga_device_ledger_plan_expert_budget(mut ledger, 384 << 20, 64 << 20, 0, 0, .Contiguous, .Some(256 << 20))
+    assert clamped
+    assert pool == 192 << 20
+    assert ledger.external_pressure_bytes == 128 << 20
+}
+
+test "gpu_arena_budget device reserve scales with vram and respects explicit margin" {
+    assert ga_device_reserve_bytes(16 << 30, 0) == GA_DISCRETE_RESERVE_FLOOR
+    assert ga_device_reserve_bytes(24 << 30, 1 << 30) == 1 << 30
+    assert ga_device_reserve_bytes(0, 0) == GA_DISCRETE_RESERVE_FLOOR
+    // 2 GiB GTX 1050, 4 GiB GTX 1050 Ti, 8 GiB laptop / Iris Xe
+    assert ga_device_reserve_bytes(2 << 30, 0) == 128 << 20
+    assert ga_device_reserve_bytes(4 << 30, 0) == 256 << 20
+    assert ga_device_reserve_bytes(8 << 30, 0) == 512 << 20
+    assert ga_device_reserve_bytes(512 << 20, 0) == GA_MIN_DEVICE_RESERVE
+    assert ga_device_reserve_bytes(4 << 30, 512 << 20) == 512 << 20
+    assert ga_tier_headroom_bytes(24 << 30, GA_DISCRETE_RESERVE_FLOOR) == GA_MAX_TIER_HEADROOM
+    assert ga_tier_headroom_bytes(16 << 30, GA_DISCRETE_RESERVE_FLOOR) == GA_MAX_TIER_HEADROOM
+    assert ga_tier_headroom_bytes(2 << 30, 128 << 20) == 256 << 20
+    assert ga_tier_headroom_bytes(4 << 30, 256 << 20) == 512 << 20
+    assert ga_tier_headroom_bytes(8 << 30, 512 << 20) == 1024 << 20
+    assert ga_tier_headroom_bytes(512 << 20, 64 << 20) == GA_MIN_TIER_HEADROOM
+    assert ga_tier_headroom_bytes(0, GA_DISCRETE_RESERVE_FLOOR) == GA_MAX_TIER_HEADROOM
+}
+
+test "gpu_arena_budget device budget enforces exact accounting and fail closed overflow" {
+    let contig = ga_expert_budget_reservation_contiguous(16 << 20, 64 << 20, 1 << 20)
+    let seg = match ga_expert_budget_reservation_segmented(16 << 20, 64 << 20, 2 << 20, 4096, 1 << 20) { .Some(r) => r, .None => ga_expert_budget_reservation_mapped() }
+    let seg_eff = match ga_expert_budget_reservation_effective_protected_bytes(seg) { .Some(v) => v, .None => 0 }
+    let contig_eff = match ga_expert_budget_reservation_effective_protected_bytes(contig) { .Some(v) => v, .None => 0 }
+    assert seg_eff - contig_eff == (2 << 20) + 4096
+    let parts = GaDeviceBudgetParts { available_bytes: 1024 << 20, resident_dense_bytes: 256 << 20, staging_bytes: 32 << 20, kv_cache_bytes: 128 << 20, saved_state_bytes: 16 << 20, prefill_scratch_bytes: 64 << 20, after_pools_bytes: 16 << 20, expert_cache_bytes: 64 << 20, expert_metadata_bytes: 4096, expert_segment_slack_bytes: 2 << 20, reserve_bytes: 256 << 20, strategy: .Segmented }
+    let b = match ga_device_budget_build(parts) { .Some(v) => v, .None => ga_device_budget_plan_expert_budget(parts, .None).0 }
+    assert ga_device_budget_check_invariants(b)
+    assert b.uncommitted_bytes == (190 << 20) - 4096
+    let small = GaDeviceBudgetParts { available_bytes: 512 << 20, resident_dense_bytes: 256 << 20, staging_bytes: 32 << 20, kv_cache_bytes: 128 << 20, saved_state_bytes: 16 << 20, prefill_scratch_bytes: 64 << 20, after_pools_bytes: 16 << 20, expert_cache_bytes: 64 << 20, expert_metadata_bytes: 4096, expert_segment_slack_bytes: 2 << 20, reserve_bytes: 256 << 20, strategy: .Segmented }
+    assert ga_device_budget_build(small) == .None
+    // Override (STRATA_EXPERT_MB) is clamped to remaining headroom and cannot bypass reserve/metadata.
+    let plan_parts = GaDeviceBudgetParts { available_bytes: 512 << 20, resident_dense_bytes: 0, staging_bytes: 0, kv_cache_bytes: 0, saved_state_bytes: 32 << 20, prefill_scratch_bytes: 48 << 20, after_pools_bytes: 16 << 20, expert_cache_bytes: 0, expert_metadata_bytes: 4 << 20, expert_segment_slack_bytes: 12 << 20, reserve_bytes: 256 << 20, strategy: .Segmented }
+    let (planned, clamped) = ga_device_budget_plan_expert_budget(plan_parts, .Some(300 << 20))
+    assert clamped
+    assert planned.expert_cache_bytes == 144 << 20
+    assert ga_device_budget_check_invariants(planned)
+}
+
+test "gpu_arena_budget two gib device budget explicit margin and reclamation accounting" {
+    let total_2g: u64 = 2 << 30
+    let explicit_margin: u64 = 256 << 20
+    assert ga_device_reserve_bytes(total_2g, 0) == 128 << 20
+    assert ga_device_reserve_bytes(total_2g, explicit_margin) == explicit_margin
+    let parts = GaDeviceBudgetParts { available_bytes: total_2g, resident_dense_bytes: 768 << 20, staging_bytes: 64 << 20, kv_cache_bytes: 128 << 20, saved_state_bytes: 64 << 20, prefill_scratch_bytes: 192 << 20, after_pools_bytes: 16 << 20, expert_cache_bytes: 0, expert_metadata_bytes: 8 << 20, expert_segment_slack_bytes: 24 << 20, reserve_bytes: explicit_margin, strategy: .Segmented }
+    // Non-expert sum = 768+64+128+64+192+16+8+24+256 = 1520 MiB -> headroom = 528 MiB.
+    let (auto_plan, auto_clamped) = ga_device_budget_plan_expert_budget(parts, .None)
+    assert !auto_clamped
+    assert auto_plan.expert_cache_bytes == 528 << 20
+    assert auto_plan.uncommitted_bytes == 0
+    assert ga_device_budget_check_invariants(auto_plan)
+    let (override_plan, clamped) = ga_device_budget_plan_expert_budget(parts, .Some(1024 << 20))
+    assert clamped
+    assert override_plan.expert_cache_bytes == 528 << 20
+    assert override_plan.reserve_bytes == explicit_margin
+    assert ga_device_budget_check_invariants(override_plan)
+    let (small_plan, small_clamped) = ga_device_budget_plan_expert_budget(parts, .Some(256 << 20))
+    assert !small_clamped
+    assert small_plan.expert_cache_bytes == 256 << 20
+    assert small_plan.uncommitted_bytes == 272 << 20
+    assert ga_device_budget_check_invariants(small_plan)
+    // Runtime reclamation accounts for explicit reserve, metadata, and segment slack.
+    let target = ga_device_budget_target_expert_bytes(528 << 20, 8 << 20, 24 << 20, 64 << 20, explicit_margin)
+    assert target == 304 << 20
+    assert ga_device_budget_reclaim_for_growth(128 << 20, 64 << 20, explicit_margin, 64 << 20) == 384 << 20
+}
+
+test "gpu_arena_budget shared heap can recover room without counting pending buffers twice" {
+    let mib: u64 = 1 << 20
+    for uma in [false, true] {
+        let l = ga_device_ledger_new(2048 * mib, 1200 * mib, 100 * mib, uma, .Contiguous)
+        ga_device_ledger_set_category(mut l, .ResidentDense, 600 * mib)
+        ga_device_ledger_set_category(mut l, .PrefillScratch, 200 * mib)
+        ga_device_ledger_reconcile_pending(mut l, 1000 * mib, 200 * mib)
+        assert l.budget.available_bytes == (if uma { 1600 } else { 1200 }) * mib
+        assert l.budget.uncommitted_bytes == (if uma { 700 } else { 300 }) * mib
+        ga_device_ledger_reconcile_pending(mut l, std.u64.MAX, 200 * mib)
+        assert l.budget.available_bytes == (if uma { 2048 } else { 1200 }) * mib
+        ga_device_ledger_reconcile_pending(mut l, 400 * mib, 200 * mib)
+        assert l.budget.uncommitted_bytes == 100 * mib
+        assert ga_device_budget_check_invariants(l.budget)
+    }
+}
+
+test "gpu_arena_budget device ledger uma external pressure and replacement peak" {
+    let ledger = ga_device_ledger_new(2 << 30, 1800 << 20, 256 << 20, true, .Contiguous)
+    assert ledger.uma
+    ga_device_ledger_set_category(mut ledger, .ResidentDense, 400 << 20)
+    ga_device_ledger_set_category(mut ledger, .KvCache, 100 << 20)
+    ga_device_ledger_set_category(mut ledger, .SavedState, 44 << 20)
+    ga_device_ledger_set_category(mut ledger, .PrefillScratch, 100 << 20)
+    ga_device_ledger_commit_expert_cache(mut ledger, 500 << 20, 16 << 20, 0, .Contiguous)
+    ga_device_ledger_record_host_memory(mut ledger, 128 << 20, 256 << 20)
+    assert ga_device_ledger_allocated_bytes(ledger) == 1160 << 20
+    assert ledger.host_pinned_bytes == 128 << 20
+    assert ledger.host_mapped_bytes == 256 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    // No external pressure: free_now matches free_at_open - allocated_bytes = 640 MiB (no double counting).
+    ga_device_ledger_reconcile(mut ledger, 640 << 20)
+    assert ledger.external_pressure_bytes == 0
+    assert ledger.budget.uncommitted_bytes == 384 << 20
+    // External process takes 200 MiB (free_now drops to 440 MiB): uncommitted drops by 200 MiB.
+    ga_device_ledger_reconcile(mut ledger, 440 << 20)
+    assert ledger.external_pressure_bytes == 200 << 20
+    assert ledger.budget.uncommitted_bytes == 184 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    // KV replacement peak: 256 MiB fails strict check (shortfall 72 MiB) but fits with half-margin cushion (128 MiB).
+    assert ga_device_ledger_check_replacement_peak(mut ledger, 256 << 20, false) == .Some(72 << 20)
+    assert ga_device_ledger_check_replacement_peak(mut ledger, 256 << 20, true) == .None
+    assert ledger.pending_peak_bytes == 256 << 20
+    ga_device_ledger_clear_pending_peak(mut ledger)
+    assert ledger.pending_peak_bytes == 0
+    // The oracle's detail_summary contains() assertions, as parts.
+    let summary = ga_device_ledger_detail_summary_parts(ledger)
+    assert summary.uma
+    assert summary.external_pressure_mib == 200
+    assert summary.host_pinned_mib == 128
+    assert summary.expert_evicted_mib == 0
+    assert summary.expert_restored_mib == 0
+    assert summary.uncommitted_mib == 184
+}
+
+test "gpu_arena_budget replacement peak respects half margin below full reserve" {
+    let ledger = ga_device_ledger_new(1024 << 20, 1024 << 20, 128 << 20, false, .Contiguous)
+    ga_device_ledger_reconcile(mut ledger, 80 << 20)
+    assert ga_device_ledger_check_replacement_peak(mut ledger, 32 << 20, true) == .Some(16 << 20)
+    assert ledger.pending_peak_bytes == 0
+    ga_device_ledger_reconcile(mut ledger, 48 << 20)
+    assert ga_device_ledger_check_replacement_peak(mut ledger, 32 << 20, true) == .Some(48 << 20)
+    assert ledger.pending_peak_bytes == 0
+}
+
+test "gpu_arena_budget device ledger expert eviction and restoration after kv and prefill release" {
+    let ledger = ga_device_ledger_new(2 << 30, 2 << 30, 256 << 20, false, .Segmented)
+    ga_device_ledger_set_category(mut ledger, .ResidentDense, 512 << 20)
+    ga_device_ledger_set_category(mut ledger, .KvCache, 128 << 20)
+    ga_device_ledger_set_category(mut ledger, .SavedState, 64 << 20)
+    ga_device_ledger_set_category(mut ledger, .PrefillScratch, 128 << 20)
+    ga_device_ledger_set_category(mut ledger, .AfterPools, 16 << 20)
+    ga_device_ledger_commit_expert_cache(mut ledger, 800 << 20, 16 << 20, 32 << 20, .Segmented)
+    assert ga_device_ledger_allocated_bytes(ledger) == 1696 << 20
+    assert ledger.budget.uncommitted_bytes == 96 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    // 1. KV grows by +192 MiB (replacement peak = 320 MiB while old+new live).
+    let shortfall = match ga_device_ledger_check_replacement_peak(mut ledger, 320 << 20, false) { .Some(v) => v, .None => 0 }
+    assert shortfall == 224 << 20
+    // Evict 224 MiB of experts (slack drops to 16 MiB as segments retire).
+    ga_device_ledger_commit_expert_cache(mut ledger, 576 << 20, 16 << 20, 16 << 20, .Segmented)
+    assert ga_device_budget_check_invariants(ledger.budget)
+    assert ga_device_ledger_check_replacement_peak(mut ledger, 320 << 20, false) == .None
+    // Commit new KV (320 MiB) and clear pending peak.
+    ga_device_ledger_set_category(mut ledger, .KvCache, 320 << 20)
+    ga_device_ledger_clear_pending_peak(mut ledger)
+    assert ledger.budget.kv_cache_bytes == 320 << 20
+    assert ledger.budget.expert_cache_bytes == 576 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    // 2. Prefill scratch expands by +128 MiB -> evict 128 MiB more experts.
+    ga_device_ledger_commit_expert_cache(mut ledger, 448 << 20, 16 << 20, 0, .Segmented)
+    ga_device_ledger_set_category(mut ledger, .PrefillScratch, 256 << 20)
+    assert ga_device_budget_check_invariants(ledger.budget)
+    let free_pressure = (2 << 30) - ga_device_ledger_allocated_bytes(ledger)
+    ga_device_ledger_reconcile(mut ledger, free_pressure)
+    assert ledger.external_pressure_bytes == 0
+    // 3. Release KV back to 128 MiB and prefill scratch back to 128 MiB.
+    ga_device_ledger_set_category(mut ledger, .KvCache, 128 << 20)
+    ga_device_ledger_set_category(mut ledger, .PrefillScratch, 128 << 20)
+    let free_after_release = (2 << 30) - ga_device_ledger_allocated_bytes(ledger)
+    ga_device_ledger_reconcile(mut ledger, free_after_release)
+    assert ledger.external_pressure_bytes == 0
+    // Restore experts up to target_expert_bytes, clamped to load-time capacity (full = 800 MiB).
+    let target = ga_device_budget_target_expert_bytes(ledger.budget.expert_cache_bytes, ledger.budget.expert_metadata_bytes, 32 << 20, free_after_release, ledger.budget.reserve_bytes)
+    assert target == 880 << 20
+    let restored = if target < 800 << 20 { target } else { 800 << 20 }
+    ga_device_ledger_commit_expert_cache(mut ledger, restored, 16 << 20, 32 << 20, .Segmented)
+    assert ga_device_ledger_allocated_bytes(ledger) == 1696 << 20
+    assert ledger.budget.uncommitted_bytes == 96 << 20
+    assert ledger.expert_evicted_bytes == 352 << 20
+    assert ledger.expert_restored_bytes == 352 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    let summary = ga_device_ledger_detail_summary_parts(ledger)
+    assert summary.expert_evicted_mib == 352
+    assert summary.expert_restored_mib == 352
+}
+
+test "gpu_arena_budget device ledger preserves owned categories under coarse driver reports" {
+    let total: u64 = 8 << 30
+    let free_at_open: u64 = 7 << 30
+    let ledger = ga_device_ledger_new(total, free_at_open, 512 << 20, true, .Contiguous)
+    ga_device_ledger_set_category(mut ledger, .ResidentDense, 300 << 20)
+    ga_device_ledger_set_category(mut ledger, .KvCache, 112 << 20)
+    ga_device_ledger_set_category(mut ledger, .PrefillScratch, 332 << 20)
+    assert ga_device_ledger_allocated_bytes(ledger) == 744 << 20
+    // Coarse driver report claims only 200 MiB disappeared (less than kv + scratch).
+    let coarse_free_now = free_at_open - (200 << 20)
+    ga_device_ledger_reconcile(mut ledger, coarse_free_now)
+    assert ledger.budget.resident_dense_bytes == 300 << 20
+    assert ledger.budget.kv_cache_bytes == 112 << 20
+    assert ledger.budget.prefill_scratch_bytes == 332 << 20
+    assert ledger.external_pressure_bytes == 0
+    assert ga_device_ledger_allocated_bytes(ledger) == 744 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    // Plan expert budget with the same coarse report.
+    let (planned, clamped) = ga_device_ledger_plan_expert_budget(mut ledger, coarse_free_now, 0, 0, 0, .Contiguous, .None)
+    assert !clamped
+    assert planned > 305 << 20
+    assert ledger.budget.resident_dense_bytes == 300 << 20
+    assert ledger.budget.expert_cache_bytes == 0
+    ga_device_ledger_commit_expert_cache(mut ledger, 305 << 20, 0, 0, .Contiguous)
+    assert ledger.expert_evicted_bytes == 0
+    assert ledger.expert_restored_bytes == 0
+    assert ledger.budget.expert_cache_bytes == 305 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+    // A later drop in driver free memory below expected is charged as external pressure.
+    let pressured_free = free_at_open - ga_device_ledger_allocated_bytes(ledger) - (256 << 20)
+    ga_device_ledger_reconcile(mut ledger, pressured_free)
+    assert ledger.external_pressure_bytes == 256 << 20
+    assert ledger.budget.resident_dense_bytes == 300 << 20
+    assert ledger.budget.expert_cache_bytes == 305 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+}
+
+test "gpu_arena_budget transactional reservation success and commit" {
+    let ledger = ga_device_ledger_new(2 << 30, 2 << 30, 256 << 20, false, .Segmented)
+    ga_device_ledger_set_category(mut ledger, .ResidentDense, 512 << 20)
+    ga_device_ledger_set_category(mut ledger, .KvCache, 128 << 20)
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 256 << 20, false) == .None
+    let active = match ledger.active_reservation { .Some(r) => r, .None => GaAllocationReservation { category: .Staging, reserved_bytes: 0, allocated_bytes: 0, allow_half_margin: false, state: .Retained } }
+    assert active.state == .Reserved
+    assert active.reserved_bytes == 256 << 20
+    assert active.allocated_bytes == 0
+    assert ledger.pending_peak_bytes == 256 << 20
+    assert ga_device_ledger_retained_bytes(ledger) == 0
+    let (err1, alloc1) = ga_device_ledger_record_reservation_alloc(mut ledger, 100 << 20)
+    assert err1 == .None && alloc1 == 100 << 20
+    let (err2, alloc2) = ga_device_ledger_record_reservation_alloc(mut ledger, 156 << 20)
+    assert err2 == .None && alloc2 == 256 << 20
+    let active2 = match ledger.active_reservation { .Some(r) => r, .None => GaAllocationReservation { category: .Staging, reserved_bytes: 0, allocated_bytes: 0, allow_half_margin: false, state: .Retained } }
+    assert active2.state == .Allocated
+    assert active2.allocated_bytes == 256 << 20
+    let committed_alloc = match ga_device_ledger_commit_reservation(mut ledger, 256 << 20) { .Some(r) => r.allocated_bytes, .None => 999999 }
+    assert committed_alloc == 256 << 20
+    assert ledger.active_reservation == .None
+    assert ledger.pending_peak_bytes == 0
+    assert ga_device_ledger_retained_bytes(ledger) == 0
+    assert ledger.budget.kv_cache_bytes == 256 << 20
+    assert ga_device_budget_check_invariants(ledger.budget)
+}
+
+test "gpu_arena_budget transactional reservation rejects conflicts and protects retained" {
+    let ledger = ga_device_ledger_new(2 << 30, 2 << 30, 256 << 20, false, .Contiguous)
+    ga_device_ledger_set_category(mut ledger, .KvCache, 128 << 20)
+    // Start a reservation; a second one must fail explicitly without overwriting.
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 200 << 20, false) == .None
+    let err = ga_device_ledger_begin_reservation(mut ledger, .Staging, 16 << 20, false)
+    let err_ok = match err { .Some(.ActiveReservation(r)) => r.reserved_bytes == 200 << 20 && r.state == .Reserved, _ => false }
+    assert err_ok
+    assert ledger.pending_peak_bytes == 200 << 20
+    // Partial allocation followed by failed sync retains the allocated bytes.
+    let (alloc_err, _) = ga_device_ledger_record_reservation_alloc(mut ledger, 96 << 20)
+    assert alloc_err == .None
+    let retained_state = match ga_device_ledger_retain_reservation(mut ledger) { .Some(r) => r.state, .None => GaReservationState.Reserved }
+    assert retained_state == .Retained
+    assert ga_device_ledger_retained_bytes(ledger) == 96 << 20
+    assert ledger.pending_peak_bytes == 96 << 20
+    assert ga_device_ledger_detail_summary_parts(ledger).retained_mib == 96
+    // Neither clear_pending_peak nor abort_reservation may erase retained buffers.
+    ga_device_ledger_clear_pending_peak(mut ledger)
+    assert ga_device_ledger_abort_reservation(mut ledger) == .None
+    assert ga_device_ledger_retained_bytes(ledger) == 96 << 20
+    assert ledger.pending_peak_bytes == 96 << 20
+    // Conflicting reservation and further allocs are rejected while Retained.
+    let begin_ok = match ga_device_ledger_begin_reservation(mut ledger, .KvCache, 16 << 20, true) { .Some(.ActiveReservation(r)) => r.state == .Retained && r.allocated_bytes == 96 << 20, _ => false }
+    assert begin_ok
+    let (rec_err, _) = ga_device_ledger_record_reservation_alloc(mut ledger, 16 << 20)
+    let rec_ok = match rec_err { .Some(.ActiveReservation(r)) => r.state == .Retained, _ => false }
+    assert rec_ok
+    // Explicit release after sync+drop clears retained state and allows retry.
+    let released_alloc = match ga_device_ledger_release_retained(mut ledger) { .Some(r) => r.allocated_bytes, .None => 999999 }
+    assert released_alloc == 96 << 20
+    assert ga_device_ledger_retained_bytes(ledger) == 0
+    assert ledger.pending_peak_bytes == 0
+    assert ledger.active_reservation == .None
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 256 << 20, false) == .None
+    let aborted_state = match ga_device_ledger_abort_reservation(mut ledger) { .Some(r) => r.state, .None => GaReservationState.Retained }
+    assert aborted_state == .Reserved
+    assert ledger.active_reservation == .None
+    assert ledger.pending_peak_bytes == 0
+}
+
+test "gpu_arena_budget transactional reservation partial alloc abort and strict margin deficit" {
+    let ledger = ga_device_ledger_new(1024 << 20, 1024 << 20, 128 << 20, false, .Contiguous)
+    // Exact deficit when allocated + floor already exceeds available_bytes.
+    ga_device_ledger_reconcile(mut ledger, 48 << 20)
+    // Half-margin floor = 64 MiB -> deficit 16 MiB + requested 32 MiB = 48 MiB shortfall.
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 32 << 20, true) == .Some(.InsufficientHeadroom { shortfall: 48 << 20 })
+    // Strict margin floor = 128 MiB -> deficit 80 MiB + requested 32 MiB = 112 MiB shortfall.
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 32 << 20, false) == .Some(.InsufficientHeadroom { shortfall: 112 << 20 })
+    assert ledger.active_reservation == .None
+    // When headroom is sufficient, partial alloc + clean abort leaves ledger ready for retry.
+    ga_device_ledger_reconcile(mut ledger, 512 << 20)
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 256 << 20, false) == .None
+    let (alloc_err, _) = ga_device_ledger_record_reservation_alloc(mut ledger, 64 << 20)
+    assert alloc_err == .None
+    let aborted = match ga_device_ledger_abort_reservation(mut ledger) { .Some(r) => r, .None => GaAllocationReservation { category: .Staging, reserved_bytes: 0, allocated_bytes: 0, allow_half_margin: false, state: .Retained } }
+    assert aborted.allocated_bytes == 64 << 20
+    assert aborted.state == .Allocated
+    assert ledger.active_reservation == .None
+    assert ledger.pending_peak_bytes == 0
+}
+
+test "gpu_arena_budget retained buffers reconcile without false external pressure and retry on sync recovery" {
+    let total: u64 = 2 << 30
+    let reserve: u64 = 256 << 20
+    let ledger = ga_device_ledger_new(total, total, reserve, false, .Segmented)
+    ga_device_ledger_set_category(mut ledger, .ResidentDense, 512 << 20)
+    ga_device_ledger_set_category(mut ledger, .KvCache, 128 << 20)
+    assert ga_device_ledger_allocated_bytes(ledger) == 640 << 20
+    assert ledger.budget.uncommitted_bytes == (2048 - 640 - 256) << 20
+    // Begin a 256 MiB replacement; driver free memory has not dropped yet.
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 256 << 20, false) == .None
+    ga_device_ledger_reconcile(mut ledger, total - (640 << 20))
+    assert ledger.external_pressure_bytes == 0
+    // Allocate 160 MiB of partial replacement buffers; driver free memory drops by 160 MiB.
+    let (alloc_err, _) = ga_device_ledger_record_reservation_alloc(mut ledger, 160 << 20)
+    assert alloc_err == .None
+    ga_device_ledger_reconcile(mut ledger, total - (800 << 20))
+    assert ledger.external_pressure_bytes == 0
+    assert ledger.budget.uncommitted_bytes == (2048 - 800 - 256) << 20
+    // Simulated failing sync() -> buffers stay retained and owned by caller.
+    // (The oracle's retained_bufs Vec<usize> is represented by its length.)
+    let retained_count: u64 = 1
+    let sync_ok: bool = false
+    if sync_ok {
+        retained_count = 0
+        let _ = ga_device_ledger_abort_reservation(mut ledger)
+    } else {
+        let _ = ga_device_ledger_retain_reservation(mut ledger)
+    }
+    assert retained_count == 1
+    assert ga_device_ledger_retained_bytes(ledger) == 160 << 20
+    assert ledger.pending_peak_bytes == 160 << 20
+    // Reconciliation while Retained must NOT charge retained buffers as external pressure.
+    ga_device_ledger_reconcile(mut ledger, total - (800 << 20))
+    assert ledger.external_pressure_bytes == 0
+    assert ledger.budget.available_bytes == total
+    assert ledger.budget.uncommitted_bytes == (2048 - 800 - 256) << 20
+    // Real external pressure (50 MiB) on top of retained buffers is still detected accurately.
+    ga_device_ledger_reconcile(mut ledger, total - (850 << 20))
+    assert ledger.external_pressure_bytes == 50 << 20
+    // A second attempt whose sync_freed() fails MUST keep buffers retained and accounted for.
+    let retry_sync_ok: bool = true
+    let retry_sync_freed_ok: bool = false
+    if retry_sync_ok && retry_sync_freed_ok {
+        retained_count = 0
+        let _ = ga_device_ledger_release_retained(mut ledger)
+    }
+    assert ga_device_ledger_retained_bytes(ledger) == 160 << 20
+    let begin_ok = match ga_device_ledger_begin_reservation(mut ledger, .KvCache, 64 << 20, false) { .Some(.ActiveReservation(r)) => r.state == .Retained, _ => false }
+    assert begin_ok
+    // Recovery: sync() and sync_freed() both succeed -> buffers freed and released.
+    let retry_sync_freed_ok2: bool = true
+    if retry_sync_ok && retry_sync_freed_ok2 {
+        retained_count = 0
+        let _ = ga_device_ledger_release_retained(mut ledger)
+    }
+    assert retained_count == 0
+    assert ga_device_ledger_retained_bytes(ledger) == 0
+    assert ledger.pending_peak_bytes == 0
+    ga_device_ledger_reconcile(mut ledger, total - (690 << 20))
+    assert ledger.external_pressure_bytes == 50 << 20
+    assert ledger.budget.uncommitted_bytes == (2048 - 690 - 256) << 20
+    // Subsequent replacement succeeds and commits cleanly without double-counting.
+    assert ga_device_ledger_begin_reservation(mut ledger, .KvCache, 256 << 20, false) == .None
+    let (alloc_err2, _) = ga_device_ledger_record_reservation_alloc(mut ledger, 256 << 20)
+    assert alloc_err2 == .None
+    let _ = ga_device_ledger_commit_reservation(mut ledger, 256 << 20)
+    ga_device_ledger_reconcile(mut ledger, total - (640 - 128 + 256 + 50 << 20))
+    assert ledger.external_pressure_bytes == 50 << 20
+    assert ledger.budget.kv_cache_bytes == 256 << 20
+    assert ga_device_ledger_retained_bytes(ledger) == 0
+}
+
+test "gpu_arena_budget device ledger update host memory composes with other subsystems" {
+    let ledger = ga_device_ledger_new(8 << 30, 8 << 30, 512 << 20, false, .Contiguous)
+    // Dense streaming (#472) registers pinned + mapped host memory first.
+    ga_device_ledger_update_host_memory(mut ledger, 0, 64 << 20, 0, 128 << 20)
+    assert ledger.host_pinned_bytes == 64 << 20
+    assert ledger.host_mapped_bytes == 128 << 20
+    // Host KV adds its mapped allocation without overwriting dense streaming.
+    ga_device_ledger_update_host_memory(mut ledger, 0, 0, 0, 512 << 20)
+    assert ledger.host_pinned_bytes == 64 << 20
+    assert ledger.host_mapped_bytes == 640 << 20
+    // Host KV resizes downward; dense streaming's pinned and mapped bytes remain intact.
+    ga_device_ledger_update_host_memory(mut ledger, 0, 0, 512 << 20, 256 << 20)
+    assert ledger.host_pinned_bytes == 64 << 20
+    assert ledger.host_mapped_bytes == 384 << 20
+    // Dense streaming updates its pinned/mapped share; host KV's 256 MiB remains intact.
+    ga_device_ledger_update_host_memory(mut ledger, 64 << 20, 32 << 20, 128 << 20, 0)
+    assert ledger.host_pinned_bytes == 32 << 20
+    assert ledger.host_mapped_bytes == 256 << 20
+    // Releasing dense streaming leaves only host KV.
+    ga_device_ledger_update_host_memory(mut ledger, 32 << 20, 0, 0, 0)
+    assert ledger.host_pinned_bytes == 0
+    assert ledger.host_mapped_bytes == 256 << 20
+    assert ga_device_ledger_allocated_bytes(ledger) == 0
+}
+
+test "gpu_arena_budget wddm slack and room from usage" {
+    assert ga_wddm_slack_bytes(.Some(32), false) == 32 << 20
+    assert ga_wddm_slack_bytes(.Some(32), true) == 32 << 20
+    assert ga_wddm_slack_bytes(.None, true) == 64 << 20
+    assert ga_wddm_slack_bytes(.None, false) == 0
+    // room = free0 - ((used_now - opened_used) + reserve), saturating.
+    assert ga_room_from_usage(1000, 100, 300, 50) == 750
+    assert ga_room_from_usage(100, 0, 300, 50) == 0
+    assert ga_room_from_usage(1000, 500, 300, 50) == 950
+}

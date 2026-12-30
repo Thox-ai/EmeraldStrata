@@ -1,0 +1,977 @@
+// EmeraldStrata — emerald/src/backend.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/backend.rs
+// (1,482 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 8): the module's PURE LOGIC is ported completely —
+// the attention/GEMM constants, att_gqa_min (the STRATA_ATT_GQA_MIN env
+// value arriving as a parameter), check_devices' kind/device-list
+// validation as a pure predicate, device_order over u64 identifiers,
+// mrope_segments (the M-RoPE run computation) plus the segment address
+// arithmetic of rope_mrope_segments, f16_to_f32 (via quant.emerald's
+// dequant_row, the oracle's own conversion path), upload_type, Buf's
+// value shape and view bounds arithmetic, GpuTensor's geometry,
+// AsyncCopyCapability and its predicates, check_margin (the shared
+// --vram-margin rule, with the StrictMargin guard depth and the
+// MARGIN_FLOOR switch arriving as parameters), HostSignal as data, and
+// FREE_SETTLE as data. The Backend / Portions / PrefillRead /
+// SharedHost / DeviceTimer trait surfaces are represented as DATA
+// (BackendCaps / PortionsShape below): Blood has no dyn traits here,
+// so the capability defaults the oracle's trait provides are carried
+// as plain fields with the oracle's default values.
+//
+// NOT PORTED (declared, never faked):
+// - open / open_all and check_devices' real device probing: opening a
+//   cuda / vulkan / hip device is driver work. Only check_devices'
+//   validation rule (the part its oracle test exercises) is ported.
+// - Every Backend trait method: device allocation and ownership
+//   (alloc / alloc_host / portions / host_buf / host_mailbox /
+//   alloc_shared_host), transfers (htod / dtoh / dtod / memset and
+//   the side/copy-queue variants), kernel launches (gemm, gemv,
+//   attention, RoPE kernels, MoE, DeltaNet, Inkling, NemoChonk, and
+//   every other op), graphs, timers, pin/register host memory, and
+//   the upload / upload_raw bodies that call them. upload_type (the
+//   type decision upload makes) IS ported; the copies are not.
+// - Portions' device memory ops (bind_while / bind_to / unbind_from):
+//   only the range's shape and bind_to's portion rounding are here.
+// - DeviceTimer (stop / elapsed) and PrefillRead::rows / SharedHost:
+//   device/host memory access; no data shape beyond PortionsShape and
+//   BackendCaps is claimed for them.
+// - The globals: SIDE_BYTES (an AtomicU64 counter of side-queue
+//   bytes), MARGIN_FLOOR (an AtomicBool) and STRICT_MARGIN (a
+//   thread-local Cell) are process state. They arrive as parameters
+//   (strict_depth / margin_floor on check_margin); no global is
+//   materialised. StrictMargin, the RAII guard over STRICT_MARGIN,
+//   is likewise NOT PORTED as an object: strict_margin_enter /
+//   strict_margin_exit are its increment/decrement as pure functions
+//   over the depth value the caller threads through.
+// - check_margin's one-time warning: the oracle prints it once per
+//   process (std::sync::Once). The port RETURNS the warning text on
+//   every dip into the half margin; the once-only dedup is the
+//   caller's, declared here.
+// - rope_mrope_segments' device dispatch (its per-segment
+//   rope_interleaved calls on a live Backend): NOT PORTED. Its
+//   segment math is mrope_segments (ported) and its per-segment
+//   address arithmetic is mrope_seg_x_addr / mrope_seg_pos_addr
+//   (ported).
+// - The Plain unsafe trait (f32 / i32 / u32 / u16 / u8 / u64 in the
+//   oracle): a marker for raw-byte device copies, which are NOT
+//   PORTED with the transfers above; no Blood equivalent is claimed.
+// - SignalWaiter (an Arc<dyn Fn> closure type): no data shape.
+//
+// Representational adaptations (declared, not silent):
+//   - usize becomes u64 throughout, as in every port in this package;
+//     i32 stays i32 (ATT_GQA_MIN, the gemm act flags, M-RoPE
+//     positions).
+//   - anyhow::Result becomes `fails { BackendError }` with the
+//     oracle's exact error strings in BackendError.Msg, following
+//     the quant.emerald / config.emerald error pattern.
+//   - Buf's owner (an Arc<dyn Any> in the oracle) is a u64 owner TAG:
+//     clones and views carry the same tag, and tag equality stands
+//     in for the oracle's Arc::ptr_eq ownership check (declared in
+//     place of owner_key's pointer value, and of Buf::owner's
+//     downcast, which has no equivalent and is not ported).
+//   - device_order is generic over PartialEq in the oracle; Blood
+//     has no generics here, so it is ported over u64 identifiers
+//     (the oracle test's char identifiers map to distinct u64 ids,
+//     cases preserved exactly).
+//   - mrope_segments takes the oracle's &[[i32; 4]] as a [[i32; 4]]
+//     slice and returns MropeSeg structs in place of the oracle's
+//     (usize, usize, [bool; 4]) tuples (same three values per run).
+//   - f16_to_f32's rayon chunking (chunks of 65,536 values) is
+//     parallelism only: the oracle's own test asserts the chunked
+//     result equals one dequant_row pass, so the port is the one
+//     pass. F16_CHUNK keeps the chunk size as data.
+//   - check_margin takes strict_depth and margin_floor as
+//     parameters (see NOT PORTED). margin_floor = false encodes the
+//     callers' pattern for the switch being off (gpu_model.rs: the
+//     effective margin is 0 where the floor does not apply); with
+//     margin_floor = true the arithmetic is the oracle's exactly,
+//     and every oracle test value is exercised in that mode.
+//   - AsyncCopyCapability's #[default] variant (Unsupported) is
+//     async_copy_default(): Blood enums carry no default marker.
+//   - HostSignal's timeline (an Arc<()> minting token) is a u64 tag
+//     like Buf's owner; its NonZeroU64 value is a u64 whose zero
+//     case host_signal_new refuses (.None), keeping the invariant.
+//   - FREE_SETTLE (a std::time::Duration of 500 ms) is data:
+//     FREE_SETTLE_MS.
+
+namespace emeraldstrata
+
+pub enum BackendError {
+    Msg { msg: str },
+}
+
+// ---------------------------------------------------------------------------
+// Constants (the oracle's module constants).
+// ---------------------------------------------------------------------------
+
+// Blocks per head in decode attention (positions split across them).
+// Scratch sizes depend on it.
+pub const ATT_SPLITS: u64 = 32
+
+// Splits of the one-head-per-block decode attention used below
+// ATT_GQA_MIN positions.
+pub const ATT_SPLITS_1: u64 = 16
+
+// Positions from which decode attention shares K/V loads across a
+// GQA group (break-even measured near 2K).
+pub const ATT_GQA_MIN: i32 = 2048
+
+// Positions per GEMM tile. Prefill cuts its tile lists at this size.
+pub const GEMM_BM: u64 = 128
+
+// High bit of `stride` in `moe_gemv` / `moe_down_combine`: when set,
+// `w` is a device pointer to a u64 per-slot base-address table
+// (`slot_addrs_dev`) and the lower 63 bits of `stride` are the byte
+// offset of the matrix within each expert's allocation. A zero entry
+// in `slot_addrs_dev` is skipped safely. (expert_cache.emerald takes
+// this value as its `indirect_stride_flag` parameter; this is the
+// definition it names.)
+pub const INDIRECT_STRIDE_FLAG: u64 = 9223372036854775808
+
+// `gemm` `act` flag: x is unchanged since the previous gemm call,
+// which read the same x, so its int8 copy is reused.
+pub const SAME_X: i32 = 4
+
+// `gemm_dense` `act` flag: the call is a step of a batch of requests
+// (`step_batch`), so the backend may take a kernel that sums the
+// products in another order than the prefill GEMM. Paths of a single
+// request leave it clear: their bits do not change.
+pub const BATCHED: i32 = 8
+
+// Cache a MoE layer's gate/up input separately from the staged down
+// projections on CUDA.
+pub const MOE_GATE_X: i32 = 16
+
+// How long to wait for the kernel driver to count freed VRAM as free
+// (amdgpu took 40 to 46 ms after the free on an RX 9070 XT). Memory
+// asked for before that can land in system memory without an error.
+// The oracle's FREE_SETTLE Duration (500 ms), as data.
+pub const FREE_SETTLE_MS: u64 = 500
+
+// The value-chunk size of the oracle's parallel f16_to_f32 (2^16
+// values per rayon chunk; parallelism only, see the header).
+pub const F16_CHUNK: u64 = 65536
+
+// ATT_GQA_MIN, or the STRATA_ATT_GQA_MIN value when it parses as an
+// i32 >= 0 (a test knob for drivers that get one of the two kernels
+// wrong). The env read and the OnceLock caching are NOT PORTED (see
+// the header): the raw env value arrives as `env_value`.
+pub fn att_gqa_min(env_value: Option<str>) -> i32 {
+    match env_value {
+        .Some(s) => match parse_i32_str(s) {
+            .Some(v) => if v >= 0 { v } else { ATT_GQA_MIN },
+            .None => ATT_GQA_MIN,
+        },
+        .None => ATT_GQA_MIN,
+    }
+}
+
+// Rust's str::parse::<i32>: an optional sign, then ASCII digits only
+// (no whitespace), within i32's range; absent otherwise.
+priv fn parse_i32_str(s: str) -> Option<i32> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return .None }
+    let neg = b[0] == 45
+    let start: u64 = if b[0] == 43 || b[0] == 45 { 1 } else { 0 }
+    if start == b.len() { return .None }
+    let acc: i64 = 0
+    for j in start..b.len() {
+        if b[j] < 48 || b[j] > 57 { return .None }
+        acc = acc * 10 + (b[j] - 48).to_i64()
+        if acc > 2147483648 { return .None }
+    }
+    let v = if neg { -acc } else { acc }
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v.to_i32())
+}
+
+// ---------------------------------------------------------------------------
+// Buf: `len` bytes of device memory at device address `addr`. The
+// allocation itself (and its drop) is Backend work, NOT PORTED; the
+// value shape and the view arithmetic are ported. `owner` is the
+// allocation's tag (see the header): clones and views share it.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Buf {
+    pub addr: u64,
+    pub len: u64,
+    pub is_view: bool,
+    pub owner: u64,
+}
+
+pub fn buf_new(addr: u64, len: u64, owner: u64) -> Buf {
+    Buf { addr: addr, len: len, is_view: false, owner: owner }
+}
+
+// Share the original allocation directly, even for a view of another
+// view (the oracle's Buf::view): the sub-range at `offset` of `len`
+// bytes, with the oracle's bounds check and checked address addition,
+// and its exact error strings.
+pub fn buf_view(b: Buf, offset: u64, len: u64) -> Buf fails { BackendError } {
+    if offset > b.len {
+        fail .Msg { msg: "device buffer view out of bounds" }
+    }
+    if len > b.len - offset {
+        fail .Msg { msg: "device buffer view out of bounds" }
+    }
+    if offset > std.u64.MAX - b.addr {
+        fail .Msg { msg: "device address overflow" }
+    }
+    Buf { addr: b.addr + offset, len: len, is_view: true, owner: b.owner }
+}
+
+// Unique identifier for the underlying allocation owner, shared
+// across clones and views (the oracle's owner_key; the tag stands in
+// for its Arc pointer, see the header).
+pub fn buf_owner_key(b: Buf) -> u64 {
+    b.owner
+}
+
+// Whether this buffer is a non-owning sub-range alias created by
+// buf_view (the oracle's Buf::is_view).
+pub fn buf_is_view(b: Buf) -> bool {
+    b.is_view
+}
+
+// ---------------------------------------------------------------------------
+// GpuTensor: a tensor stored in a Buf on a device. The buffer's
+// lifetime on the device is Backend work; the geometry is ported.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct GpuTensor {
+    pub ty: GgmlType,
+    pub rows: u64,
+    pub cols: u64,
+    pub ptr: u64,
+    pub scale: f32,
+    pub buf: Buf,
+}
+
+// `rows` x `cols` of `ty` stored in `buf` from its start (the
+// oracle's GpuTensor::new).
+pub fn gpu_tensor_new(ty: GgmlType, rows: u64, cols: u64, buf: Buf) -> GpuTensor {
+    GpuTensor { ty: ty, rows: rows, cols: cols, ptr: buf.addr, scale: 1.0, buf: buf }
+}
+
+pub fn gpu_tensor_with_scale(t: GpuTensor, scale: f32) -> GpuTensor {
+    let out = t
+    out.scale = scale
+    out
+}
+
+// The buffer that holds the tensor (the oracle's GpuTensor::buf).
+pub fn gpu_tensor_buf(t: GpuTensor) -> Buf {
+    t.buf
+}
+
+// The tensor's byte size: row_bytes(cols) * rows, with quant's
+// ggml_row_bytes (the oracle's GpuTensor::bytes).
+pub fn gpu_tensor_bytes(t: GpuTensor) -> u64 {
+    ggml_row_bytes(t.ty, t.cols) * t.rows
+}
+
+// ---------------------------------------------------------------------------
+// Device selection: the validation behind open / open_all. Opening
+// devices is NOT PORTED (see the header).
+// ---------------------------------------------------------------------------
+
+// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`;
+// with no kind, CUDA if it loads, else Vulkan. Refuses a `--device`
+// list with several indices on the HIP backend: hip::Gpu opens one
+// device per process (hipSetDevice is per-thread, so every thread
+// that calls into a Gpu reselects its card), so a split over two
+// cards would run both layers on the first one. This is the pure
+// validation half of the oracle's check_devices, with its exact
+// error string; `kind` is the oracle's Option<&str> and `devices`
+// its &[usize] (u64 here).
+pub fn check_devices(kind: Option<str>, devices: [u64]) -> () fails { BackendError } {
+    let hip = match kind {
+        .Some(k) => k == "hip",
+        .None => false,
+    }
+    if hip && devices.len() > 1 {
+        fail .Msg { msg: "the hip backend runs one device: --device ${join_devices(devices)} needs cuda or vulkan" }
+    }
+}
+
+// The oracle's device-list formatting for the check_devices error:
+// each index in decimal, joined with ",".
+priv fn join_devices(devices: [u64]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for d in devices { parts.push("${d}") }
+    std.text.join(parts, ",")
+}
+
+// Which usable Vulkan device each GPU index opens, so that an index
+// is the same card on both backends. `cuda` is the identifier of
+// every CUDA device in CUDA's order (.None: the driver gives none),
+// `vk` the one of every usable Vulkan device in the order Vulkan
+// alone would count them. Index i is the position in `vk` of CUDA
+// device i's identifier, .None when no usable Vulkan device has it.
+// A CUDA device without identifier takes the next Vulkan device that
+// no CUDA device names, and the rest of those follow the CUDA
+// devices: with no CUDA device, or none that Vulkan knows, the
+// order is `vk`'s own. (The oracle's device_order, generic over
+// PartialEq there; over u64 identifiers here, see the header.)
+pub fn device_order(cuda: [Option<u64>], vk: [u64]) -> Vec<Option<u64>> {
+    // rest: the vk indices no CUDA identifier names, in vk order.
+    let rest: Vec<u64> = Vec.new()
+    for i in 0..vk.len() {
+        let named = false
+        for c in cuda {
+            if c is .Some(id) {
+                if id == vk[i] { named = true }
+            }
+        }
+        if !named { rest.push(i) }
+    }
+    let rest_pos: u64 = 0
+    let order: Vec<Option<u64>> = Vec.new()
+    for c in cuda {
+        match c {
+            .Some(id) => {
+                let found: Option<u64> = .None
+                for i in 0..vk.len() {
+                    if vk[i] == id { found = .Some(i); break }
+                }
+                order.push(found)
+            },
+            .None => {
+                if rest_pos < rest.len() {
+                    order.push(.Some(rest[rest_pos]))
+                    rest_pos = rest_pos + 1
+                } else {
+                    order.push(.None)
+                }
+            },
+        }
+    }
+    while rest_pos < rest.len() {
+        order.push(.Some(rest[rest_pos]))
+        rest_pos = rest_pos + 1
+    }
+    order
+}
+
+// ---------------------------------------------------------------------------
+// M-RoPE segments.
+// ---------------------------------------------------------------------------
+
+// One run of M-RoPE positions (the oracle's (usize, usize, [bool; 4])
+// segment tuple, as a struct): the first token of the run, its token
+// count, and per section whether the section moves by one a token.
+@derive(Copy, Eq, Show)
+pub struct MropeSeg {
+    pub first: u64,
+    pub len: u64,
+    pub inc: [bool; 4],
+}
+
+// Runs of `pos` (M-RoPE positions, one a token) in which each section
+// stays or moves by one a token: (first token, tokens, whether
+// section s moves). One row of an image grid is one run. (The
+// oracle's mrope_segments, complete.)
+pub fn mrope_segments(pos: [[i32; 4]]) -> Vec<MropeSeg> {
+    let segs: Vec<MropeSeg> = Vec.new()
+    let n = pos.len()
+    let a: u64 = 0
+    while a < n {
+        let inc: [bool; 4] = [false, false, false, false]
+        for s in 0..4 {
+            inc[s] = a + 1 < n && pos[a + 1][s] - pos[a][s] == 1
+        }
+        let len: u64 = 1
+        while a + len < n && mrope_fits(pos, a, len, inc) {
+            len = len + 1
+        }
+        segs.push(MropeSeg { first: a, len: len, inc: inc })
+        a = a + len
+    }
+    segs
+}
+
+// Whether token a + r continues the run starting at a: every section
+// is at its start value plus r when it moves, plus 0 when it stays
+// (the oracle's `fits` closure).
+priv fn mrope_fits(pos: [[i32; 4]], a: u64, r: u64, inc: [bool; 4]) -> bool {
+    for s in 0..4 {
+        let want = pos[a][s] + if inc[s] { r.to_i32() } else { 0 }
+        if pos[a + r][s] != want { return false }
+    }
+    true
+}
+
+// The device address of segment k's tokens in rope_mrope_segments:
+// x + 4 * first * per * stride (the dispatch itself is NOT PORTED,
+// see the header; this is its address arithmetic).
+pub fn mrope_seg_x_addr(x: u64, seg_first: u64, per: u64, stride: u64) -> u64 {
+    x + 4 * seg_first * per * stride
+}
+
+// The device address of segment k's positions in
+// rope_mrope_segments: pos + 32 * k (four [position, 0] pairs of
+// f32-sized slots per segment in the oracle's layout math).
+pub fn mrope_seg_pos_addr(pos_addr: u64, k: u64) -> u64 {
+    pos_addr + 32 * k
+}
+
+// ---------------------------------------------------------------------------
+// F16 upload conversion.
+// ---------------------------------------------------------------------------
+
+// One f16 bit pattern as f32 (Blood's std.f16, the same conversion
+// quant.emerald's f16 reader performs).
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+// `n` F16 values of `data` as f32 (the oracle's f16_to_f32): the
+// oracle converts chunk by chunk on every core with dequant_row over
+// each chunk; the chunks are independent, so the result is the same
+// as one dequant_row over all of `data` (its own test asserts this),
+// and the port is that one pass through quant.emerald's dequant_row.
+pub fn f16_to_f32(data: [u8], n: u64) -> Vec<f32> {
+    dequant_row(.F16, data, n)
+}
+
+// The weight type Backend::upload stores a tensor of type `ty` as:
+// F16 as F32 (no F16 kernels; F32 holds every F16 value exactly).
+// Expert tensors are copied raw by GpuModel::load_part, not through
+// upload. (The oracle's upload_type, complete; upload itself is NOT
+// PORTED, see the header.)
+pub fn upload_type(ty: GgmlType) -> GgmlType {
+    if ty == .F16 { .F32 } else { ty }
+}
+
+// ---------------------------------------------------------------------------
+// AsyncCopyCapability: explicit asynchronous H2D transfer capability
+// for dense weight streaming (`--weight-stream async`).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum AsyncCopyCapability {
+    // Backend does not provide GPU-ordered asynchronous weight
+    // streaming (rejected when `async` is requested).
+    Unsupported,
+    // Backend submits non-blocking GPU-ordered copies without
+    // per-layer CPU sync, but shares one hardware queue with compute
+    // (e.g. Vulkan devices without a dedicated transfer-only queue
+    // family).
+    SingleQueueGpuAsync,
+    // Backend provides an independent asynchronous copy queue/stream
+    // with GPU-side event/semaphore ordering (copy_beside /
+    // copy_independent / copy_join / copy_waits / main_mark).
+    DedicatedCopyQueue,
+}
+
+// The oracle's #[default] variant.
+pub fn async_copy_default() -> AsyncCopyCapability {
+    .Unsupported
+}
+
+pub fn async_copy_as_str(cap: AsyncCopyCapability) -> str {
+    match cap {
+        .Unsupported => "unsupported",
+        .SingleQueueGpuAsync => "single_queue_gpu_async",
+        .DedicatedCopyQueue => "dedicated_copy_queue",
+    }
+}
+
+pub fn async_copy_is_supported(cap: AsyncCopyCapability) -> bool {
+    cap != .Unsupported
+}
+
+pub fn async_copy_has_copy_queue_overlap(cap: AsyncCopyCapability) -> bool {
+    cap == .DedicatedCopyQueue
+}
+
+// ---------------------------------------------------------------------------
+// The --vram-margin floor check the backends share.
+// ---------------------------------------------------------------------------
+
+// strict_margin_enter / strict_margin_exit: the oracle's
+// StrictMargin RAII guard as pure functions over the guard depth
+// (the oracle's thread-local STRICT_MARGIN count): entering adds
+// one, the guard's drop removes one, and strict mode holds while
+// the depth is above 0 — nested guards keep strict mode until the
+// outer one drops. The guard object itself is NOT PORTED (see the
+// header); the caller threads the depth value.
+pub fn strict_margin_enter(depth: u64) -> u64 {
+    depth + 1
+}
+
+pub fn strict_margin_exit(depth: u64) -> u64 {
+    if depth > 0 { depth - 1 } else { 0 }
+}
+
+// The warning a dip into the half margin carries (the oracle's
+// say! line, returned as data; its once-per-process dedup is NOT
+// PORTED, see the header).
+priv fn margin_warning(bytes: u64, free: u64, margin: u64) -> str {
+    "VRAM: a ${bytes >> 20} MiB buffer uses part of the ${margin >> 20} MiB --vram-margin (${free >> 20} MiB free)"
+}
+
+// The --vram-margin floor check the backends share. The placement
+// aims to keep the whole margin free (enforced via the strict
+// guard); a buffer the engine makes later (scratch, K/V growth) may
+// take up to half of it, with one warning, so a few MiB short of the
+// margin does not fail a request. Past half the margin the
+// allocation is refused as out of memory, with the oracle's exact
+// error string. Returns the dip warning when one is due (.None when
+// the full margin stays free, and on the margin_floor = false path).
+//
+// `strict_depth` is the StrictMargin guard depth (strict when > 0)
+// and `margin_floor` the MARGIN_FLOOR switch, both parameters (see
+// the header): with margin_floor = false the effective margin is 0,
+// the callers' pattern for the switch being off.
+pub fn check_margin(bytes: u64, free: u64, margin: u64, strict_depth: u64, margin_floor: bool) -> Option<str> fails { BackendError } {
+    let eff_margin = if margin_floor { margin } else { 0 }
+    if bytes + eff_margin <= free { return .None }
+    if strict_depth == 0 && bytes + eff_margin / 2 <= free {
+        return .Some(margin_warning(bytes, free, eff_margin))
+    }
+    fail .Msg { msg: "out of memory: ${bytes >> 20} MiB requested with ${free >> 20} MiB of VRAM free would cut into the ${eff_margin >> 20} MiB --vram-margin" }
+}
+
+// ---------------------------------------------------------------------------
+// HostSignal: proof of a submitted host-read dependency. Only the
+// issuing backend can mint it (minting is NOT PORTED); the shape is
+// data here. `timeline` is the issuing backend's tag (an Arc in the
+// oracle, a u64 tag here, as with Buf's owner); `value` is its
+// timeline value, never zero in the oracle (a NonZeroU64).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct HostSignal {
+    pub timeline: u64,
+    pub value: u64,
+}
+
+// A HostSignal with the oracle's nonzero invariant: .None for a zero
+// value, which the oracle's type cannot hold.
+pub fn host_signal_new(timeline: u64, value: u64) -> Option<HostSignal> {
+    if value == 0 { .None } else { .Some(HostSignal { timeline: timeline, value: value }) }
+}
+
+pub fn host_signal_value(s: HostSignal) -> u64 {
+    s.value
+}
+
+// ---------------------------------------------------------------------------
+// The trait capability surfaces as data. Blood has no dyn traits
+// here, so Backend / Portions / PrefillRead / SharedHost /
+// DeviceTimer are NOT PORTED as traits (see the header); what is
+// pure about them — the oracle trait methods' DEFAULT answers — is
+// carried in these values with the oracle's defaults.
+// ---------------------------------------------------------------------------
+
+// The Backend trait's default capability answers, as data: a backend
+// that overrides nothing in the oracle has exactly these. Methods
+// with no default (name, alloc, the kernel ops, mem_info, sync, and
+// the rest) are device work and NOT PORTED; they have no field here.
+@derive(Copy, Eq, Show)
+pub struct BackendCaps {
+    // The step in which memory is best bound under an address range
+    // (portions); 0 where there are none.
+    pub bind_granule: u64 = 0,
+    // Explicit asynchronous weight-streaming capability.
+    pub async_copy: AsyncCopyCapability = .Unsupported,
+    // Most tokens of one gemvn/verify forward.
+    pub verify_rows: u64 = 4,
+    // Positions from which qsa_select may run multi-block: the
+    // u64 maximum is the oracle's usize::MAX (never).
+    pub qsa_par_min: u64 = 18446744073709551615,
+    // Stride (in tokens) between saved DeltaNet checkpoints.
+    pub delta_snap_stride: u64 = 1,
+    // Device-local bytes the driver's budget still counts as used
+    // although they were freed recently.
+    pub freed_recent: u64 = 0,
+    // Whether the device uses Unified Memory Architecture.
+    pub is_uma: bool = false,
+    // Whether the stream is recording a graph right now.
+    pub capturing: bool = false,
+    // Whether the ops of a batch run beside each other.
+    pub batch_overlaps: bool = false,
+    // Whether beside really overlaps its copies with its other ops.
+    pub beside_overlaps: bool = false,
+    // Whether a block that splits the queues is running.
+    pub beside_active: bool = false,
+    // Whether copy_beside puts its copies on a queue of their own.
+    pub copy_beside_overlaps: bool = false,
+    // Whether pin_host should be given only the experts that can
+    // stage.
+    pub pin_cold_only: bool = false,
+    // Whether MoE layer streaming supports a partial GPU expert
+    // cache.
+    pub moe_stream_partial_cache_supported: bool = false,
+    // Whether moe_gemv / moe_down_combine accept
+    // INDIRECT_STRIDE_FLAG in stride.
+    pub moe_indirect_supported: bool = false,
+    // Whether moe_route / moe_combine accept mb = 0.
+    pub moe_mailbox_optional: bool = false,
+    // Whether partial-cache routes accumulate CPU misses separately.
+    pub moe_explicit_handoff: bool = false,
+    // Whether lora_rows runs here.
+    pub has_lora_rows: bool = false,
+    // Whether moe_prefetch does anything here.
+    pub moe_prefetch_supported: bool = false,
+    // Whether dense_prefetch does anything here.
+    pub dense_prefetch_supported: bool = false,
+    // Whether moe_route takes a host share.
+    pub host_share: bool = false,
+    // Whether rms_norm_rope_pairs, sigmoid_mul and the attention
+    // kernels run here.
+    pub has_rope_pairs: bool = false,
+    // Whether rms_norm_rope_qk_rows and attn_rows exist here.
+    pub kv_rows: bool = false,
+    // Whether indexed-row GEMV (gemv_rows) is supported.
+    pub supports_gemv_rows: bool = false,
+    // Whether attn_prefill_gather is available.
+    pub has_qsa_gather: bool = false,
+    // Whether the ds_prefill_chain runs here.
+    pub ds_prefill_chain: bool = false,
+    // Whether quant_f8 and moe_f8 run.
+    pub moe_f8_ok: bool = false,
+    // Whether ink_slots and ink_ffn_sum_mb exist here.
+    pub ink_pool: bool = false,
+    // Whether Inkling 2 GPU DSpark kernels are available.
+    pub has_dspark_gpu: bool = false,
+    // Whether this backend runs the Volta (sm_70) CUDA fallbacks.
+    pub volta: bool = false,
+    // Whether a MoE combine gave up waiting for the CPU worker since
+    // the last call.
+    pub stalled: bool = false,
+}
+
+// The oracle trait defaults, in one value.
+pub fn backend_caps_default() -> BackendCaps {
+    BackendCaps {}
+}
+
+// kv_row_words' default arithmetic: the size of one K buffer plus
+// one V buffer (kv_words_v defaults to kv_words in the oracle, so a
+// backend overriding only kv_words has row words 2 * kv_words).
+pub fn kv_row_words_of(k_words: u64, v_words: u64) -> u64 {
+    k_words + v_words
+}
+
+// An address range with memory bound under it from its start, in
+// portions (Backend::portions): the Portions trait's shape as data.
+// An address past `bound` has no memory. Binding and unbinding are
+// device ops, NOT PORTED; the shape and bind_to's rounding are here.
+@derive(Copy, Eq, Show)
+pub struct PortionsShape {
+    pub addr: u64,
+    pub len: u64,
+    // The bytes of a portion (bind_while) and the step bind_to
+    // rounds its end up to; the last one is as long as the rest of
+    // the range.
+    pub portion: u64,
+    // The bytes from the range's start that have memory.
+    pub bound: u64,
+}
+
+// The end bind_to binds to: `end` rounded up to a whole portion (the
+// oracle's bind_to contract; the binding itself is NOT PORTED).
+pub fn portions_bind_to_end(p: PortionsShape, end: u64) -> u64 {
+    if p.portion == 0 || end % p.portion == 0 {
+        end
+    } else {
+        end + (p.portion - end % p.portion)
+    }
+}
+
+// The bytes of the range with no memory under them yet.
+pub fn portions_unbound(p: PortionsShape) -> u64 {
+    if p.bound < p.len { p.len - p.bound } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own cases — the f16 conversion test (the
+// oracle's f16_upload_tests module, ~line 185 of backend.rs) and the
+// six tests of its tests module near line 1414 (margin floor, strict
+// margin, nested strict guards, Buf::view, check_devices,
+// device_order) — plus added tests for the remaining pure surface
+// (att_gqa_min parsing, mrope_segments, upload_type,
+// AsyncCopyCapability, the caps defaults, GpuTensor geometry,
+// HostSignal, and the exact error/warning strings). The oracle's
+// tests are exercised with margin_floor = true (the oracle's
+// MARGIN_FLOOR default; its check_margin reads the strict guard the
+// port takes as strict_depth).
+// ---------------------------------------------------------------------------
+
+test "parallel f16 conversion matches one pass" {
+    // The oracle's parallel_f16_conversion_matches_one_pass: sizes
+    // around the chunk boundary, and a tail that is not a whole
+    // chunk.
+    for n in [1u64, 7, 65535, 65536, 65537, 3 * 65536 + 17] {
+        let data: Vec<u8> = Vec.new()
+        for i in 0..2 * n {
+            let b = ((i * 31) % 251).to_u8()
+            data.push(if i % 2 == 1 { b & 0x3f } else { b & 0xff })
+        }
+        let want = dequant_row(.F16, data.view_of(), n)
+        let got = f16_to_f32(data.view_of(), n)
+        assert got.len() == n
+        for i in 0..n {
+            assert std.f32.to_bits(got[i]) == std.f32.to_bits(want[i])
+        }
+    }
+}
+
+test "margin floor lets small buffers dip into half the margin" {
+    // The oracle's margin_floor_lets_small_buffers_dip_into_half_
+    // the_margin (Issue 340: 22 MiB with 751 MiB free under a 768
+    // MiB margin passes; past half the margin it is refused).
+    let mib: u64 = 1048576
+    assert (check_margin(22 * mib, 751 * mib, 768 * mib, 0, true)?).is_some()
+    assert (check_margin(100 * mib, 900 * mib, 768 * mib, 0, true)?).is_none()
+    let refused1 = try { check_margin(400 * mib, 751 * mib, 768 * mib, 0, true)?; false } catch { _ => true }
+    assert refused1
+    let refused2 = try { check_margin(0, 383 * mib, 768 * mib, 0, true)?; false } catch { _ => true }
+    assert refused2
+}
+
+test "strict margin refuses dipping into margin during placement" {
+    // The oracle's strict_margin_refuses_dipping_into_margin_
+    // during_placement, with the guard depth at 1.
+    let mib: u64 = 1048576
+    assert (check_margin(100 * mib, 900 * mib, 768 * mib, 1, true)?).is_none()
+    let refused1 = try { check_margin(22 * mib, 751 * mib, 768 * mib, 1, true)?; false } catch { _ => true }
+    assert refused1
+    let refused2 = try { check_margin(176 * mib, 1197 * mib, 1024 * mib, 1, true)?; false } catch { _ => true }
+    assert refused2
+}
+
+test "strict margin nested guards keep strict mode until outer drops" {
+    // The oracle's strict_margin_nested_guards_keep_strict_mode_
+    // until_outer_drops, with the guard as a threaded depth value.
+    let mib: u64 = 1048576
+    let outer = strict_margin_enter(0)
+    {
+        let inner = strict_margin_enter(outer)
+        let refused_inner = try { check_margin(22 * mib, 751 * mib, 768 * mib, inner, true)?; false } catch { _ => true }
+        assert refused_inner
+    }
+    let refused_outer = try { check_margin(22 * mib, 751 * mib, 768 * mib, outer, true)?; false } catch { _ => true }
+    assert refused_outer
+    let dropped = strict_margin_exit(outer)
+    assert dropped == 0
+    assert (check_margin(22 * mib, 751 * mib, 768 * mib, dropped, true)?).is_some()
+}
+
+test "buf view checks bounds and shares ownership" {
+    // The oracle's buf_view_checks_bounds_and_shares_ownership: the
+    // owner tag's equality stands in for its Arc::ptr_eq (header).
+    let base = buf_new(4096, 1024, 7)
+    let v1 = buf_view(base, 256, 512)?
+    assert v1.addr == 4352 && v1.len == 512
+    assert buf_is_view(v1) && !buf_is_view(base)
+    let v2 = buf_view(v1, 128, 256)?
+    assert v2.addr == 4480 && v2.len == 256
+    assert buf_owner_key(base) == buf_owner_key(v2)
+    let refused1 = try { buf_view(base, 1025, 0)?; false } catch { _ => true }
+    assert refused1
+    let refused2 = try { buf_view(base, 512, 513)?; false } catch { _ => true }
+    assert refused2
+    let edge = buf_new(std.u64.MAX - 4, 16, 7)
+    let refused3 = try { buf_view(edge, 8, 1)?; false } catch { _ => true }
+    assert refused3
+}
+
+test "hip refuses a device split and nothing else" {
+    // The oracle's hip_refuses_a_device_split_and_nothing_else.
+    let refused = try { check_devices(.Some("hip"), [0, 1])?; false } catch { _ => true }
+    assert refused
+    check_devices(.Some("hip"), [0])?
+    check_devices(.Some("cuda"), [0, 1])?
+    check_devices(.None, [0, 1])?
+}
+
+test "a gpu index is the same card on cuda and vulkan" {
+    // The oracle's a_gpu_index_is_the_same_card_on_cuda_and_vulkan,
+    // with its char identifiers as distinct u64 ids (T = 20, S = 19,
+    // A = 1, B = 2, I = 9). Identifiers are letters there: two cards
+    // of one model have one name and two identifiers, so names play
+    // no part.
+    // CUDA counts the faster card first, Vulkan in bus order (the
+    // 5060 Ti and 3060 of the report).
+    assert device_order([.Some(20), .Some(19)], [19, 20]) == [.Some(1), .Some(0)]
+    // Two cards of the same model, and an integrated GPU that CUDA
+    // does not know: it follows the CUDA devices.
+    assert device_order([.Some(2), .Some(1)], [1, 9, 2]) == [.Some(2), .Some(0), .Some(1)]
+    // CUDA device 0 is not usable on Vulkan (filtered out): index 0
+    // fails, index 1 is still CUDA's card 1.
+    assert device_order([.Some(1), .Some(2)], [2]) == [.None, .Some(0)]
+    // A CUDA device without identifier takes the first Vulkan device
+    // that no CUDA device names.
+    assert device_order([.None, .Some(2)], [2, 1]) == [.Some(1), .Some(0)]
+    // No CUDA (AMD, Intel, llvmpipe), or no identifier at all:
+    // Vulkan's own order, as before.
+    assert device_order([], [1, 2]) == [.Some(0), .Some(1)]
+    assert device_order([.None, .None], [1, 2]) == [.Some(0), .Some(1)]
+    let no_vk: Vec<u64> = Vec.new()
+    assert device_order([.Some(1)], no_vk.view_of()) == [.None]
+}
+
+test "backend error strings are the oracle's" {
+    // Added: the exact anyhow strings, preserved in BackendError.Msg.
+    let hip_msg = try {
+        check_devices(.Some("hip"), [0, 1])?
+        "no error"
+    } catch {
+        BackendError.Msg { msg } => msg,
+    }
+    assert hip_msg == "the hip backend runs one device: --device 0,1 needs cuda or vulkan"
+    let mib: u64 = 1048576
+    let oom_msg = try {
+        check_margin(400 * mib, 751 * mib, 768 * mib, 0, true)?
+        "no error"
+    } catch {
+        BackendError.Msg { msg } => msg,
+    }
+    assert oom_msg == "out of memory: 400 MiB requested with 751 MiB of VRAM free would cut into the 768 MiB --vram-margin"
+    let base = buf_new(4096, 1024, 7)
+    let view_msg = try {
+        buf_view(base, 1025, 0)?
+        "no error"
+    } catch {
+        BackendError.Msg { msg } => msg,
+    }
+    assert view_msg == "device buffer view out of bounds"
+    let edge = buf_new(std.u64.MAX - 4, 16, 7)
+    let overflow_msg = try {
+        buf_view(edge, 8, 1)?
+        "no error"
+    } catch {
+        BackendError.Msg { msg } => msg,
+    }
+    assert overflow_msg == "device address overflow"
+    // The dip warning's exact text.
+    let warning = check_margin(22 * mib, 751 * mib, 768 * mib, 0, true)?
+    assert warning == .Some("VRAM: a 22 MiB buffer uses part of the 768 MiB --vram-margin (751 MiB free)")
+}
+
+test "check margin with the floor switch off applies no margin" {
+    // Added for the margin_floor parameter (see the header): with
+    // the switch off the effective margin is 0, so a buffer that
+    // fits in the free VRAM passes with no warning, and one larger
+    // than all of it is still refused.
+    let mib: u64 = 1048576
+    assert (check_margin(22 * mib, 751 * mib, 768 * mib, 0, false)?).is_none()
+    assert (check_margin(751 * mib, 751 * mib, 768 * mib, 0, false)?).is_none()
+    let refused = try { check_margin(752 * mib, 751 * mib, 768 * mib, 0, false)?; false } catch { _ => true }
+    assert refused
+}
+
+test "att gqa min env override parsing" {
+    // Added: the oracle's parse-and-filter rule (a parsed value
+    // counts only when it is >= 0; Rust's parse takes no whitespace
+    // and no overflow).
+    assert att_gqa_min(.None) == 2048
+    assert att_gqa_min(.Some("0")) == 0
+    assert att_gqa_min(.Some("4096")) == 4096
+    assert att_gqa_min(.Some("+12")) == 12
+    assert att_gqa_min(.Some("-1")) == 2048
+    assert att_gqa_min(.Some("abc")) == 2048
+    assert att_gqa_min(.Some(" 12")) == 2048
+    assert att_gqa_min(.Some("999999999999")) == 2048
+    assert att_gqa_min(.Some("")) == 2048
+}
+
+test "mrope segments runs of moving and staying sections" {
+    // Added: mrope_segments has no oracle unit test; these cases pin
+    // its run rule (a section moves by one a token or stays).
+    // Every section moving: one run.
+    let all_move = mrope_segments([[0, 0, 0, 0], [1, 1, 1, 1], [2, 2, 2, 2]])
+    assert all_move.len() == 1
+    assert all_move[0].first == 0 && all_move[0].len == 3
+    assert all_move[0].inc == [true, true, true, true]
+    // Nothing moving: one run, no section marked.
+    let all_stay = mrope_segments([[5, 5, 5, 5], [5, 5, 5, 5]])
+    assert all_stay.len() == 1 && all_stay[0].len == 2
+    assert all_stay[0].inc == [false, false, false, false]
+    // One section moving, the rest staying.
+    let mixed = mrope_segments([[5, 7, 7, 7], [6, 7, 7, 7], [7, 7, 7, 7]])
+    assert mixed.len() == 1 && mixed[0].len == 3
+    assert mixed[0].inc == [true, false, false, false]
+    // A jump breaks the run; the tail is its own run.
+    let broken = mrope_segments([[0, 0, 0, 0], [1, 1, 1, 1], [2, 2, 2, 2], [10, 3, 3, 3]])
+    assert broken.len() == 2
+    assert broken[0].first == 0 && broken[0].len == 3
+    assert broken[1].first == 3 && broken[1].len == 1
+    assert broken[1].inc == [false, false, false, false]
+    // A step of two is not a move-by-one run either.
+    let step2 = mrope_segments([[0, 0, 0, 0], [1, 0, 0, 0], [3, 0, 0, 0]])
+    assert step2.len() == 2 && step2[0].len == 2 && step2[1].first == 2
+    // No tokens, no runs.
+    assert mrope_segments([]).len() == 0
+    // The segment address arithmetic of rope_mrope_segments.
+    assert mrope_seg_x_addr(1000, 3, 2, 16) == 1000 + 4 * 3 * 2 * 16
+    assert mrope_seg_pos_addr(2000, 2) == 2000 + 64
+}
+
+test "upload type converts f16 to f32 only" {
+    // Added: upload_type has no oracle unit test; its rule is one
+    // line (F16 as F32, everything else identity).
+    assert upload_type(.F16) == .F32
+    assert upload_type(.F32) == .F32
+    assert upload_type(.Q4K) == .Q4K
+    assert upload_type(.BF16) == .BF16
+    // And the single-value conversion behind it (1.0 and -0.5 in
+    // f16 bits).
+    assert f16_bits_to_f32(0x3c00) == 1.0
+    assert f16_bits_to_f32(0xb800) == -0.5
+}
+
+test "async copy capability predicates and names" {
+    // Added: the oracle's AsyncCopyCapability methods.
+    assert async_copy_default() == .Unsupported
+    assert async_copy_as_str(.Unsupported) == "unsupported"
+    assert async_copy_as_str(.SingleQueueGpuAsync) == "single_queue_gpu_async"
+    assert async_copy_as_str(.DedicatedCopyQueue) == "dedicated_copy_queue"
+    assert !async_copy_is_supported(.Unsupported)
+    assert async_copy_is_supported(.SingleQueueGpuAsync)
+    assert async_copy_is_supported(.DedicatedCopyQueue)
+    assert !async_copy_has_copy_queue_overlap(.Unsupported)
+    assert !async_copy_has_copy_queue_overlap(.SingleQueueGpuAsync)
+    assert async_copy_has_copy_queue_overlap(.DedicatedCopyQueue)
+}
+
+test "backend constants caps and tensor geometry" {
+    // Added: the constants' values, the compile-time bound the
+    // oracle asserts (ATT_SPLITS <= 256: attn_merge keeps one weight
+    // per split in a 256-thread block), the trait-default caps, and
+    // GpuTensor / HostSignal / PortionsShape geometry.
+    assert ATT_SPLITS == 32 && ATT_SPLITS_1 == 16 && ATT_GQA_MIN == 2048
+    assert ATT_SPLITS <= 256
+    assert GEMM_BM == 128 && FREE_SETTLE_MS == 500 && F16_CHUNK == 65536
+    assert INDIRECT_STRIDE_FLAG >> 63 == 1 && INDIRECT_STRIDE_FLAG << 1 == 0
+    assert SAME_X == 4 && BATCHED == 8 && MOE_GATE_X == 16
+    let caps = backend_caps_default()
+    assert caps.bind_granule == 0 && caps.verify_rows == 4
+    assert caps.async_copy == .Unsupported && caps.delta_snap_stride == 1
+    assert caps.qsa_par_min == std.u64.MAX && caps.freed_recent == 0
+    assert !caps.is_uma && !caps.capturing && !caps.moe_indirect_supported
+    assert kv_row_words_of(10, 10) == 20 && kv_row_words_of(10, 4) == 14
+    let buf = buf_new(8192, 384, 3)
+    let t = gpu_tensor_new(.F32, 3, 8, buf)
+    assert t.ptr == 8192 && t.scale == 1.0 && gpu_tensor_bytes(t) == 96
+    assert gpu_tensor_buf(gpu_tensor_with_scale(t, 0.5)).addr == 8192
+    assert gpu_tensor_with_scale(t, 0.5).scale == 0.5
+    assert host_signal_new(1, 0).is_none()
+    match host_signal_new(1, 42) {
+        .Some(s) => assert host_signal_value(s) == 42 && s.timeline == 1,
+        .None => assert false,
+    }
+    let shape = PortionsShape { addr: 0, len: 1000, portion: 256, bound: 512 }
+    assert portions_bind_to_end(shape, 512) == 512
+    assert portions_bind_to_end(shape, 513) == 768
+    assert portions_bind_to_end(shape, 1000) == 1024
+    assert portions_unbound(shape) == 488
+}

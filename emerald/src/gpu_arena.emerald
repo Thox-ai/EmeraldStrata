@@ -1,0 +1,763 @@
+// EmeraldStrata — emerald/src/gpu_arena.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/gpu_arena/{mod,contiguous,segmented,sparse,weights}.rs
+// (98 + 132 + 61 + 168 + 221 = 680 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 8): the gpu_arena group's PURE POLICY AND
+// ARITHMETIC is ported completely for these five files — the
+// StorageStrategy selection and naming (mod.rs), the contiguous
+// pool sizing / retry rules and the FreeOffsets first-fit
+// coalescing slab (contiguous.rs), the SegmentPlan split rule
+// (segmented.rs), the FreeRanges sorted free-range arithmetic and
+// the portion-end helpers (sparse.rs), and the weight-chunk packing
+// arithmetic (weights.rs: offset_in_chunk, standalone_alloc_bytes,
+// packed_alloc_bytes, and the OwnedAllocTracker dedup rule in value
+// form). The budget.rs half of the group (1,323 lines) is ported in
+// gpu_arena_budget.emerald, which builds on the GaStorageStrategy
+// declared here. Every name carries the ga_ prefix (types Ga*):
+// expert_cache.emerald and expert_cache_indirect.emerald hold ec_ /
+// eci_ delegated copies of pool_slots / retry_frac / FreeOffsets /
+// SegmentPlan; the forms here are the canonical gpu_arena source
+// contracts those copies delegate to, ported from the gpu_arena
+// oracle files, not from the ec_ copies.
+//
+// NOT PORTED (declared, grouped):
+// - Device allocation itself: Backend::Portions calls, every
+//   Backend alloc / upload / htod, WeightArena::upload and the
+//   WeightArena's chunk buffers (RefCell<Vec<(Buf, usize)>>). Only
+//   allocation POLICY and arithmetic are ported, never allocation.
+// - StorageStrategy::select (mod.rs): it probes a live
+//   `&dyn Backend` (bind_granule()); the port is the oracle's own
+//   pure select_for_capability, which select() delegates to.
+// - sparse::grow_portions: binds portions against a live Backend /
+//   Portions range, polls free_now() and sleeps up to FREE_SETTLE —
+//   Backend / timing work. Its pure neighbours (end_without_portions
+//   / over_by_bytes) are ported.
+// - weights::WeightArena::enabled_for's env read and can_pack's
+//   GgmlType / upload_type lookup: the env value and the
+//   upload-type-identity fact arrive as parameters (the predicates
+//   themselves are ported: ga_weights_arena_enabled_for /
+//   ga_weights_can_pack).
+// - The oracle weights.rs test
+//   owned_alloc_tracker_deduplicates_clones_and_excludes_views
+//   constructs live Buf values; it is ported in value form (the
+//   caller supplies each buffer's is_view flag and owner_key), with
+//   the same dedup / exclusion assertions.
+//
+// Representational adaptations (declared, not silent):
+//   - usize becomes u64 throughout, as in every port in this
+//     package. f64 stays f64.
+//   - anyhow::Result in weights::packed_alloc_bytes becomes
+//     Option<u64> (.None on the oracle's checked-overflow failure);
+//     the oracle's three overflow strings are carried as the
+//     GA_WEIGHTS_ERR_* constants below.
+//   - FreeOffsets / FreeRanges state is threaded clone-and-return,
+//     the expert_cache.emerald EcFreeOffsets pattern (Blood Vec
+//     pop/remove raise std.NotFound, so removals rebuild the list).
+//   - FreeRanges::ranges() (a borrowed slice in the oracle) is the
+//     struct's pub ranges field read directly, as in the other
+//     ports' plain-value state.
+//   - saturating arithmetic is written with std.u64.saturating_*
+//     exactly where the oracle saturates (the memory.emerald
+//     pattern); next_multiple_of is a private helper (Blood has no
+//     u64 next_multiple_of in the ports' used std surface).
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// mod.rs — the storage strategy and the reclamation target.
+// ---------------------------------------------------------------------------
+
+// Backing storage strategy for a device's expert cache / elastic
+// pool (the oracle's StorageStrategy).
+@derive(Copy, Eq, Show)
+pub enum GaStorageStrategy {
+    SparsePortions,
+    Segmented,
+    Contiguous,
+    Mapped,
+}
+
+// Choose the storage strategy from an explicit portions() probe
+// result (the oracle's StorageStrategy::select_for_capability):
+// mapped wins, then indirect (segmented), then sparse portions,
+// else contiguous. select()'s live Backend probe is NOT PORTED
+// (see header).
+pub fn ga_storage_strategy_select_for_capability(has_portions: bool, prefer_indirect: bool, mapped: bool) -> GaStorageStrategy {
+    if mapped { return .Mapped }
+    if prefer_indirect { return .Segmented }
+    if has_portions { return .SparsePortions }
+    .Contiguous
+}
+
+// The oracle's StorageStrategy::as_str.
+pub fn ga_storage_strategy_as_str(s: GaStorageStrategy) -> str {
+    match s {
+        .SparsePortions => "sparse_portions",
+        .Segmented => "segmented",
+        .Contiguous => "contiguous",
+        .Mapped => "mapped",
+    }
+}
+
+// What a caller asks an expert cache / arena to reclaim to satisfy
+// a memory request (the oracle's ReclamationTarget).
+@derive(Copy, Eq, Show)
+pub enum GaReclamationTarget {
+    Bytes(u64),
+    BytesWithFullResidency(u64),
+    BelowAddress(u64),
+}
+
+// ---------------------------------------------------------------------------
+// contiguous.rs — pool sizing, retry backoff, FreeOffsets.
+// ---------------------------------------------------------------------------
+
+// The 2% a refused expert slot set gives up per retry when
+// --vram-margin is active (the oracle's RETRY_STEP). Canonical form
+// of expert_cache.emerald's EC_RETRY_STEP.
+pub const GA_RETRY_STEP: f64 = 0.98
+
+// Maximum number of free offset fragments before FreeOffsets
+// coalesces eagerly (the oracle's private COALESCE_THRESHOLD).
+pub const GA_COALESCE_THRESHOLD: u64 = 32
+
+// Slots for `frac` of a pool's `k` experts, at least `min_slots`
+// and at most `k` (the oracle's pool_slots; canonical form of
+// ec_pool_slots).
+pub fn ga_pool_slots(frac: f64, k: u64, min_slots: u64) -> u64 {
+    let n = (frac * k.to_f64()).to_u64()
+    if n < min_slots { if min_slots < k { min_slots } else { k } } else if n > k { k } else { n }
+}
+
+// Share of the pools one slot set of `total` bytes asks for, from a
+// failed attempt at `failed`, the backend's free VRAM now (`free`)
+// and `margin`, the --vram-margin the budget leaves free. The step
+// is GA_RETRY_STEP unless the free figure is more than that below
+// the failed size (the oracle's retry_frac; canonical form of
+// ec_retry_frac).
+pub fn ga_retry_frac(failed: f64, free: Option<u64>, margin: u64, total: u64) -> f64 {
+    let step = failed * GA_RETRY_STEP
+    let sized = match free {
+        .Some(f) => if f > margin { (f - margin).to_f64() } else { 0.0 } / (if total > 1 { total } else { 1 }).to_f64(),
+        .None => step,
+    }
+    if sized < step { sized } else { step }
+}
+
+// First-fit coalescing offset allocator for bump-grown slabs such
+// as ExpertCache::Evicted (the oracle's FreeOffsets; canonical form
+// of EcFreeOffsets). `used` counts every byte ever handed out from
+// the bump end plus given-back blocks in the list; live() is what
+// is currently handed out.
+pub struct GaFreeOffsets {
+    pub cap: u64,
+    pub used: u64,
+    pub blocks: Vec<(u64, u64)>,
+}
+
+pub fn ga_free_offsets_new(cap: u64) -> GaFreeOffsets {
+    GaFreeOffsets { cap: cap, used: 0, blocks: Vec.new() }
+}
+
+pub fn ga_free_offsets_cap(s: GaFreeOffsets) -> u64 {
+    s.cap
+}
+
+pub fn ga_free_offsets_used(s: GaFreeOffsets) -> u64 {
+    s.used
+}
+
+pub fn ga_free_offsets_live(s: GaFreeOffsets) -> u64 {
+    let free: u64 = 0
+    for b in s.blocks { free = free + b.1 }
+    if s.used >= free { s.used - free } else { 0 }
+}
+
+priv fn ga_free_offsets_take(s_in: GaFreeOffsets, len: u64) -> (GaFreeOffsets, Option<u64>) {
+    let s = s_in.clone()
+    for i in 0..s.blocks.len() {
+        let (off, block) = s.blocks[i]
+        if block >= len {
+            // swap_remove(i): the last block fills the hole (the
+            // list is rebuilt by hand: Vec.pop/remove raise
+            // std.NotFound in Blood, a rebuild cannot).
+            let last = s.blocks[s.blocks.len() - 1]
+            let nb: Vec<(u64, u64)> = Vec.new()
+            for j in 0..s.blocks.len() - 1 {
+                nb.push(if j == i { last } else { s.blocks[j] })
+            }
+            s.blocks = nb
+            if block > len { s.blocks.push((off + len, block - len)) }
+            return (s, .Some(off))
+        }
+    }
+    // Bump from the end while there is cap left (the oracle's
+    // checked_add failure is this same .None).
+    if s.used + len <= s.cap {
+        let off = s.used
+        s.used = s.used + len
+        return (s, .Some(off))
+    }
+    (s, .None)
+}
+
+priv fn ga_free_offsets_coalesce(s_in: GaFreeOffsets) -> GaFreeOffsets {
+    let s = s_in.clone()
+    if s.blocks.len() < 2 { return s }
+    s.blocks.sort_by({ (a, b) -> Ordering => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else if a.1 != b.1 { if a.1 < b.1 { .Less } else { .Greater } } else { .Equal } })
+    let out: Vec<(u64, u64)> = Vec.new()
+    for blk in s.blocks {
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            if last.0 + last.1 == blk.0 {
+                out[out.len() - 1] = (last.0, last.1 + blk.1)
+                continue
+            }
+        }
+        out.push(blk)
+    }
+    s.blocks = out
+    s
+}
+
+// A block of `len` bytes: a reused free block when one fits (after
+// a coalesce when the first pass refuses), else fresh bump room
+// (the oracle's FreeOffsets::room).
+pub fn ga_free_offsets_room(s: GaFreeOffsets, len: u64) -> (GaFreeOffsets, Option<u64>) {
+    let (s2, r) = ga_free_offsets_take(s, len)
+    match r {
+        .Some(_) => (s2, r),
+        .None => ga_free_offsets_take(ga_free_offsets_coalesce(s2), len),
+    }
+}
+
+// Take a block directly, without the coalesce retry (the oracle's
+// FreeOffsets::take, pub in the oracle).
+pub fn ga_free_offsets_take_pub(s: GaFreeOffsets, len: u64) -> (GaFreeOffsets, Option<u64>) {
+    ga_free_offsets_take(s, len)
+}
+
+// Coalesce the free list (the oracle's FreeOffsets::coalesce, pub
+// in the oracle).
+pub fn ga_free_offsets_coalesce_pub(s: GaFreeOffsets) -> GaFreeOffsets {
+    ga_free_offsets_coalesce(s)
+}
+
+// Give a block back (the oracle's FreeOffsets::give); at
+// GA_COALESCE_THRESHOLD fragments the list coalesces eagerly (the
+// oracle's `>=` threshold).
+pub fn ga_free_offsets_give(s_in: GaFreeOffsets, off: u64, len: u64) -> GaFreeOffsets {
+    let s2 = s_in.clone()
+    s2.blocks.push((off, len))
+    if s2.blocks.len() >= GA_COALESCE_THRESHOLD { ga_free_offsets_coalesce(s2) } else { s2 }
+}
+
+// ---------------------------------------------------------------------------
+// segmented.rs — the SegmentPlan.
+// ---------------------------------------------------------------------------
+
+// Default segment size for independently allocated segmented
+// expert caches (64 MiB; the oracle's DEFAULT_SEGMENT). Canonical
+// form of expert_cache_indirect.emerald's ECI_DEFAULT_SEGMENT.
+pub const GA_DEFAULT_SEGMENT: u64 = 64 << 20
+
+// Pure sizing plan for partitioning `slots` of `slot_bytes` across
+// independent GPU segments (the oracle's SegmentPlan; canonical
+// form of EciSegmentPlan).
+pub struct GaSegmentPlan {
+    pub slot_bytes: u64,
+    pub slots_per_segment: u64,
+    pub segment_slots: Vec<u64>,
+    pub address_table_bytes: u64,
+}
+
+// Plan initial segments for `slots` resident experts out of
+// `capacity` logical slots, matching the oracle's split rule (at
+// least 2 segments when slots >= 2 so shrink can retire tails).
+pub fn ga_segment_plan_build(slot_bytes: u64, capacity: u64, slots: u64, seg_target: u64) -> GaSegmentPlan {
+    let per_seg0 = seg_target / (if slot_bytes > 1 { slot_bytes } else { 1 })
+    let per_seg = if per_seg0 > 1 { per_seg0 } else { 1 }
+    let per_seg = if slots >= 2 && per_seg >= slots { let h = slots / 2; if h > 1 { h } else { 1 } } else { per_seg }
+    let segment_slots: Vec<u64> = Vec.new()
+    let left = slots
+    while left > 0 {
+        let take = if left < per_seg { left } else { per_seg }
+        segment_slots.push(take)
+        left = left - take
+    }
+    GaSegmentPlan {
+        slot_bytes: slot_bytes,
+        slots_per_segment: per_seg,
+        segment_slots: segment_slots,
+        address_table_bytes: (if capacity > slots { capacity } else { slots }) * 8,
+    }
+}
+
+pub fn ga_segment_plan_total_slot_bytes(plan: GaSegmentPlan) -> u64 {
+    let t: u64 = 0
+    for n in plan.segment_slots { t = t + n * plan.slot_bytes }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// sparse.rs — FreeRanges and the portion-end helpers.
+// ---------------------------------------------------------------------------
+
+// Default alignment for expert arena slots (the oracle's
+// SLOT_ALIGN).
+pub const GA_SLOT_ALIGN: u64 = 256
+
+// Default portion size for sparse virtual address ranges (64 MiB;
+// the oracle's DEFAULT_PORTION).
+pub const GA_DEFAULT_PORTION: u64 = 64 << 20
+
+priv fn ga_next_multiple_of(x: u64, m: u64) -> u64 {
+    if x % m == 0 { x } else { x + (m - x % m) }
+}
+
+// Sorted, coalesced free device-address ranges for SlotArena and
+// portion-backed pools (the oracle's FreeRanges). Ranges are
+// (base address, length) pairs, kept sorted and coalesced by
+// ga_free_ranges_give.
+pub struct GaFreeRanges {
+    pub ranges: Vec<(u64, u64)>,
+    pub align: u64,
+}
+
+pub fn ga_free_ranges_new(align: u64) -> GaFreeRanges {
+    GaFreeRanges { ranges: Vec.new(), align: if align > 1 { align } else { 1 } }
+}
+
+pub fn ga_free_ranges_with_initial(base: u64, len: u64, align: u64) -> GaFreeRanges {
+    let s = ga_free_ranges_new(align)
+    if len > 0 { s.ranges.push((base, len)) }
+    s
+}
+
+pub fn ga_free_ranges_align(s: GaFreeRanges) -> u64 {
+    s.align
+}
+
+pub fn ga_free_ranges_fits(s: GaFreeRanges, n: u64) -> bool {
+    let need = ga_next_multiple_of(if n > 1 { n } else { 1 }, s.align)
+    for r in s.ranges {
+        if r.1 >= need { return true }
+    }
+    false
+}
+
+pub fn ga_free_ranges_free_bytes(s: GaFreeRanges) -> u64 {
+    let t: u64 = 0
+    for r in s.ranges { t = t + r.1 }
+    t
+}
+
+// Take `n` bytes (aligned) from the lowest free range, below
+// address `below` if given (the oracle's FreeRanges::take). The
+// state is threaded clone-and-return, the GaFreeOffsets pattern.
+pub fn ga_free_ranges_take(s_in: GaFreeRanges, n: u64, below: Option<u64>) -> (GaFreeRanges, Option<u64>) {
+    let s = s_in.clone()
+    let need = ga_next_multiple_of(if n > 1 { n } else { 1 }, s.align)
+    for i in 0..s.ranges.len() {
+        let (a, len) = s.ranges[i]
+        let below_ok = match below {
+            .Some(b) => a < b,
+            .None => true,
+        }
+        if len >= need && below_ok {
+            let nb: Vec<(u64, u64)> = Vec.new()
+            for j in 0..s.ranges.len() {
+                if j == i {
+                    if len - need > 0 { nb.push((a + need, len - need)) }
+                } else {
+                    nb.push(s.ranges[j])
+                }
+            }
+            s.ranges = nb
+            return (s, .Some(a))
+        }
+    }
+    (s, .None)
+}
+
+// Merge adjacent ranges in an address-sorted list (the coalescing
+// half of the oracle's FreeRanges::give).
+priv fn ga_ranges_merged(blocks: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    for blk in blocks {
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            if last.0 + last.1 == blk.0 {
+                out[out.len() - 1] = (last.0, last.1 + blk.1)
+                continue
+            }
+        }
+        out.push(blk)
+    }
+    out
+}
+
+// Return `(a, n)` (aligned) to the free list, coalescing adjacent
+// ranges (the oracle's FreeRanges::give: insert at the sorted
+// position, then merge with the following and preceding ranges —
+// a full adjacent merge of the sorted list, the same result).
+pub fn ga_free_ranges_give(s_in: GaFreeRanges, a: u64, n: u64) -> GaFreeRanges {
+    let s = s_in.clone()
+    let need = ga_next_multiple_of(if n > 1 { n } else { 1 }, s.align)
+    let nb: Vec<(u64, u64)> = Vec.new()
+    let inserted: bool = false
+    for r in s.ranges {
+        if !inserted && r.0 >= a {
+            nb.push((a, need))
+            inserted = true
+        }
+        nb.push(r)
+    }
+    if !inserted { nb.push((a, need)) }
+    s.ranges = ga_ranges_merged(nb)
+    s
+}
+
+// If the highest free range touches `base + bound`, its offset
+// relative to `base` (the oracle's FreeRanges::tail_offset).
+pub fn ga_free_ranges_tail_offset(s: GaFreeRanges, base: u64, bound: u64) -> Option<u64> {
+    if s.ranges.len() == 0 { return .None }
+    let (a, n) = s.ranges[s.ranges.len() - 1]
+    if a < base { return .None }
+    let tail = a - base
+    if tail + n == bound { .Some(tail) } else { .None }
+}
+
+// Clamp the trailing free range after `unbind_from` reduced
+// `bound` (the oracle's FreeRanges::trim_tail).
+pub fn ga_free_ranges_trim_tail(s_in: GaFreeRanges, tail: u64, new_bound: u64) -> GaFreeRanges {
+    let s = s_in.clone()
+    if s.ranges.len() == 0 { return s }
+    let left = if new_bound >= tail { new_bound - tail } else { 0 }
+    if left == 0 {
+        let nb: Vec<(u64, u64)> = Vec.new()
+        for j in 0..s.ranges.len() - 1 { nb.push(s.ranges[j]) }
+        s.ranges = nb
+    } else {
+        let last = s.ranges[s.ranges.len() - 1]
+        s.ranges[s.ranges.len() - 1] = (last.0, left)
+    }
+    s
+}
+
+// Where a Portions range's bound part ends once its last portions
+// (`want` bytes or more) are gone, never dropping below `floor`
+// (the oracle's end_without_portions).
+pub fn ga_end_without_portions(bound: u64, portion: u64, want: u64, floor: u64) -> u64 {
+    if portion == 0 { return bound }
+    let to = bound
+    while bound - to < want && to > 0 {
+        let start = (to - 1) / portion * portion
+        if start < floor { break }
+        to = start
+    }
+    to
+}
+
+// Live bytes that must leave a Portions range before `want` bytes
+// of trailing portions can be unbound (the oracle's over_by_bytes).
+pub fn ga_over_by_bytes(bound: u64, free_bytes: u64, portion: u64, want: u64) -> u64 {
+    std.u64.saturating_sub(std.u64.saturating_sub(bound, free_bytes), ga_end_without_portions(bound, portion, want, 0))
+}
+
+// sparse::grow_portions is NOT PORTED: it binds portions against a
+// live Backend / Portions range, polls free_now() and sleeps up to
+// FREE_SETTLE (see header).
+
+// ---------------------------------------------------------------------------
+// weights.rs — dense-weight chunk packing arithmetic.
+// ---------------------------------------------------------------------------
+
+// Default chunk size for dense weight arena sub-allocation
+// (64 MiB; the oracle's WEIGHT_CHUNK).
+pub const GA_WEIGHT_CHUNK: u64 = 64 << 20
+
+// Offset alignment of a dense tensor carved from a GA_WEIGHT_CHUNK
+// (the oracle's WEIGHT_CHUNK_ALIGN).
+pub const GA_WEIGHT_CHUNK_ALIGN: u64 = 256
+
+// Aliases preserved for callers importing CHUNK / CHUNK_ALIGN from
+// gpu_arena::weights (the oracle's CHUNK / CHUNK_ALIGN).
+pub const GA_CHUNK: u64 = 64 << 20
+pub const GA_CHUNK_ALIGN: u64 = 256
+
+// HIP hipMalloc rounds standalone allocations up to 2 MiB (the
+// oracle's HIP_ALLOC_GRANULARITY).
+pub const GA_HIP_ALLOC_GRANULARITY: u64 = 2 << 20
+
+// The oracle's packed_alloc_bytes overflow strings (anyhow
+// contexts), carried as data; the function itself returns
+// Option<u64> (see header).
+pub const GA_WEIGHTS_ERR_PERSISTENT_OVERFLOW: str = "persistent allocation byte overflow"
+pub const GA_WEIGHTS_ERR_HIP_STANDALONE_OVERFLOW: str = "HIP standalone allocation byte overflow"
+pub const GA_WEIGHTS_ERR_HIP_ARENA_OVERFLOW: str = "HIP arena allocation byte overflow"
+
+// Actual device allocation size for a single standalone
+// gpu.alloc(bytes) on `gpu_name` (the oracle's
+// standalone_alloc_bytes).
+pub fn ga_standalone_alloc_bytes(bytes: u64, gpu_name: str) -> u64 {
+    if bytes == 0 { return 0 }
+    if gpu_name == "hip" { ga_next_multiple_of(bytes, GA_HIP_ALLOC_GRANULARITY) } else { ga_next_multiple_of(bytes, GA_WEIGHT_CHUNK_ALIGN) }
+}
+
+// Offset a tensor of `len` bytes takes in a linear chunk of
+// `chunk` bytes with `used` taken, or .None when a new chunk is
+// needed (the oracle's offset_in_chunk; its checked_add failure is
+// this same .None).
+pub fn ga_offset_in_chunk(chunk: u64, used: u64, len: u64) -> Option<u64> {
+    if used > std.u64.MAX - len { return .None }
+    if used + len <= chunk { .Some(used) } else { .None }
+}
+
+// Whether WeightArena chunk packing is enabled for `gpu_name`
+// (the oracle's WeightArena::enabled_for): HIP only, and a
+// STRATA_WEIGHT_ARENA value of exactly "0" disables it. The env
+// read is NOT PORTED (see header); the value arrives as a
+// parameter.
+pub fn ga_weights_arena_enabled_for(gpu_name: str, env_value: Option<str>) -> bool {
+    if gpu_name != "hip" { return false }
+    match env_value {
+        .Some(v) => v != "0",
+        .None => true,
+    }
+}
+
+// Whether a tensor is eligible for chunk packing (the oracle's
+// WeightArena::can_pack): the backend uploads its type unchanged
+// (upload_type(ty) == ty, supplied as `upload_type_is_identity` —
+// the GgmlType lookup is NOT PORTED, see header) and it is under
+// half a chunk.
+pub fn ga_weights_can_pack(upload_type_is_identity: bool, bytes: u64) -> bool {
+    upload_type_is_identity && bytes < GA_WEIGHT_CHUNK / 2
+}
+
+// Estimate allocator-charged device bytes for a sequence of
+// (bytes, arena_eligible) dense tensors, mirroring
+// WeightArena::upload's first-fit 64 MiB chunk packing on HIP
+// (the oracle's WeightArena::packed_alloc_bytes). .None on the
+// oracle's checked-overflow failures (GA_WEIGHTS_ERR_* above).
+pub fn ga_weights_packed_alloc_bytes(tensors: [(u64, bool)], gpu_name: str, arena_on: bool) -> Option<u64> {
+    if gpu_name != "hip" || !arena_on {
+        let total: u64 = 0
+        for t in tensors {
+            let add = ga_standalone_alloc_bytes(t.0, gpu_name)
+            if total > std.u64.MAX - add { return .None }
+            total = total + add
+        }
+        return .Some(total)
+    }
+    let chunks: Vec<u64> = Vec.new()
+    let standalone: u64 = 0
+    for t in tensors {
+        let bytes = t.0
+        if bytes == 0 { continue }
+        if t.1 && bytes < GA_WEIGHT_CHUNK / 2 {
+            let aligned = ga_next_multiple_of(bytes, GA_WEIGHT_CHUNK_ALIGN)
+            let placed: bool = false
+            for i in 0..chunks.len() {
+                if ga_offset_in_chunk(GA_WEIGHT_CHUNK, chunks[i], aligned) is .Some(_) {
+                    chunks[i] = chunks[i] + aligned
+                    placed = true
+                    break
+                }
+            }
+            if !placed { chunks.push(aligned) }
+        } else {
+            let add = ga_standalone_alloc_bytes(bytes, gpu_name)
+            if standalone > std.u64.MAX - add { return .None }
+            standalone = standalone + add
+        }
+    }
+    if chunks.len() > std.u64.MAX / GA_WEIGHT_CHUNK { return .None }
+    let chunk_bytes = chunks.len() * GA_WEIGHT_CHUNK
+    if chunk_bytes > std.u64.MAX - standalone { return .None }
+    .Some(chunk_bytes + standalone)
+}
+
+// Tracks unique owned GPU allocations by owner key so shared
+// clones are counted once and non-owning view aliases are
+// excluded (the oracle's OwnedAllocTracker, in value form: the
+// caller supplies each buffer's is_view flag and owner_key — the
+// Buf values themselves are Backend state, NOT PORTED).
+pub struct GaOwnedAllocTracker {
+    pub seen: Vec<u64>,
+    pub bytes: u64,
+}
+
+pub fn ga_owned_alloc_tracker_new() -> GaOwnedAllocTracker {
+    GaOwnedAllocTracker { seen: Vec.new(), bytes: 0 }
+}
+
+// Record an owned allocation's charged byte size. Returns the
+// tracker and true if counted, or false if the buffer is a
+// non-owning view or shares an already-counted owner (the
+// oracle's OwnedAllocTracker::record).
+pub fn ga_owned_alloc_tracker_record(t_in: GaOwnedAllocTracker, is_view: bool, owner_key: u64, charged_bytes: u64) -> (GaOwnedAllocTracker, bool) {
+    let t = t_in.clone()
+    if is_view { return (t, false) }
+    for k in t.seen {
+        if k == owner_key { return (t, false) }
+    }
+    t.seen.push(owner_key)
+    t.bytes = std.u64.saturating_add(t.bytes, charged_bytes)
+    (t, true)
+}
+
+pub fn ga_owned_alloc_tracker_bytes(t: GaOwnedAllocTracker) -> u64 {
+    t.bytes
+}
+
+// WeightArena itself (chunk buffers, upload, summary over live
+// Bufs) is NOT PORTED: Backend work (see header). Its pure sizing
+// estimate is ga_weights_packed_alloc_bytes above.
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's own tests for mod / contiguous / segmented /
+// sparse / weights, ported in-language. Oracle test inventory:
+//   mod.rs        1 test  (storage_strategy_selects_expected_modes)
+//   contiguous.rs 2 tests (free_offsets_reuse_and_coalesce,
+//                          pool_slots_and_retry_helpers_match_existing_contracts)
+//   segmented.rs  1 test  (segment_plan_splits_multi_slot_pools_and_sizes_table)
+//   sparse.rs     1 test  (free_ranges_allocate_coalesce_and_trim_tail)
+//   weights.rs    2 tests (a_tensor_fits_in_the_rest_of_a_chunk,
+//                          owned_alloc_tracker_deduplicates_clones_and_excludes_views)
+// All 7 are ported; the mod.rs test in select_for_capability form
+// and the weights tracker test in value form (see header). One
+// extra test covers the ported weights sizing predicates the
+// oracle tests only indirectly.
+// ---------------------------------------------------------------------------
+
+test "gpu_arena storage strategy selects expected modes" {
+    // The oracle test drives select() over two Backend stubs: a
+    // portions stub (bind_granule 16 MiB > 0, so has_portions) and
+    // a plain Vulkan stub (granule 0). select() delegates to
+    // select_for_capability on exactly that boolean.
+    assert ga_storage_strategy_select_for_capability(true, false, false) == .SparsePortions
+    assert ga_storage_strategy_select_for_capability(true, true, false) == .Segmented
+    assert ga_storage_strategy_select_for_capability(true, false, true) == .Mapped
+    assert ga_storage_strategy_select_for_capability(false, false, false) == .Contiguous
+    assert ga_storage_strategy_select_for_capability(false, true, false) == .Segmented
+    assert ga_storage_strategy_as_str(.Segmented) == "segmented"
+    assert ga_storage_strategy_as_str(.SparsePortions) == "sparse_portions"
+    assert ga_storage_strategy_as_str(.Contiguous) == "contiguous"
+    assert ga_storage_strategy_as_str(.Mapped) == "mapped"
+}
+
+test "gpu_arena free offsets reuse and coalesce" {
+    let slab = ga_free_offsets_new(1024)
+    let (slab, a) = match ga_free_offsets_room(slab, 400) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    let (slab, b) = match ga_free_offsets_room(slab, 400) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    assert a == 0 && b == 400
+    let (slab, r) = ga_free_offsets_room(slab, 400)
+    assert r == .None
+    let slab = ga_free_offsets_give(slab, a, 400)
+    assert ga_free_offsets_live(slab) == 400
+    let (slab, r) = ga_free_offsets_room(slab, 200)
+    assert r == .Some(0)
+    let (slab, r) = ga_free_offsets_room(slab, 200)
+    assert r == .Some(200)
+    assert ga_free_offsets_live(slab) == 800
+    let slab2 = ga_free_offsets_new(4096)
+    let slab2 = ga_free_offsets_give(slab2, 0, 200)
+    let slab2 = ga_free_offsets_give(slab2, 200, 200)
+    let (_, r2) = ga_free_offsets_room(slab2, 400)
+    assert r2 == .Some(0)
+}
+
+test "gpu_arena pool slots and retry helpers match existing contracts" {
+    assert ga_pool_slots(0.0, 256, 1) == 1
+    assert ga_pool_slots(0.0, 256, 0) == 0
+    assert ga_pool_slots(0.5, 255, 1) == 127
+    assert ga_pool_slots(2.0, 256, 1) == 256
+    let total: u64 = 8 << 30
+    assert std.f64.abs(ga_retry_frac(0.9, .Some(6 << 30), 1 << 30, total) - 5.0 / 8.0) < 1e-9
+    assert ga_retry_frac(0.5, .Some(1 << 29), 1 << 30, total) == 0.0
+    assert std.f64.abs(ga_retry_frac(0.5, .Some(8 << 30), 1 << 30, total) - 0.49) < 1e-9
+    assert std.f64.abs(ga_retry_frac(0.5, .None, 1 << 30, total) - 0.49) < 1e-9
+}
+
+test "gpu_arena segment plan splits multi slot pools and sizes table" {
+    let p = ga_segment_plan_build(1 << 20, 12, 8, GA_DEFAULT_SEGMENT)
+    assert p.segment_slots == [4, 4]
+    assert ga_segment_plan_total_slot_bytes(p) == 8 << 20
+    assert p.address_table_bytes == 12 * 8
+    let p2 = ga_segment_plan_build(16 << 20, 10, 10, 32 << 20)
+    assert p2.segment_slots == [2, 2, 2, 2, 2]
+    assert ga_segment_plan_total_slot_bytes(p2) == 160 << 20
+}
+
+test "gpu_arena free ranges allocate coalesce and trim tail" {
+    let unit: u64 = 1024
+    let base: u64 = 1048576
+    let free = ga_free_ranges_with_initial(base, 6 * unit, 256)
+    let (free, a0) = match ga_free_ranges_take(free, unit, .None) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    let (free, a1) = match ga_free_ranges_take(free, unit, .None) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    let (free, a2) = match ga_free_ranges_take(free, unit, .None) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    assert a0 == base && a1 == base + unit && a2 == base + 2 * unit
+    let free = ga_free_ranges_give(free, a1, unit)
+    assert ga_free_ranges_free_bytes(free) == 4 * unit
+    // Simulate moving a2 down into hole a1 below a2, as Dev::compact does.
+    let (free, to) = match ga_free_ranges_take(free, unit, .Some(a2)) { (s2, .Some(o)) => (s2, o), (s2, .None) => (s2, 999999u64) }
+    assert to == a1
+    let free = ga_free_ranges_give(free, a2, unit)
+    assert ga_free_ranges_tail_offset(free, base, 6 * unit) == .Some(2 * unit)
+    assert ga_end_without_portions(6 * unit, 2 * unit, 4 * unit, 2 * unit) == 2 * unit
+    let free = ga_free_ranges_trim_tail(free, 2 * unit, 2 * unit)
+    assert free.ranges.len() == 0
+}
+
+test "gpu_arena a tensor fits in the rest of a chunk" {
+    assert ga_offset_in_chunk(GA_WEIGHT_CHUNK, 0, 1000) == .Some(0)
+    assert ga_offset_in_chunk(GA_WEIGHT_CHUNK, 1 << 20, 3 << 20) == .Some(1 << 20)
+    assert ga_offset_in_chunk(GA_WEIGHT_CHUNK, GA_WEIGHT_CHUNK - GA_WEIGHT_CHUNK_ALIGN, GA_WEIGHT_CHUNK_ALIGN) == .Some(GA_WEIGHT_CHUNK - GA_WEIGHT_CHUNK_ALIGN)
+    assert ga_offset_in_chunk(GA_WEIGHT_CHUNK, GA_WEIGHT_CHUNK - GA_WEIGHT_CHUNK_ALIGN, GA_WEIGHT_CHUNK_ALIGN + 1) == .None
+    assert ga_offset_in_chunk(GA_WEIGHT_CHUNK, GA_WEIGHT_CHUNK, 1) == .None
+}
+
+test "gpu_arena owned alloc tracker deduplicates clones and excludes views" {
+    // The oracle test in value form (see header): the chunk is
+    // owner key 4096 charged its full chunk length, its clone the
+    // same key, two views of it is_view, and a standalone buffer a
+    // fresh key charged its HIP standalone size.
+    let tracker = ga_owned_alloc_tracker_new()
+    let (tracker, r1) = ga_owned_alloc_tracker_record(tracker, false, 4096, GA_WEIGHT_CHUNK)
+    assert r1
+    let (tracker, r2) = ga_owned_alloc_tracker_record(tracker, false, 4096, GA_WEIGHT_CHUNK)
+    assert !r2
+    let (tracker, r3) = ga_owned_alloc_tracker_record(tracker, true, 4096, 4096)
+    assert !r3
+    let (tracker, r4) = ga_owned_alloc_tracker_record(tracker, true, 4096, 512)
+    assert !r4
+    let (tracker, r5) = ga_owned_alloc_tracker_record(tracker, false, 1342177280, ga_standalone_alloc_bytes(1024, "hip"))
+    assert r5
+    assert ga_owned_alloc_tracker_bytes(tracker) == GA_WEIGHT_CHUNK + GA_HIP_ALLOC_GRANULARITY
+}
+
+test "gpu_arena weights sizing predicates and packed estimate" {
+    assert ga_weights_arena_enabled_for("hip", .None)
+    assert !ga_weights_arena_enabled_for("hip", .Some("0"))
+    assert ga_weights_arena_enabled_for("hip", .Some("1"))
+    assert !ga_weights_arena_enabled_for("vulkan", .None)
+    assert ga_weights_can_pack(true, 1000)
+    assert !ga_weights_can_pack(false, 1000)
+    assert !ga_weights_can_pack(true, GA_WEIGHT_CHUNK / 2)
+    assert ga_standalone_alloc_bytes(0, "hip") == 0
+    assert ga_standalone_alloc_bytes(1024, "hip") == 2 << 20
+    assert ga_standalone_alloc_bytes(1024, "vulkan") == 1024
+    assert ga_standalone_alloc_bytes(1000, "vulkan") == 1024
+    // Non-HIP / arena off: every tensor standalone (256-aligned).
+    assert ga_weights_packed_alloc_bytes([(1000, true), (1000, false)], "vulkan", true) == .Some(2048)
+    // HIP, arena on: two small eligible tensors share one chunk.
+    assert ga_weights_packed_alloc_bytes([(1000, true), (1000, true)], "hip", true) == .Some(GA_WEIGHT_CHUNK)
+    // HIP, arena on: an ineligible tensor is standalone HIP-rounded.
+    assert ga_weights_packed_alloc_bytes([(1000, true), (1024, false)], "hip", true) == .Some(GA_WEIGHT_CHUNK + (2 << 20))
+}
