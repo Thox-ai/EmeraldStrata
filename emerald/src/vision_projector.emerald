@@ -1,0 +1,588 @@
+// Port of src/vision/projector.rs (1,424 lines) - the vision
+// encoders' shared pure surface.
+//
+// Ported completely: preprocess as a composition over the image and
+// deepseek ports (DeepSeek41V layout, Muse Glimmer Lanczos target,
+// the Inkling2V align-up / -1.0-padded canvas with mean/std scaled by
+// 255, the generic smart-resize path), count_tokens, vram_bytes
+// (saturating arithmetic), merge_shape, muse_positions, the CPU
+// attention in its naive accumulation order (the same order as the
+// oracle's own test reference; the oracle's head-major tiled sgemm
+// order is a performance detail, tolerance-checked at 1e-5 there),
+// attention_groups, rows, activate + the Abramowitz-Stegun erf, the
+// row-wise norm helpers over the ops port, add_bias_rows, rows_f32,
+// the is_oom_error STRING classification, the apply_use_gpu state
+// transition and gpu_failure over a supplied message, encode_pair's
+// checks, encode's GLM-4V refusal and encode_image's counting half.
+//
+// NOT PORTED, declared: VisionProjector::open and every encode_*
+// body and qwen3vl_patch_embed (ClipModel tensor execution; their
+// matmul is the weights port's matmul_tiled, itself not ported),
+// the GPU machinery entire (use_gpu / gpu_enabled statics, on_gpu,
+// upload_weight, qwen3vl_blocks_gpu, put / get / f32_bytes, the GPU
+// halves of matmul and attention), the typed is_oom_error downcasts
+// (cudarc DriverError, ash vk::Result, io OutOfMemory - only the
+// string classification is ported, over a supplied message), and
+// the STRATA_VISION_DEBUG env read (debug printing only).
+
+namespace emeraldstrata
+
+pub enum ProjError { Msg { msg: str } }
+
+priv fn proj_clip_text(e: ClipError) -> str {
+    if e is .Msg { msg } { return msg.clone() }
+    ""
+}
+
+priv fn proj_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if b > std.u64.MAX / a { return std.u64.MAX }
+    a * b
+}
+
+priv fn proj_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv fn proj_ceil_align(v: u64, align: u64) -> u64 {
+    let v1 = if v == 0 { 1 } else { v }
+    (v1 + align - 1) / align * align
+}
+
+// VisionProjector::preprocess over the ported image machinery.
+pub fn proj_preprocess(c: ClipConfig, move img: VisRgb) -> PreprocessedImage fails { ProjError } {
+    if c.kind is .DeepSeek41V {
+        let iw = img.width
+        let ih = img.height
+        return try { vds_preprocess(c, iw, ih, img)? } catch { e => fail .Msg { msg: proj_clip_text(e) } }
+    }
+    if c.kind is .MuseGlimmer {
+        let patch_hw = c.patch_size * c.n_merge
+        let patch_area = patch_hw * patch_hw
+        let max_tokens = c.image_max_pixels / patch_area
+        let mt = if max_tokens == 0 { 1 } else { max_tokens }
+        let (tw, th) = img_muse_glimmer_target_size(img.width, img.height, patch_hw, mt)
+        let resized = try { img_resize_lanczos(img, tw, th)? } catch { e => fail .Msg { msg: img_err_text(e) } }
+        return try { img_from_u8(tw, th, resized.px.view_of(), c.image_mean.clone(), c.image_std.clone())? } catch { e => fail .Msg { msg: img_err_text(e) } }
+    }
+    if c.kind is .Inkling2V {
+        let align = if clip_merge_align(c) == 0 { 1 } else { clip_merge_align(c) }
+        let (sw, sh) = (img.width, img.height)
+        let aw = proj_ceil_align(sw, align)
+        let ah = proj_ceil_align(sh, align)
+        let too_large = c.image_max_pixels > 0 && proj_sat_mul(aw, ah) > c.image_max_pixels
+        let (src, sw2, sh2): (VisRgb, u64, u64) = if too_large {
+            let dims = img_smart_resize(sw, sh, align, 0, c.image_max_pixels)
+            (img_resize_bilinear(img, dims.0, dims.1), dims.0, dims.1)
+        } else {
+            (img, sw, sh)
+        }
+        let width = proj_ceil_align(sw2, align)
+        let height = proj_ceil_align(sh2, align)
+        let rgb: Vec<f32> = Vec.filled(width * height * 3, -1.0)
+        let raw = src.px.view_of()
+        for y in 0..sh2 {
+            for j in 0..sw2 * 3 { rgb[y * width * 3 + j] = raw[y * sw2 * 3 + j].to_f32() }
+        }
+        let m0 = c.image_mean[0] * 255.0
+        let m1 = c.image_mean[1] * 255.0
+        let m2 = c.image_mean[2] * 255.0
+        let s0 = c.image_std[0] * 255.0
+        let s1 = c.image_std[1] * 255.0
+        let s2 = c.image_std[2] * 255.0
+        for i in 0..rgb.len() {
+            let ch = i % 3
+            let mean = if ch == 0 { m0 } else if ch == 1 { m1 } else { m2 }
+            let stdv = if ch == 0 { s0 } else if ch == 1 { s1 } else { s2 }
+            rgb[i] = (rgb[i] - mean) / stdv
+        }
+        return PreprocessedImage { width: width, height: height, rgb: rgb }
+    }
+    let (w, h) = img_smart_resize(img.width, img.height, clip_merge_align(c), c.image_min_pixels, c.image_max_pixels)
+    let resized = img_resize_bilinear(img, w, h)
+    try { img_from_u8(w, h, resized.px.view_of(), c.image_mean.clone(), c.image_std.clone())? } catch { e => fail .Msg { msg: img_err_text(e) } }
+}
+
+// VisionProjector::count_tokens.
+pub fn proj_count_tokens(c: ClipConfig, width: u64, height: u64) -> (u64, u64) fails { ProjError } {
+    let align = if clip_merge_align(c) == 0 { 1 } else { clip_merge_align(c) }
+    if c.kind is .DeepSeek41V {
+        let (w, h) = try { vds_size(c, width, height)? } catch { e => fail .Msg { msg: proj_clip_text(e) } }
+        return (vds_tokens(w, h, align), 1)
+    }
+    if c.kind is .MuseGlimmer {
+        let patch_area = align * align
+        let max_tokens = c.image_max_pixels / patch_area
+        let mt = if max_tokens == 0 { 1 } else { max_tokens }
+        let (tw, th) = img_muse_glimmer_target_size(width, height, align, mt)
+        let (nx, ny) = (tw / align, th / align)
+        if nx == 0 || ny == 0 {
+            fail .Msg { msg: "image ${width}x${height} resized to ${tw}x${th}, too small for patch ${align}" }
+        }
+        return (nx, ny)
+    }
+    let (w, h) = if c.kind is .Inkling2V {
+        let aw = proj_ceil_align(width, align)
+        let ah = proj_ceil_align(height, align)
+        if c.image_max_pixels > 0 && proj_sat_mul(aw, ah) > c.image_max_pixels {
+            img_smart_resize(width, height, align, 0, c.image_max_pixels)
+        } else {
+            (aw, ah)
+        }
+    } else {
+        img_smart_resize(width, height, align, c.image_min_pixels, c.image_max_pixels)
+    }
+    let nx = w / align
+    let ny = h / align
+    if nx == 0 || ny == 0 {
+        fail .Msg { msg: "image resized to ${w}x${h}, too small for patch ${align}" }
+    }
+    (nx, ny)
+}
+
+// VisionProjector::vram_bytes (saturating, incl. the 128 MiB headroom).
+pub fn proj_vram_bytes(c: ClipConfig, nx: u64, ny: u64) -> u64 {
+    let m = if c.n_merge == 0 { 1 } else { c.n_merge }
+    let n_patches = proj_sat_mul(proj_sat_mul(proj_sat_mul(nx, ny), m), m)
+    let headroom: u64 = 128 << 20
+    if c.kind is .Qwen3Vl {
+        let e = c.n_embd
+        let ff = (c.n_ff + 63) / 64 * 64
+        let act = proj_sat_add(
+            proj_sat_mul(5, proj_sat_mul(4, proj_sat_mul(n_patches, e))),
+            proj_sat_mul(4, proj_sat_mul(if n_patches < 2048 { n_patches } else { 2048 }, ff)))
+        let weights = proj_sat_mul(2, proj_sat_mul(4, proj_sat_mul(e, ff)))
+        return proj_sat_add(proj_sat_add(act, weights), headroom)
+    }
+    proj_sat_add(proj_sat_mul(4, proj_sat_mul(4, proj_sat_mul(n_patches, c.n_embd))), headroom)
+}
+
+pub fn proj_merge_shape(c: ClipConfig, img: PreprocessedImage) -> (u64, u64, u64, u64) fails { ProjError } {
+    let align = c.patch_size * c.n_merge
+    if img.width % align != 0 || img.height % align != 0 {
+        fail .Msg { msg: "image ${img.width}x${img.height} is not aligned to ${align}" }
+    }
+    let nx = img.width / c.patch_size
+    let ny = img.height / c.patch_size
+    let (mx, my) = if c.n_merge > 1 { (nx / c.n_merge, ny / c.n_merge) } else { (nx, ny) }
+    if mx == 0 || my == 0 {
+        fail .Msg { msg: "image ${img.width}x${img.height} is too small for the ${c.n_merge}x${c.n_merge} merge" }
+    }
+    (nx, ny, mx, my)
+}
+
+// muse_positions: the legacy projector transposes the square table
+// before the bilinear resize.
+pub fn proj_muse_positions(pos: [f32], n_embd: u64, n_per_side: u64, grid_w: u64, grid_h: u64, legacy: bool) -> Vec<f32> {
+    if legacy {
+        let t: Vec<f32> = Vec.filled(pos.len(), 0.0)
+        for y in 0..n_per_side {
+            for x in 0..n_per_side {
+                let src = (y + n_per_side * x) * n_embd
+                let dst = (x + n_per_side * y) * n_embd
+                for j in 0..n_embd { t[dst + j] = pos[src + j] }
+            }
+        }
+        return img_resize_bilinear_f32(t.view_of(), n_embd, n_per_side, n_per_side, grid_w, grid_h)
+    }
+    img_resize_bilinear_f32(pos, n_embd, n_per_side, n_per_side, grid_w, grid_h)
+}
+
+// ---- attention, rows, norms, activation ----
+
+// CPU attention in the naive accumulation order (the oracle test's
+// reference order): per head, scores = (Q . K) * scale, softmax, then
+// the score-weighted V sum in source order.
+pub fn proj_attention_cpu(q: [f32], k: [f32], v: [f32], n: u64, n_head: u64, d_head: u64, scale: f32) -> Vec<f32> {
+    let e = n_head * d_head
+    let out: Vec<f32> = Vec.filled(n * e, 0.0)
+    for t in 0..n {
+        for hd in 0..n_head {
+            let scores: Vec<f32> = Vec.new()
+            for s in 0..n {
+                let dsum: f32 = 0.0
+                for d in 0..d_head {
+                    dsum = dsum + q[t * e + hd * d_head + d] * k[s * e + hd * d_head + d]
+                }
+                scores.push(dsum * scale)
+            }
+            softmax(mut scores)
+            for d in 0..d_head {
+                let acc: f32 = 0.0
+                for s in 0..n {
+                    acc = acc + scores[s] * v[s * e + hd * d_head + d]
+                }
+                out[t * e + hd * d_head + d] = acc
+            }
+        }
+    }
+    out
+}
+
+pub fn proj_attention_groups(q: [f32], k: [f32], v: [f32], n_tok: u64, n_head: u64, d_head: u64, scale: f32, ranges: Vec<(u64, u64)>) -> Vec<f32> {
+    let e = n_head * d_head
+    if ranges.len() == 1 && ranges[0].0 == 0 && ranges[0].1 == n_tok {
+        return proj_attention_cpu(q, k, v, n_tok, n_head, d_head, scale)
+    }
+    let out: Vec<f32> = Vec.filled(n_tok * e, 0.0)
+    for (a, b) in ranges {
+        if b <= a { continue }
+        let part = proj_attention_cpu(q[a * e..b * e], k[a * e..b * e], v[a * e..b * e], b - a, n_head, d_head, scale)
+        for i in 0..part.len() { out[a * e + i] = part[i] }
+    }
+    out
+}
+
+pub fn proj_rows(out: Vec<f32>, n: u64, dim: u64) -> Vec<Vec<f32>> fails { ProjError } {
+    if out.len() != n * dim {
+        fail .Msg { msg: "encoder output ${out.len()} is not ${n}x${dim}" }
+    }
+    let rows: Vec<Vec<f32>> = Vec.new()
+    for t in 0..n { rows.push(out.slice(t * dim, (t + 1) * dim)) }
+    rows
+}
+
+// Abramowitz-Stegun 7.1.26.
+pub fn proj_erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.3275911 * std.f32.abs(x))
+    let y = 1.0 - (((((1.0614054 * t - 1.4531521) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * std.f32.exp(-x * x)
+    if x >= 0.0 { y } else { -y }
+}
+
+pub fn proj_activate(kind: ClipFfnKind, x: f32) -> f32 {
+    if kind is .Gelu { return gelu(x) }
+    if kind is .GeluErf { return 0.5 * x * (1.0 + proj_erf(x / 1.4142135)) }
+    if kind is .GeluQuick { return gelu_quick(x) }
+    silu(x)
+}
+
+pub fn proj_layer_norm_all(x: [f32], n_embd: u64, w: [f32], b: [f32], eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let rows = x.len() / n_embd
+    for r in 0..rows {
+        let row: Vec<f32> = Vec.filled(n_embd, 0.0)
+        layer_norm(x[r * n_embd..(r + 1) * n_embd], w, b, eps, mut row)
+        for val in row { out.push(val) }
+    }
+    out
+}
+
+pub fn proj_rms_norm_all(x: [f32], n_embd: u64, w: [f32], eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let rows = x.len() / n_embd
+    for r in 0..rows {
+        let row: Vec<f32> = Vec.filled(n_embd, 0.0)
+        rms_norm(x[r * n_embd..(r + 1) * n_embd], w, eps, mut row)
+        for val in row { out.push(val) }
+    }
+    out
+}
+
+// RMS norm over one row, optionally multiplied by w (empty skips it).
+pub fn proj_rms_norm_nw(row: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let ms_sum: f32 = 0.0
+    for val in row { ms_sum = ms_sum + val * val }
+    let s = 1.0 / std.f32.sqrt(ms_sum / row.len().to_f32() + eps)
+    let out: Vec<f32> = Vec.new()
+    if w.is_empty() {
+        for val in row { out.push(val * s) }
+    } else {
+        for i in 0..row.len() { out.push(row[i] * (s * w[i])) }
+    }
+    out
+}
+
+pub fn proj_rms_norm_nw_all(x: [f32], n_embd: u64, eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let rows = x.len() / n_embd
+    for r in 0..rows {
+        let done = proj_rms_norm_nw(x[r * n_embd..(r + 1) * n_embd], x[0..0], eps)
+        for val in done { out.push(val) }
+    }
+    out
+}
+
+// Add the bias tensor's row 0 to every row of the flat tensor.
+pub fn proj_add_bias_rows(mut out: Vec<f32>, bias: Tensor, cols: u64) {
+    let brow = tensor_row(bias, 0)
+    let rows = out.len() / cols
+    for r in 0..rows {
+        for j in 0..cols { out[r * cols + j] = out[r * cols + j] + brow[j] }
+    }
+}
+
+// The rows of a weights Tensor as one flat f32 vector.
+pub fn proj_rows_f32(w: Tensor) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for r in 0..w.rows {
+        let row = tensor_row(w, r)
+        for val in row { out.push(val) }
+    }
+    out
+}
+
+// ---- the OOM classification and GPU state transitions ----
+
+priv fn proj_lower_ascii(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = Vec.new()
+    for c in b { out.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// The string half of is_oom_error over a supplied diagnostic message
+// (the typed downcasts are declared not ported; see the header).
+// Lowering is ASCII-only, which covers the backends' diagnostics.
+pub fn proj_is_oom_error(msg: str) -> bool {
+    let s = proj_lower_ascii(msg.clone()).replace("_", " ")
+    let parts = s.split(":")
+    if parts[parts.len() - 1].trim() == "device memory" { return true }
+    let b = std.bytes.of_str(s.clone())
+    let cur: Vec<u8> = Vec.new()
+    let found = false
+    for i in 0..b.len() + 1 {
+        let at_end = i == b.len()
+        let c = if at_end { 0 } else { b[i] }
+        let alnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+        if !at_end && alnum { cur.push(c) } else {
+            if cur.len() == 3 && cur[0] == 111 && cur[1] == 111 && cur[2] == 109 { found = true }
+            cur.clear()
+        }
+    }
+    if found { return true }
+    let keys = ["out of memory", "outofmemory", "out of device memory", "out of host memory", "allocation failed", "alloc failed", "failed to allocate", "insufficient device memory", "not enough device memory", "device memory exhausted", "hiperrormemoryallocation"]
+    for key in keys { if s.contains(key) { return true } }
+    false
+}
+
+pub struct ProjGpuTarget {
+    pub kind: Option<str>,
+    pub device: u64,
+    pub margin: u64,
+}
+
+// apply_use_gpu: a kind/device change discards the cached backend; a
+// margin-only update keeps it. The backend is Option<Option<handle>>:
+// None = never opened, Some(None) = open failed, Some(Some) = open.
+pub fn proj_apply_use_gpu(at: Option<ProjGpuTarget>, backend: Option<Option<u64>>, move kind: Option<str>, device: u64, margin: u64) -> (Option<ProjGpuTarget>, Option<Option<u64>>) {
+    let backend_out = backend
+    if at is .Some(prev) {
+        if prev.kind != kind || prev.device != device { backend_out = .None }
+    }
+    (.Some(ProjGpuTarget { kind: kind, device: device, margin: margin }), backend_out)
+}
+
+// gpu_failure over a supplied message: OOM drops the backend for a
+// retry; anything else sets the off flag.
+pub fn proj_gpu_failure(backend: Option<u64>, off: bool, msg: str) -> (Option<u64>, bool) {
+    if proj_is_oom_error(msg.clone()) { return (.None, off) }
+    (backend, true)
+}
+
+// encode's dispatch refusal for the unimplemented kind.
+pub fn proj_encode_dispatch(kind: ProjectorKind) -> () fails { ProjError } {
+    if kind is .Glm4V {
+        fail .Msg { msg: "GLM-4V projectors are not implemented yet" }
+    }
+}
+
+// encode_pair's checks.
+pub fn proj_encode_pair_check(kind: ProjectorKind, w0: u64, h0: u64, w1: u64, h1: u64) -> () fails { ProjError } {
+    if !(kind is .Qwen3Vl) {
+        fail .Msg { msg: "video pairs need a qwen3vl_merger projector" }
+    }
+    if w0 != w1 || h0 != h1 {
+        fail .Msg { msg: "video frames differ in size: ${w0}x${h0} vs ${w1}x${h1}" }
+    }
+}
+
+// encode_image's counting half (the encode itself is declared).
+pub fn proj_encode_image_count(c: ClipConfig, pre_w: u64, pre_h: u64) -> (u64, u64) fails { ProjError } {
+    if c.kind is .DeepSeek41V {
+        return (vds_tokens(pre_w, pre_h, clip_merge_align(c)), 1)
+    }
+    proj_count_tokens(c, pre_w, pre_h)?
+}
+
+pub fn proj_encode_image_check(feats: u64, nx: u64, ny: u64) -> () fails { ProjError } {
+    if feats != nx * ny {
+        fail .Msg { msg: "encoder returned ${feats} tokens, expected ${nx}x${ny}" }
+    }
+}
+
+// ---- tests ----
+
+priv fn proj_near(a: f32, b: f32, tol: f32) -> bool { std.f32.abs(a - b) < tol }
+
+priv fn proj_test_cfg(kind: ProjectorKind) -> ClipConfig {
+    let mean: Vec<f32> = Vec.new()
+    mean.push(0.5); mean.push(0.5); mean.push(0.5)
+    let stdv: Vec<f32> = Vec.new()
+    stdv.push(0.5); stdv.push(0.5); stdv.push(0.5)
+    ClipConfig {
+        kind: kind, ffn: .Gelu, norm_rms: false, merge: .SpatialReorder, rope_theta: 10000.0,
+        arch: "clip", projector_type: "qwen3vl_merger",
+        n_embd: 8, n_head: 2, n_head_kv: 2, d_head: 4, n_layer: 1, n_ff: 100,
+        image_size: 0, patch_size: 2, n_merge: 2, eps: 0.00001, projection_dim: 6,
+        image_mean: mean, image_std: stdv, use_gelu: false,
+        image_min_pixels: 0, image_max_pixels: 100000000, deepstack: Vec.new(),
+    }
+}
+
+priv fn proj_err_is(e: ProjError, want: str) -> bool {
+    if e is .Msg { msg } { return msg == want }
+    false
+}
+
+test "proj legacy muse transposes positions before resizing" {
+    // Ported verbatim from the oracle's
+    // legacy_muse_transposes_positions_before_resizing.
+    let grid: Vec<f32> = Vec.new()
+    for v in [1.0f32, 2.0, 3.0, 4.0] { grid.push(v) }
+    let t: Vec<f32> = Vec.new()
+    for v in [1.0f32, 3.0, 2.0, 4.0] { t.push(v) }
+    assert proj_muse_positions(grid.view_of(), 1, 2, 3, 2, true) == img_resize_bilinear_f32(t.view_of(), 1, 2, 2, 3, 2)
+    assert proj_muse_positions(grid.view_of(), 1, 2, 3, 2, false) == img_resize_bilinear_f32(grid.view_of(), 1, 2, 2, 3, 2)
+}
+
+test "proj detects oom errors" {
+    // Ported verbatim from the oracle's detects_oom_errors (the string
+    // cases; the typed downcast cases stay Rust-side).
+    assert proj_is_oom_error("CUDA_ERROR_OUT_OF_MEMORY")
+    assert proj_is_oom_error("alloc failed: out of memory")
+    assert proj_is_oom_error("VK_ERROR_OUT_OF_DEVICE_MEMORY")
+    assert !proj_is_oom_error("vit_attn: head dim 256 not supported")
+}
+
+priv fn proj_target_is(at: Option<ProjGpuTarget>, kind: Option<str>, device: u64, margin: u64) -> bool {
+    if at is .Some(t) { return t.kind == kind && t.device == device && t.margin == margin }
+    false
+}
+
+test "proj use gpu updates margin and resets backend on target change" {
+    // Ported verbatim from the oracle's
+    // use_gpu_updates_margin_and_resets_backend_on_target_change,
+    // with u64 handles standing in for the backend.
+    let at: Option<ProjGpuTarget> = .None
+    let backend: Option<Option<u64>> = .None
+    let (at1, be1) = proj_apply_use_gpu(at, backend, .None, 0, 512 << 20)
+    assert proj_target_is(at1, .None, 0, 512 << 20)
+    assert be1 is .None
+    let backend2: Option<Option<u64>> = .Some(.Some(42))
+    let (at2, be2) = proj_apply_use_gpu(at1, backend2, .None, 0, 256 << 20)
+    assert proj_target_is(at2, .None, 0, 256 << 20)
+    assert be2 == .Some(.Some(42))
+    let (at3, be3) = proj_apply_use_gpu(at2, be2, .None, 1, 1024 << 20)
+    assert proj_target_is(at3, .None, 1, 1024 << 20)
+    assert be3 is .None
+    let backend4: Option<Option<u64>> = .Some(.None)
+    let (at4, be4) = proj_apply_use_gpu(at3, backend4, .Some("vulkan"), 1, 0)
+    assert proj_target_is(at4, .Some("vulkan"), 1, 0)
+    assert be4 is .None
+}
+
+test "proj allocation failures discard backend for retry" {
+    // Ported from the oracle's
+    // allocation_failures_discard_backend_for_retry (string messages;
+    // the ash::vk typed case stays Rust-side).
+    for msg in ["memory allocation failed", "OOM", "allocation failed", "insufficient device memory", "device memory"] {
+        let (backend, off) = proj_gpu_failure(.Some(7), false, msg)
+        assert backend is .None && !off
+    }
+    let (backend2, off2) = proj_gpu_failure(.Some(7), false, "invalid device memory address")
+    assert backend2 is .Some(7) && off2
+}
+
+test "proj attention cpu matches reference" {
+    // Ported verbatim from the oracle's attention_cpu_matches_reference.
+    let (n, n_head, d_head) = (73u64, 4u64, 72u64)
+    let scale = 1.0 / std.f32.sqrt(d_head.to_f32())
+    let len = n * n_head * d_head
+    let q: Vec<f32> = Vec.new()
+    let k: Vec<f32> = Vec.new()
+    let v: Vec<f32> = Vec.new()
+    for i in 0..len { q.push(((i * 17 + 3) % 97).to_f32() * 0.01 - 0.5) }
+    for i in 0..len { k.push(((i * 31 + 7) % 89).to_f32() * 0.01 - 0.4) }
+    for i in 0..len { v.push(((i * 13 + 5) % 83).to_f32() * 0.01 - 0.3) }
+    let got = proj_attention_cpu(q.view_of(), k.view_of(), v.view_of(), n, n_head, d_head, scale)
+    let e = n_head * d_head
+    let max_err: f32 = 0.0
+    for t in 0..n {
+        for hd in 0..n_head {
+            let scores: Vec<f32> = Vec.new()
+            for s in 0..n {
+                let dsum: f32 = 0.0
+                for d in 0..d_head { dsum = dsum + q[t * e + hd * d_head + d] * k[s * e + hd * d_head + d] }
+                scores.push(dsum * scale)
+            }
+            softmax(mut scores)
+            for d in 0..d_head {
+                let acc: f32 = 0.0
+                for s in 0..n { acc = acc + scores[s] * v[s * e + hd * d_head + d] }
+                let err = std.f32.abs(got[t * e + hd * d_head + d] - acc)
+                if err > max_err { max_err = err }
+            }
+        }
+    }
+    assert max_err < 0.00001
+}
+
+test "proj preprocess count and vram shapes" {
+    let c = proj_test_cfg(.Qwen3Vl)
+    assert proj_count_tokens(c, 8, 4)? == (2, 1)
+    // generic preprocess: 4x4 stays 4x4, values are px / 255 with the
+    // zero-mean unit-std config below
+    let c2 = proj_test_cfg(.Qwen3Vl)
+    let px: Vec<u8> = Vec.filled(4 * 4 * 3, 255)
+    let img = proj_preprocess(c2, VisRgb { width: 4, height: 4, px: px })?
+    assert img.width == 4 && img.height == 4
+    assert proj_near(img.rgb[0], 1.0, 0.00001)
+    // vram: Qwen3Vl with n_embd 8, n_ff 100 -> ff 128, patches 24
+    assert proj_vram_bytes(c, 2, 3) == 134242048
+    let c3 = proj_test_cfg(.Gemma4V)
+    assert proj_vram_bytes(c3, 2, 3) == 134220800
+    // merge shape
+    let pre = PreprocessedImage { width: 4, height: 4, rgb: Vec.new() }
+    assert proj_merge_shape(c, pre)? == (2, 2, 1, 1)
+    let bad = PreprocessedImage { width: 6, height: 4, rgb: Vec.new() }
+    let refused = try { proj_merge_shape(c, bad)?; false } catch { e => proj_err_is(e, "image 6x4 is not aligned to 4") }
+    assert refused
+}
+
+test "proj inkling preprocess pads with minus one then normalises" {
+    let c = proj_test_cfg(.Inkling2V)
+    let px: Vec<u8> = Vec.filled(4 * 4 * 3, 255)
+    let img = proj_preprocess(c, VisRgb { width: 4, height: 4, px: px })?
+    assert img.width == 4 && img.height == 4
+    // (255 - 0.5 * 255) / (0.5 * 255) = 1
+    assert proj_near(img.rgb[0], 1.0, 0.00001)
+    assert proj_near(img.rgb[47], 1.0, 0.00001)
+    // a 2x2 image aligns up to 4x4; the pasted corner is the source,
+    // the rest stays at the -1 pad, normalised to -1 here as well:
+    // (0 - 127.5) / 127.5 = -1 for a black source pixel and the pad.
+    let px2: Vec<u8> = Vec.filled(2 * 2 * 3, 0)
+    let img2 = proj_preprocess(c, VisRgb { width: 2, height: 2, px: px2 })?
+    assert img2.width == 4 && img2.height == 4
+    assert proj_near(img2.rgb[0], -1.0, 0.00001)
+    // the pad pixel is -1.0 on the 0..255 scale: (-1 - 127.5) / 127.5
+    assert proj_near(img2.rgb[(3 * 4 + 3) * 3], -1.0078431, 0.0001)
+}
+
+test "proj rows activate and pair checks" {
+    let flat: Vec<f32> = Vec.new()
+    for v in [1.0f32, 2.0, 3.0, 4.0] { flat.push(v) }
+    let rows = proj_rows(flat, 2, 2)?
+    assert rows.len() == 2 && rows[0][1] == 2.0 && rows[1][0] == 3.0
+    let bad = try { proj_rows(flat, 3, 2)?; false } catch { e => proj_err_is(e, "encoder output 4 is not 3x2") }
+    assert bad
+    assert proj_activate(.GeluErf, 0.0) == 0.0
+    assert proj_near(proj_erf(1.0), 0.8427008, 0.00001)
+    assert proj_activate(.Silu, 0.0) == 0.0
+    let glm = try { proj_encode_dispatch(.Glm4V)?; false } catch { e => proj_err_is(e, "GLM-4V projectors are not implemented yet") }
+    assert glm
+    proj_encode_dispatch(.Qwen3Vl)?
+    let pair_bad = try { proj_encode_pair_check(.Qwen3Vl, 4, 4, 4, 5)?; false } catch { e => proj_err_is(e, "video frames differ in size: 4x4 vs 4x5") }
+    assert pair_bad
+    let count_bad = try { proj_encode_image_check(3, 2, 2)?; false } catch { e => proj_err_is(e, "encoder returned 3 tokens, expected 2x2") }
+    assert count_bad
+}
