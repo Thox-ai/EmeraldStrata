@@ -1,0 +1,253 @@
+// EmeraldStrata — emerald/src/kolibri_mod.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/kolibri/mod.rs (91 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 22): the family's CONFIG surface is
+// ported completely — ARCH ("kolibri1", read from the oracle
+// source), N_SINK / N_RECENT, KolibriConfig and
+// kolibri_config_from_gguf in full (the per-layer metadata
+// coverage check, the MoE variant gate, the attention shape
+// gate, the per-layer indexer / K/V-source validation loop
+// with its `seen` accumulator, and n_vocab from the
+// token_embd tensor's dims), all with the oracle's error
+// strings. n_ctx goes through kolibri_ctx_limit
+// (crate::ctx_limit over a supplied --ctx global override;
+// the process global itself is not ported). The oracle file
+// has no Rust tests; the tests below are the port's own,
+// over in-memory fixtures carrying the metadata the
+// derivation reads.
+//
+// Declared differences (honest, not silent):
+//   - anyhow::Result becomes `fails { KolibriError }` with
+//     the oracle's message text carried in Msg (the config
+//     ports' convention); a missing or mistyped key fails
+//     with the key name, as the oracle's with_context does.
+//   - The submodule declarations (chat, forward) are family
+//     wiring, not values: the ported family modules live
+//     flat in emerald/src.
+
+namespace emeraldstrata
+
+pub enum KolibriError {
+    Msg { msg: str },
+}
+
+// GGUF architecture of Aleph Alpha Kolibri 1.1.
+pub const KOLIBRI_ARCH: str = "kolibri1"
+
+// Keys every sparse query attends: the first N_SINK
+// positions and its last N_RECENT.
+pub const KOLIBRI_N_SINK: u64 = 8
+pub const KOLIBRI_N_RECENT: u64 = 128
+
+@derive(Show)
+pub struct KolibriConfig {
+    pub n_layer: u64,
+    pub n_ctx: u64,
+    pub n_embd: u64,
+    pub n_vocab: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub n_expert: u64,
+    pub n_used: u64,
+    // Leading layers with a dense FFN instead of the MoE.
+    pub n_dense: u64,
+    // Sliding-window layers (the others are sparse).
+    pub swa: Vec<bool>,
+    pub n_swa: u64,
+    // Sparse layers that choose the pool of keys.
+    pub indexer: Vec<bool>,
+    // The layer whose K/V a layer attends.
+    pub kv_src: Vec<u64>,
+    pub top_k: u64,
+    pub block: u64,
+    pub pool_blocks: u64,
+}
+
+// crate::ctx_limit: the --ctx global when set, else the
+// trained context.
+pub fn kolibri_ctx_limit(global_override: u64, trained: u64) -> u64 {
+    if global_override == 0 { trained } else { global_override }
+}
+
+priv fn kolibri_key(s: str) -> str {
+    "${KOLIBRI_ARCH}.${s}"
+}
+
+priv fn kolibri_u(g: Gguf, s: str) -> u64 fails { KolibriError } {
+    let key = kolibri_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_u64() is .Some(n) { n } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn kolibri_f(g: Gguf, s: str) -> f32 fails { KolibriError } {
+    let key = kolibri_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_f32() is .Some(x) { x } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+priv fn kolibri_arr_u(g: Gguf, s: str) -> Vec<u64> fails { KolibriError } {
+    let key = kolibri_key(s)
+    if g.meta.lookup(key.clone()) is .Some(v) {
+        if v.as_arr() is .Some(a) {
+            let out: Vec<u64> = Vec.new()
+            for x in a {
+                if x.as_u64() is .Some(m) { out.push(m) } else { fail .Msg { msg: key } }
+            }
+            out
+        } else { fail .Msg { msg: key } }
+    } else {
+        fail .Msg { msg: key }
+    }
+}
+
+pub fn kolibri_config_from_gguf(g: Gguf, ctx_global: u64) -> KolibriConfig fails { KolibriError } {
+    let n_layer = kolibri_u(g, "block_count")?
+    let swa_raw = kolibri_arr_u(g, "attention.sliding_window_pattern")?
+    let swa: Vec<bool> = Vec.new()
+    for v in swa_raw { swa.push(v != 0) }
+    let indexer_raw = kolibri_arr_u(g, "attention.indexer.types")?
+    let indexer: Vec<bool> = Vec.new()
+    for v in indexer_raw { indexer.push(v != 0) }
+    let kv_src = kolibri_arr_u(g, "attention.kv_source_map")?
+    let head_dim = kolibri_u(g, "attention.key_length")?
+    let n_head = kolibri_u(g, "attention.head_count")?
+    let n_head_kv = kolibri_u(g, "attention.head_count_kv")?
+    if !(swa.len() == n_layer && indexer.len() == n_layer && kv_src.len() == n_layer) {
+        fail .Msg { msg: "per-layer metadata does not cover ${n_layer} layers" }
+    }
+    if !(kolibri_u(g, "expert_gating_func")? == 2 && kolibri_u(g, "expert_shared_count")? == 1 && kolibri_u(g, "expert_weights_norm")? == 0) {
+        fail .Msg { msg: "unsupported Kolibri MoE variant" }
+    }
+    if !(head_dim % 16 == 0 && kolibri_u(g, "attention.value_length")? == head_dim && kolibri_u(g, "rope.dimension_count")? == head_dim && n_head % n_head_kv == 0) {
+        fail .Msg { msg: "unsupported Kolibri attention shape" }
+    }
+    let seen = false
+    for il in 0..n_layer {
+        let src = kv_src[il]
+        let ok = src <= il && kv_src[src] == src && swa[src] == swa[il] && (!swa[il] || (src == il && !indexer[il])) && (swa[il] || indexer[il] || seen)
+        if !ok { fail .Msg { msg: "layer ${il}: invalid indexer or K/V source" } }
+        seen = seen || indexer[il]
+    }
+    let n_vocab = if g.tensors.lookup("token_embd.weight") is .Some(t) { t.dims[1] } else { fail .Msg { msg: "missing token_embd.weight" } }
+    KolibriConfig {
+        n_layer: n_layer,
+        n_ctx: kolibri_ctx_limit(ctx_global, kolibri_u(g, "context_length")?),
+        n_embd: kolibri_u(g, "embedding_length")?,
+        n_vocab: n_vocab,
+        n_head: n_head,
+        n_head_kv: n_head_kv,
+        head_dim: head_dim,
+        rope_base: kolibri_f(g, "rope.freq_base")?,
+        eps: kolibri_f(g, "attention.layer_norm_rms_epsilon")?,
+        n_expert: kolibri_u(g, "expert_count")?,
+        n_used: kolibri_u(g, "expert_used_count")?,
+        n_dense: kolibri_u(g, "leading_dense_block_count")?,
+        swa: swa,
+        n_swa: kolibri_u(g, "attention.sliding_window")?,
+        indexer: indexer,
+        kv_src: kv_src,
+        top_k: kolibri_u(g, "attention.indexer.top_k")?,
+        block: kolibri_u(g, "attention.indexer.candidate_block_size")?,
+        pool_blocks: kolibri_u(g, "attention.indexer.candidate_top_k_blocks")?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (the port's own; the oracle file has no Rust tests).
+// ---------------------------------------------------------------------------
+
+priv fn kolibri_test_gguf() -> Gguf {
+    let meta: Map<str, Value> = Map.new()
+    meta.insert(kolibri_key("block_count"), .U32(3))
+    meta.insert(kolibri_key("embedding_length"), .U32(64))
+    meta.insert(kolibri_key("context_length"), .U32(4096))
+    meta.insert(kolibri_key("attention.key_length"), .U32(32))
+    meta.insert(kolibri_key("attention.value_length"), .U32(32))
+    meta.insert(kolibri_key("rope.dimension_count"), .U32(32))
+    meta.insert(kolibri_key("attention.head_count"), .U32(4))
+    meta.insert(kolibri_key("attention.head_count_kv"), .U32(2))
+    meta.insert(kolibri_key("rope.freq_base"), .F32(10000.0))
+    meta.insert(kolibri_key("attention.layer_norm_rms_epsilon"), .F32(0.00001))
+    meta.insert(kolibri_key("expert_count"), .U32(8))
+    meta.insert(kolibri_key("expert_used_count"), .U32(2))
+    meta.insert(kolibri_key("leading_dense_block_count"), .U32(1))
+    meta.insert(kolibri_key("attention.sliding_window"), .U32(512))
+    meta.insert(kolibri_key("attention.indexer.top_k"), .U32(4))
+    meta.insert(kolibri_key("attention.indexer.candidate_block_size"), .U32(16))
+    meta.insert(kolibri_key("attention.indexer.candidate_top_k_blocks"), .U32(3))
+    meta.insert(kolibri_key("expert_gating_func"), .U32(2))
+    meta.insert(kolibri_key("expert_shared_count"), .U32(1))
+    meta.insert(kolibri_key("expert_weights_norm"), .U32(0))
+    let pat: Vec<Value> = Vec.new()
+    pat.push(.U32(1))
+    pat.push(.U32(0))
+    pat.push(.U32(0))
+    meta.insert(kolibri_key("attention.sliding_window_pattern"), .Arr(pat))
+    let idx: Vec<Value> = Vec.new()
+    idx.push(.U32(0))
+    idx.push(.U32(1))
+    idx.push(.U32(0))
+    meta.insert(kolibri_key("attention.indexer.types"), .Arr(idx))
+    let src: Vec<Value> = Vec.new()
+    src.push(.U32(0))
+    src.push(.U32(1))
+    src.push(.U32(1))
+    meta.insert(kolibri_key("attention.kv_source_map"), .Arr(src))
+    let tensors: Map<str, TensorInfo> = Map.new()
+    tensors.insert("token_embd.weight", TensorInfo { name: "token_embd.weight", dims: [64, 100], ty: 0, offset: 0, file: 0 })
+    Gguf { moe: moe_options_default(), meta: meta, tensors: tensors, data: [], data_offset: 0 }
+}
+
+priv fn kolibri_err(g: Gguf) -> str {
+    try { kolibri_config_from_gguf(g, 0)?; "" } catch { KolibriError.Msg { msg } => msg }
+}
+
+test "kolibri config derives the layer plan" {
+    let c = kolibri_config_from_gguf(kolibri_test_gguf(), 0)?
+    assert c.n_layer == 3 && c.n_embd == 64 && c.n_vocab == 100
+    assert c.n_ctx == 4096
+    assert c.n_head == 4 && c.n_head_kv == 2 && c.head_dim == 32
+    assert c.swa[0] && !c.swa[1] && !c.swa[2]
+    assert !c.indexer[0] && c.indexer[1] && !c.indexer[2]
+    assert c.kv_src[0] == 0 && c.kv_src[1] == 1 && c.kv_src[2] == 1
+    assert c.top_k == 4 && c.block == 16 && c.pool_blocks == 3
+    assert c.n_expert == 8 && c.n_used == 2 && c.n_dense == 1 && c.n_swa == 512
+    let c2 = kolibri_config_from_gguf(kolibri_test_gguf(), 8192)?
+    assert c2.n_ctx == 8192
+}
+
+test "kolibri config rejects bad files" {
+    assert kolibri_err(kolibri_test_gguf()) == ""
+    let g = kolibri_test_gguf()
+    g.meta.insert(kolibri_key("expert_gating_func"), .U32(1))
+    assert kolibri_err(g) == "unsupported Kolibri MoE variant"
+    let g2 = kolibri_test_gguf()
+    g2.meta.insert(kolibri_key("attention.value_length"), .U32(64))
+    assert kolibri_err(g2) == "unsupported Kolibri attention shape"
+    let g3 = kolibri_test_gguf()
+    let bad: Vec<Value> = Vec.new()
+    bad.push(.U32(0))
+    bad.push(.U32(1))
+    bad.push(.U32(0))
+    g3.meta.insert(kolibri_key("attention.kv_source_map"), .Arr(bad))
+    assert kolibri_err(g3) == "layer 2: invalid indexer or K/V source"
+    let g4 = kolibri_test_gguf()
+    let short: Vec<Value> = Vec.new()
+    short.push(.U32(1))
+    short.push(.U32(0))
+    g4.meta.insert(kolibri_key("attention.sliding_window_pattern"), .Arr(short))
+    assert kolibri_err(g4) == "per-layer metadata does not cover 3 layers"
+}

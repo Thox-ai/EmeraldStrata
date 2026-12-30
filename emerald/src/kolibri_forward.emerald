@@ -1,0 +1,488 @@
+// EmeraldStrata — emerald/src/kolibri_forward.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/kolibri/forward.rs (743 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 22): the PURE / HOST CORE is ported
+// completely —
+//   - kolibri_e4m3 / kolibri_e2m1 / kolibri_round_nvfp4:
+//     ggml's NVFP4 rounding (E4M3 block scale, E2M1 values,
+//     ties to even), bit-exact against the oracle's test.
+//   - kolibri_rope_tab / kolibri_rope: the NeoX RoPE table
+//     (ggml's running product for the angle) and rotation.
+//   - kolibri_route: the sigmoid router — the bias only
+//     picks (descending total order, ties to the lower
+//     index), the weight is the sigmoid of the logit.
+//   - kolibri_top_n and kolibri_select: the sparse key
+//     selection (sinks + top_k candidates + recent window,
+//     the indexer pool of best complete blocks carried to
+//     the sparse layers that follow). The score and
+//     block-score closures of the oracle arrive as supplied
+//     score tables indexed by position / block, the ports'
+//     supplied-parameter rule; the pool is returned
+//     alongside the selection (the oracle mutates it
+//     through a reference).
+//   - kolibri_head_group: the CPU softmax attention over
+//     f16 key/value rows (the oracle's dots_h / mix_h in
+//     their scalar form: widening dots in index order, the
+//     max-subtracted softmax, the p-weighted value mix).
+//     On this host the oracle itself runs those scalar
+//     forms (the FMA paths are x86-gated).
+//   - kolibri_balance: the cpu_share adaptation step of
+//     ffn's GPU/CPU split, over supplied times.
+//   The oracle's pure tests are ported VERBATIM
+//   (nvfp4_rounding_follows_ggml, rope_is_neox,
+//   sparse_selection, routing_adds_the_bias_only_to_pick).
+//
+// Declared differences (honest, not silent):
+//   - kolibri_top_n full-sorts where the oracle uses
+//     select_nth_unstable + truncate (the gigachat4
+//     precedent): when the input fits, the oracle returns
+//     it in input order and this port returns it ranked;
+//     both callers (the picks and the pool blocks) sort
+//     the result, so kolibri_select's output is identical.
+//   - 2f32.powi in e4m3 is a multiply/divide loop: exact
+//     for powers of two, no powi rounding question.
+//   - The in-place slice functions of the oracle
+//     (round_nvfp4, rope) return the updated vector.
+//
+// NOT PORTED (declared): KolibriModel and everything that
+// runs it — new (deepseek::mat Mat loading), attention,
+// ffn, ffn_batch, forward, step, prefill (Mat matvecs, the
+// GPU attention paths through deepseek::mat attn_rows /
+// attn_sel, rayon, prefetch), tr (env-gated trace / dump
+// IO), and share() (env vars, a OnceLock, dev_info). The
+// oracle's two GPU tests (gpu_window_attention_matches_cpu,
+// gpu_list_attention_matches_cpu) stay Rust-side: they call
+// the deepseek::mat device functions and skip without a
+// GPU; the CPU reference they check against is
+// kolibri_head_group, covered here by the port's own test
+// derived from its definition. No device execution is
+// claimed; no GPU exists on the host.
+
+namespace emeraldstrata
+
+// ---------------------------------------------------------------------------
+// NVFP4 rounding (ggml round_nvfp4).
+// ---------------------------------------------------------------------------
+
+// The E4M3 value nearest to `x` > 0 (ties to even), as ggml
+// encodes and decodes the NVFP4 block scale.
+pub fn kolibri_e4m3(x: f32) -> f32 {
+    if x >= 448.0 { return 448.0 }
+    if x < 0.015625 { return std.f32.round_ties_even(x * 512.0) / 512.0 }
+    let b = std.f32.to_bits(x)
+    let frac = std.f32.from_bits((b & 0x7fffff) | 0x3f800000) - 1.0
+    let e = (b >> 23).to_i64() - 127
+    let p: f32 = 1.0
+    let i = 0i64
+    while i < e { p = p * 2.0; i = i + 1i64 }
+    while i > e { p = p / 2.0; i = i - 1i64 }
+    let scaled = (1.0 + std.f32.round_ties_even(frac * 8.0) / 8.0) * p
+    if scaled < 448.0 { scaled } else { 448.0 }
+}
+
+// Nearest E2M1 value, ties to even, saturated at 6.
+pub fn kolibri_e2m1(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let r: f32 = if a <= 0.25 { 0.0 } else if a < 0.75 { 0.5 } else if a <= 1.25 { 1.0 } else if a < 1.75 { 1.5 }
+        else if a <= 2.5 { 2.0 } else if a < 3.5 { 3.0 } else if a <= 5.0 { 4.0 } else { 6.0 }
+    if std.f32.to_bits(x) >= 2147483648 { -r } else { r }
+}
+
+// ggml `round_nvfp4`: every block of 16 values becomes
+// E2M1 values times one E4M3 scale. A trailing partial
+// block is untouched (the oracle's chunks_exact).
+pub fn kolibri_round_nvfp4(x: Vec<f32>) -> Vec<f32> {
+    let out = x.clone()
+    let nblocks = x.len() / 16
+    for g in 0..nblocks {
+        let base = g * 16
+        let amax = 0.0
+        for i in 0..16 { amax = std.f32.max(amax, std.f32.abs(out[base + i])) }
+        let s0 = amax / 6.0
+        let scale = kolibri_e4m3(if s0 > 0.001953125 { s0 } else { 0.001953125 })
+        for i in 0..16 { out[base + i] = kolibri_e2m1(out[base + i] / scale) * scale }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RoPE.
+// ---------------------------------------------------------------------------
+
+// (cos, sin) of a position's rotations, with ggml's
+// running product for the angle.
+pub fn kolibri_rope_tab(pos: u64, n: u64, base: f32) -> Vec<(f32, f32)> {
+    let scale = std.f32.pow(base, -2.0 / n.to_f32())
+    let theta = pos.to_f32()
+    let out: Vec<(f32, f32)> = Vec.new()
+    for _ in 0..n / 2 {
+        out.push((std.f32.cos(theta), std.f32.sin(theta)))
+        theta = theta * scale
+    }
+    out
+}
+
+// NeoX RoPE of one head: dimension i pairs with i + n/2.
+pub fn kolibri_rope(x: Vec<f32>, tab: Vec<(f32, f32)>) -> Vec<f32> {
+    let out = x.clone()
+    let h = tab.len()
+    for i in 0..h {
+        let (c, s) = tab[i]
+        let a = x[i]
+        let b = x[i + h]
+        out[i] = a * c - b * s
+        out[i + h] = a * s + b * c
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Routing and sparse selection.
+// ---------------------------------------------------------------------------
+
+pub fn kolibri_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+// Rust f32::total_cmp as an order-preserving u64 key (the
+// ops port's construction): values with the sign bit set
+// order by inverted bits, others by bits with the sign
+// bit set. Exact for NaN and signed zeros.
+priv fn kolibri_total_order_key(x: f32) -> u64 {
+    let bits = std.f32.to_bits(x)
+    if bits >= 2147483648 { (4294967295 - bits).to_u64() } else { (bits + 2147483648).to_u64() }
+}
+
+// Descending total order, ties to the lower index.
+priv fn kolibri_rank_cmp(pa: f32, a: u64, pb: f32, b: u64) -> Ordering {
+    let ka = kolibri_total_order_key(pa)
+    let kb = kolibri_total_order_key(pb)
+    if kb != ka { if ka > kb { .Less } else { .Greater } } else if a != b { if a < b { .Less } else { .Greater } } else { .Equal }
+}
+
+// The routed experts of one token, best first: the bias
+// only picks, the weight is the sigmoid of the logit.
+pub fn kolibri_route(logits: Vec<f32>, bias: Vec<f32>, n_used: u64) -> Vec<(u64, f32)> {
+    let sel: Vec<u64> = Vec.new()
+    for i in 0..logits.len() { sel.push(i) }
+    sel.sort_by({ (a, b) -> Ordering => kolibri_rank_cmp(logits[a] + bias[a], a, logits[b] + bias[b], b) })
+    let take = if n_used < sel.len() { n_used } else { sel.len() }
+    let out: Vec<(u64, f32)> = Vec.new()
+    for i in 0..take {
+        let e = sel[i]
+        out.push((e, kolibri_sigmoid(logits[e])))
+    }
+    out
+}
+
+// The `n` best of `scored` (score, index): highest score
+// first, the lower index on a tie. Returns the indices.
+pub fn kolibri_top_n(scored: Vec<(f32, u32)>, n: u64) -> Vec<u32> {
+    let s = scored.clone()
+    s.sort_by({ (a, b) -> Ordering => kolibri_rank_cmp(a.0, a.1.to_u64(), b.0, b.1.to_u64()) })
+    let take = if n < s.len() { n } else { s.len() }
+    let out: Vec<u32> = Vec.new()
+    for i in 0..take { out.push(s[i].1) }
+    out
+}
+
+priv fn kolibri_sort_u32(v: Vec<u32>) -> Vec<u32> {
+    let out = v.clone()
+    out.sort_by({ (a, b) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    out
+}
+
+// The positions a sparse query at `pos` attends,
+// ascending, or None for all of them; the second return is
+// the pool after this call. `scores` rates a position's
+// routing key and `block_scores` a block's mean key, both
+// indexed from 0 (the oracle's closures as supplied
+// tables). A query attends its first N_SINK and last
+// N_RECENT positions and the top_k best of the candidates
+// between them. On an indexer layer the candidates of a
+// long context are narrowed to the pool_blocks best
+// complete blocks first; the pool carries them to the
+// sparse layers that follow (None: every candidate).
+pub fn kolibri_select(cfg: KolibriConfig, indexer: bool, pos: u64, move pool: Option<Vec<u32>>, scores: Vec<f32>, block_scores: Vec<f32>) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
+    if pos < KOLIBRI_N_SINK + KOLIBRI_N_RECENT + cfg.top_k { return (.None, pool) }
+    let last = (pos - KOLIBRI_N_RECENT).to_u32()
+    let new_pool = pool
+    if indexer {
+        let live = (pos + 1) / cfg.block
+        new_pool = if live > cfg.pool_blocks {
+            let bs: Vec<(f32, u32)> = Vec.new()
+            for j in 0..live { bs.push((block_scores[j], j.to_u32())) }
+            let b = kolibri_sort_u32(kolibri_top_n(bs, cfg.pool_blocks))
+            let out: Vec<u32> = Vec.new()
+            for j in b {
+                let lo = j * cfg.block.to_u32()
+                let hi = (j + 1) * cfg.block.to_u32()
+                let p = lo
+                while p < hi {
+                    if p >= KOLIBRI_N_SINK.to_u32() && p <= last { out.push(p) }
+                    p = p + 1
+                }
+            }
+            .Some(out)
+        } else { .None }
+    }
+    let scored: Vec<(f32, u32)> = Vec.new()
+    if new_pool is .Some(p) {
+        if p.len() <= cfg.top_k {
+            for c in p { scored.push((0.0, c)) }
+        } else {
+            for c in p { scored.push((scores[c.to_u64()], c)) }
+        }
+    } else {
+        let c = KOLIBRI_N_SINK.to_u32()
+        while c <= last {
+            scored.push((scores[c.to_u64()], c))
+            c = c + 1
+        }
+    }
+    let picks = kolibri_sort_u32(kolibri_top_n(scored, cfg.top_k))
+    let out: Vec<u32> = Vec.new()
+    for i in 0..KOLIBRI_N_SINK { out.push(i.to_u32()) }
+    for p in picks { out.push(p) }
+    let p = last + 1
+    let pos32 = pos.to_u32()
+    while p <= pos32 {
+        out.push(p)
+        p = p + 1
+    }
+    (.Some(out), new_pool)
+}
+
+// ---------------------------------------------------------------------------
+// CPU attention core and the share adaptation.
+// ---------------------------------------------------------------------------
+
+// Softmax attention of `n` query heads `q` over the f16
+// key rows `k` with values `v`: the oracle's head_group,
+// returning the zeroed output filled.
+pub fn kolibri_head_group(q: Vec<f32>, k: Vec<f16>, v: Vec<f16>, hd: u64, scale: f32) -> Vec<f32> {
+    let nk = k.len() / hd
+    let n = q.len() / hd
+    let p: Vec<f32> = Vec.filled(n * nk, 0.0)
+    for j in 0..n {
+        for a in 0..nk {
+            let d = 0.0
+            for i in 0..hd { d = d + std.f16.to_f32(k[a * hd + i]) * q[j * hd + i] }
+            p[j * nk + a] = scale * d
+        }
+    }
+    for j in 0..n {
+        let mx = std.f32.from_bits(0xff7fffff)
+        for a in 0..nk { mx = std.f32.max(mx, p[j * nk + a]) }
+        let z = 0.0
+        for a in 0..nk {
+            let e = std.f32.exp(p[j * nk + a] - mx)
+            p[j * nk + a] = e
+            z = z + e
+        }
+        for a in 0..nk { p[j * nk + a] = p[j * nk + a] / z }
+    }
+    let o: Vec<f32> = Vec.filled(q.len(), 0.0)
+    for a in 0..nk {
+        for j in 0..n {
+            let w = p[j * nk + a]
+            for i in 0..hd { o[j * hd + i] = o[j * hd + i] + w * std.f16.to_f32(v[a * hd + i]) }
+        }
+    }
+    o
+}
+
+// Move the CPU share toward the side that finished first
+// (tg, tc: seconds the GPU and the CPU side took): the
+// oracle's balance over a supplied current share.
+pub fn kolibri_balance(share: f32, tg: f32, tc: f32) -> f32 {
+    if tg + tc > 0.0 {
+        let next = share + 0.1 * (tg - tc) / (tg + tc)
+        if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+    } else { share }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's pure tests VERBATIM, plus the port's
+// own head_group / balance tests derived from the
+// definitions.
+// ---------------------------------------------------------------------------
+
+test "kolibri nvfp4 rounding follows ggml" {
+    // Scales: the subnormal floor, a tie in the mantissa
+    // (to even), a carry into the exponent, saturation.
+    let e4_cases: Vec<(f32, f32)> = Vec.new()
+    e4_cases.push((0.001953125, 0.001953125))
+    e4_cases.push((0.01, 5.0 / 512.0))
+    e4_cases.push((1.0625, 1.0))
+    e4_cases.push((1.1875, 1.25))
+    e4_cases.push((1.96875, 2.0))
+    e4_cases.push((1000.0, 448.0))
+    e4_cases.push((0.3, 0.3125))
+    for (x, want) in e4_cases { assert kolibri_e4m3(x) == want }
+    let e2_cases: Vec<(f32, f32)> = Vec.new()
+    e2_cases.push((0.25, 0.0))
+    e2_cases.push((0.26, 0.5))
+    e2_cases.push((-0.75, -1.0))
+    e2_cases.push((1.25, 1.0))
+    e2_cases.push((1.75, 2.0))
+    e2_cases.push((2.5, 2.0))
+    e2_cases.push((3.5, 4.0))
+    e2_cases.push((5.0, 4.0))
+    e2_cases.push((5.1, 6.0))
+    e2_cases.push((-9.0, -6.0))
+    for (x, want) in e2_cases { assert kolibri_e2m1(x) == want }
+    // amax 6 gives scale 1: the values round on the E2M1
+    // grid; a block of zeros stays zero.
+    let x: Vec<f32> = Vec.new()
+    x.push(6.0)
+    x.push(-5.1)
+    x.push(3.4)
+    x.push(0.7)
+    x.push(0.2)
+    x.push(1.3)
+    x.push(2.6)
+    x.push(-1.6)
+    for _ in 0..24 { x.push(0.0) }
+    let y = kolibri_round_nvfp4(x)
+    let want: Vec<f32> = Vec.new()
+    want.push(6.0)
+    want.push(-6.0)
+    want.push(3.0)
+    want.push(0.5)
+    want.push(0.0)
+    want.push(1.5)
+    want.push(3.0)
+    want.push(-1.5)
+    for i in 0..8 { assert y[i] == want[i] }
+    for i in 8..32 { assert y[i] == 0.0 }
+}
+
+test "kolibri rope is neox" {
+    let x0: Vec<f32> = Vec.new()
+    x0.push(1.0)
+    x0.push(2.0)
+    x0.push(0.0)
+    x0.push(0.0)
+    let x = kolibri_rope(x0, kolibri_rope_tab(1, 4, 10000.0))
+    let c1 = std.f32.cos(0.01)
+    let s1 = std.f32.sin(0.01)
+    assert std.f32.abs(x[0] - std.f32.cos(1.0)) < 0.000001 && std.f32.abs(x[2] - std.f32.sin(1.0)) < 0.000001
+    assert std.f32.abs(x[1] - 2.0 * c1) < 0.000001 && std.f32.abs(x[3] - 2.0 * s1) < 0.000001
+}
+
+priv fn kolibri_test_cfg(top_k: u64, pool_blocks: u64) -> KolibriConfig {
+    KolibriConfig { n_layer: 1, n_ctx: 0, n_embd: 0, n_vocab: 0, n_head: 0, n_head_kv: 0, head_dim: 0, rope_base: 0.0, eps: 0.0, n_expert: 0, n_used: 0,
+        n_dense: 0, swa: Vec.new(), n_swa: 0, indexer: Vec.new(), kv_src: Vec.new(), top_k: top_k, block: 16, pool_blocks: pool_blocks }
+}
+
+test "kolibri sparse selection" {
+    let c = kolibri_test_cfg(4, 3)
+    let no_scores: Vec<f32> = Vec.new()
+    // Short context: every key, nothing is scored.
+    let (sel0, _) = kolibri_select(c, true, 139, .None, no_scores.clone(), no_scores.clone())
+    assert sel0 is .None
+    // Sinks, the 4 best candidates (ties: the lower
+    // position), the recent keys. Candidates are 8..=22.
+    let score: Vec<f32> = Vec.new()
+    for p in 0..151 { score.push(if p == 22 || p == 9 { 2.0 } else if p == 21 { -1.0 } else { 1.0 }) }
+    let (sel1, pool1) = kolibri_select(kolibri_test_cfg(4, 9), true, 150, .None, score, no_scores.clone())
+    assert pool1 is .None
+    if sel1 is .Some(s1) {
+        // sel[..12]: the eight sinks, then the picks
+        // 8, 9, 10, 22; sel[12..] is 23..=150.
+        for i in 0..8 { assert s1[i] == i.to_u32() }
+        assert s1[8] == 8 && s1[9] == 9 && s1[10] == 10 && s1[11] == 22
+        for i in 12..140 { assert s1[i] == (23 + (i - 12)).to_u32() }
+    } else { assert false }
+    // Long context: 13 complete blocks at position 208;
+    // the 3 best blocks (1, 3 and, by the tie, 0) hold
+    // the pool.
+    let lin: Vec<f32> = Vec.new()
+    for p in 0..209 { lin.push(p.to_f32()) }
+    let bscore: Vec<f32> = Vec.new()
+    for j in 0..13 { bscore.push(if j == 3 || j == 1 { 5.0 } else if j == 12 { -1.0 } else { 0.0 }) }
+    let (sel2, pool2) = kolibri_select(c, true, 208, .None, lin, bscore)
+    if pool2 is .Some(pl) {
+        let want: Vec<u32> = Vec.new()
+        for p in 8..32u32 { want.push(p) }
+        for p in 48..64u32 { want.push(p) }
+        assert pl.len() == want.len()
+        for i in 0..want.len() { assert pl[i] == want[i] }
+    } else { assert false }
+    if sel2 is .Some(s2) {
+        assert s2[8] == 60 && s2[9] == 61 && s2[10] == 62 && s2[11] == 63
+    } else { assert false }
+    // A sparse layer that is not an indexer selects from
+    // the pool it is given.
+    let neg: Vec<f32> = Vec.new()
+    for p in 0..209 { neg.push(0.0 - p.to_f32()) }
+    let (sel3, _) = kolibri_select(c, false, 208, pool2, neg, no_scores.clone())
+    if sel3 is .Some(s3) {
+        assert s3[8] == 8 && s3[9] == 9 && s3[10] == 10 && s3[11] == 11
+        assert s3.len() == 8 + 4 + 128
+    } else { assert false }
+}
+
+test "kolibri routing adds the bias only to pick" {
+    let logits: Vec<f32> = Vec.new()
+    logits.push(0.0)
+    logits.push(2.0)
+    logits.push(1.0)
+    logits.push(1.0)
+    let bias: Vec<f32> = Vec.new()
+    bias.push(5.0)
+    bias.push(0.0)
+    bias.push(0.0)
+    bias.push(0.0)
+    let r = kolibri_route(logits, bias, 3)
+    assert r.len() == 3
+    assert r[0].0 == 0 && r[1].0 == 1 && r[2].0 == 2
+    assert r[0].1 == 0.5
+}
+
+test "kolibri head group matches its definition" {
+    // One key: the softmax is 1 and the output is the
+    // value row, widened from f16.
+    let q1: Vec<f32> = Vec.new()
+    q1.push(1.0)
+    q1.push(0.0)
+    let k1: Vec<f16> = Vec.new()
+    k1.push(std.f32.to_f16(0.5))
+    k1.push(std.f32.to_f16(-0.25))
+    let v1: Vec<f16> = Vec.new()
+    v1.push(std.f32.to_f16(2.0))
+    v1.push(std.f32.to_f16(4.0))
+    let o1 = kolibri_head_group(q1, k1, v1, 2, 1.0)
+    assert o1[0] == 2.0 && o1[1] == 4.0
+    // Two keys with scores 1 and 0: the output is the
+    // softmax-weighted mix of the value rows.
+    let q: Vec<f32> = Vec.new()
+    q.push(1.0)
+    q.push(0.0)
+    let k: Vec<f16> = Vec.new()
+    k.push(std.f32.to_f16(1.0))
+    k.push(std.f32.to_f16(0.0))
+    k.push(std.f32.to_f16(0.0))
+    k.push(std.f32.to_f16(1.0))
+    let v: Vec<f16> = Vec.new()
+    v.push(std.f32.to_f16(2.0))
+    v.push(std.f32.to_f16(4.0))
+    v.push(std.f32.to_f16(6.0))
+    v.push(std.f32.to_f16(8.0))
+    let o = kolibri_head_group(q, k, v, 2, 1.0)
+    let e = std.f32.exp(1.0)
+    let w0 = e / (e + 1.0)
+    let w1 = 1.0 / (e + 1.0)
+    assert std.f32.abs(o[0] - (w0 * 2.0 + w1 * 6.0)) < 0.000001
+    assert std.f32.abs(o[1] - (w0 * 4.0 + w1 * 8.0)) < 0.000001
+}
+
+test "kolibri balance moves toward the faster side" {
+    assert std.f32.abs(kolibri_balance(0.5, 3.0, 1.0) - 0.55) < 0.0000001
+    assert kolibri_balance(0.5, 0.0, 0.0) == 0.5
+    assert kolibri_balance(0.95, 10.0, 0.0) == 1.0
+    assert kolibri_balance(0.05, 0.0, 10.0) == 0.0
+}

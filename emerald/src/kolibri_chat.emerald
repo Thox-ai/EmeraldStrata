@@ -1,0 +1,720 @@
+// EmeraldStrata — emerald/src/kolibri_chat.emerald
+//
+// Emerald (Blood 0.0.26 syntax) port of upstream RustingStrata
+// src/kolibri/chat.rs (266 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 22): PURE SURFACE complete, with the
+// oracle's one test ported verbatim (template_and_calls,
+// all four assertion groups).
+//   - kolibri_effort: the template's reasoning effort
+//     resolution.
+//   - kolibri_render: the ChatML template in full — the
+//     system head with the reasoning-effort sentence, the
+//     tools header (the tools themselves arrive as
+//     caller-supplied dump texts, the raon_chat precedent:
+//     chat::Json::dump has no Blood equivalent; the header
+//     text around them is the oracle's byte-for-byte), the
+//     per-role blocks (assistant with the think split —
+//     explicit reasoning, else the content's last
+//     <think>...</think> segment — kept only after the
+//     last real user turn or under preserve, with the
+//     oracle's newline-only trims; calls rendered with
+//     their arguments as caller-supplied dump text; tool
+//     messages grouped under one user turn), and the
+//     closing assistant open with the empty think block
+//     when effort is "none".
+//   - kolibri_parse_calls: complete over a hand-rolled
+//     JSON reader — parse_after_think's exact control flow
+//     (open-match, close-span filter, after-close scan)
+//     over the <tool_call> block scanner with the oracle's
+//     hard-fail semantics (any malformed block fails the
+//     whole parse). Argument values follow the oracle's
+//     serde_json::Value rule: a string argument is parsed
+//     and must be an object, an object is re-emitted; both
+//     are emitted compact with keys sorted (serde_json's
+//     default Map ordering). Declared differences: parsed
+//     numbers are kept as their source text where serde
+//     would re-emit them normalised, the hand-rolled
+//     reader does not model serde_json's recursion limit,
+//     and the whitespace tests in the trims are ASCII (the
+//     oracle's are Unicode).
+//   - kolibri_emit_check: decode's emit gate (no trailing
+//     U+FFFD, growth past `shown`, a char boundary at
+//     `shown`).
+//
+// NOT PORTED (declared): decode's loop itself and the
+// generate / chat / serve bodies — KolibriModel execution,
+// the tokenizer, the grammar Constraint (decode takes it
+// as a limit; its install point is recorded here, the
+// inkling2/nemochonk precedent), gpu_defaults (re-exported
+// from deepseek::chat in the oracle; the device defaults
+// are CUDA-bound), stdin/stdout and the HTTP/SSE server
+// runtime (serve::Hold, sse_head, alive_prompt). No server
+// or device execution is claimed.
+
+namespace emeraldstrata
+
+pub const KOLIBRI_IM_END: str = "<|im_end|>\n"
+pub const KOLIBRI_THINK_END: str = "</think>"
+pub const KOLIBRI_CALL: str = "<tool_call>"
+pub const KOLIBRI_CALL_END: str = "</tool_call>"
+
+@derive(Show)
+pub struct KolibriCall {
+    pub name: str,
+    // The arguments value as the oracle's Json::dump
+    // prints it, supplied by the caller (see the header).
+    pub args: str,
+}
+
+@derive(Show)
+pub struct KolibriMsg {
+    pub role: str,
+    pub content: str,
+    pub reasoning: Option<str>,
+    pub calls: Vec<KolibriCall>,
+}
+
+pub fn kolibri_msg_new(role: str, content: str) -> KolibriMsg {
+    KolibriMsg { role: role.clone(), content: content.clone(), reasoning: .None, calls: Vec.new() }
+}
+
+// ---------------------------------------------------------------------------
+// String helpers (the ports' ASCII-trim convention).
+// ---------------------------------------------------------------------------
+
+priv fn kolibri_is_ws_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+priv fn kolibri_trim_start(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && kolibri_is_ws_byte(b[i]) { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn kolibri_trim(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && kolibri_is_ws_byte(b[i]) { i = i + 1 }
+    let j = b.len()
+    while j > i && kolibri_is_ws_byte(b[j - 1]) { j = j - 1 }
+    s[i..j].clone()
+}
+
+// trim_matches('\n') and its one-sided forms: the
+// newline-only trims of the assistant think split.
+priv fn kolibri_trim_newlines(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && b[i] == 10 { i = i + 1 }
+    let j = b.len()
+    while j > i && b[j - 1] == 10 { j = j - 1 }
+    s[i..j].clone()
+}
+
+priv fn kolibri_trim_start_newlines(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < b.len() && b[i] == 10 { i = i + 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn kolibri_trim_end_newlines(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let j = b.len()
+    while j > 0 && b[j - 1] == 10 { j = j - 1 }
+    s[0..j].clone()
+}
+
+priv fn kolibri_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    s[0..prefix.len()] == prefix
+}
+
+priv fn kolibri_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    s[s.len() - suffix.len()..s.len()] == suffix
+}
+
+priv fn kolibri_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let sub = s[from..s.len()]
+    let rel = try { sub.find(needle)? } catch { NotFound => return .None }
+    .Some(from + rel)
+}
+
+priv fn kolibri_find_last(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from = 0u64
+    loop {
+        if kolibri_find_from(s.clone(), needle.clone(), from) is .Some(p) {
+            found = .Some(p)
+            from = p + 1
+        } else { break }
+    }
+    found
+}
+
+// (before, after) at the LAST occurrence of `needle`.
+priv fn kolibri_rsplit_once(s: str, needle: str) -> Option<(str, str)> {
+    if kolibri_find_last(s.clone(), needle.clone()) is .Some(p) {
+        .Some((s[0..p].clone(), s[p + needle.len()..s.len()].clone()))
+    } else { .None }
+}
+
+// The text after the last occurrence of `needle`, or the
+// whole string when it does not occur.
+priv fn kolibri_after_last(s: str, needle: str) -> str {
+    if kolibri_find_last(s.clone(), needle.clone()) is .Some(p) {
+        s[p + needle.len()..s.len()].clone()
+    } else { s }
+}
+
+// ---------------------------------------------------------------------------
+// effort + render.
+// ---------------------------------------------------------------------------
+
+// The template's reasoning effort: `reasoning_effort`
+// when given, else "none" when thinking is switched off,
+// else high.
+pub fn kolibri_effort(think: Option<bool>, effort: Option<str>) -> str {
+    if effort is .Some(e) { return e.clone() }
+    if think is .Some(false) { "none" } else { "high" }
+}
+
+// The GGUF's chat template with `add_generation_prompt`.
+// `tools` are the function objects as dump texts (see
+// the header); `preserve` is the template's
+// `preserve_thinking`.
+pub fn kolibri_render(msgs: [KolibriMsg], tools: [str], effort: str, preserve: bool) -> str {
+    let sentence = if effort == "none" {
+        "Reasoning is disabled. Proceed straight to answering according to the user's instructions."
+    } else if effort == "minimal" || effort == "low" {
+        "Reasoning effort is set to low. Think briefly through only the essential steps in the user's language, then proceed directly to the answer."
+    } else if effort == "medium" {
+        "Reasoning effort is set to medium. Think through the task methodically in the user's language, check key assumptions, and provide a well-supported answer."
+    } else {
+        "Reasoning effort is set to high. Think carefully through the task in the user's language, validate key assumptions, consider plausible alternatives, and prioritize correctness and clarity."
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push("<|im_start|>system\n")
+    if !msgs.is_empty() && msgs[0].role == "system" {
+        parts.push(msgs[0].content.clone())
+        parts.push("\n\n")
+    }
+    parts.push("# Reasoning effort\n\n")
+    parts.push(sentence)
+    if !tools.is_empty() {
+        parts.push("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>")
+        for t in tools {
+            parts.push("\n")
+            parts.push(t.clone())
+        }
+        parts.push("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>")
+    }
+    parts.push(KOLIBRI_IM_END.clone())
+    // Replies after the last real user turn keep their
+    // thinking.
+    let last_query = if msgs.is_empty() { 0 } else { msgs.len() - 1 }
+    let ri = msgs.len()
+    while ri > 0 {
+        ri = ri - 1
+        let m = msgs[ri]
+        if m.role == "user" && !(kolibri_starts_with(m.content.clone(), "<tool_response>") && kolibri_ends_with(m.content.clone(), "</tool_response>")) {
+            last_query = ri
+            break
+        }
+    }
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == "system" && i == 0 { continue }
+        if m.role == "assistant" {
+            let content = m.content.clone()
+            let reasoning: Option<str> = if m.reasoning is .Some(r) { .Some(r.clone()) } else { .None }
+            if reasoning is .None {
+                if kolibri_rsplit_once(content.clone(), KOLIBRI_THINK_END) is .Some(rc) {
+                    reasoning = .Some(kolibri_after_last(kolibri_trim_end_newlines(rc.0), "<think>"))
+                    content = rc.1
+                }
+            }
+            parts.push("<|im_start|>assistant\n")
+            if i > last_query || preserve {
+                let rtext = ""
+                if reasoning is .Some(r) {
+                    if !kolibri_trim(r.clone()).is_empty() { rtext = kolibri_trim_newlines(r) }
+                }
+                parts.push("<think>\n")
+                parts.push(rtext)
+                parts.push("\n</think>\n\n")
+            }
+            let body = kolibri_trim_start_newlines(content)
+            parts.push(body.clone())
+            for k in 0..m.calls.len() {
+                let c = m.calls[k]
+                if k > 0 || !body.is_empty() { parts.push("\n") }
+                parts.push("<tool_call>\n{\"name\": \"")
+                parts.push(c.name.clone())
+                parts.push("\", \"arguments\": ")
+                parts.push(c.args.clone())
+                parts.push("}\n</tool_call>")
+            }
+            parts.push(KOLIBRI_IM_END.clone())
+        } else if m.role == "tool" {
+            // Consecutive tool messages share one user turn.
+            if i == 0 || msgs[i - 1].role != "tool" { parts.push("<|im_start|>user") }
+            parts.push("\n<tool_response>\n")
+            parts.push(m.content.clone())
+            parts.push("\n</tool_response>")
+            if i + 1 >= msgs.len() || msgs[i + 1].role != "tool" { parts.push(KOLIBRI_IM_END.clone()) }
+        } else {
+            parts.push("<|im_start|>")
+            parts.push(m.role.clone())
+            parts.push("\n")
+            parts.push(m.content.clone())
+            parts.push(KOLIBRI_IM_END.clone())
+        }
+    }
+    parts.push("<|im_start|>assistant\n")
+    if effort == "none" { parts.push("<think>\n\n</think>\n\n") }
+    std.text.join(parts, "")
+}
+
+// ---------------------------------------------------------------------------
+// The hand-rolled JSON reader/writer (parse_calls' rule).
+// ---------------------------------------------------------------------------
+
+pub enum KolibriJson {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<KolibriJson>),
+    Obj(Vec<(str, KolibriJson)>),
+}
+
+pub fn kolibri_json_as_str(v: KolibriJson) -> Option<str> {
+    if v is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn kolibri_json_get(v: KolibriJson, key: str) -> Option<KolibriJson> {
+    if v is .Obj(pairs) {
+        for (k, val) in pairs {
+            if k == key { return .Some(val.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn kolibri_json_ws(b: [u8], p: u64) -> u64 {
+    let q = p
+    while q < b.len() && (b[q] == 32 || b[q] == 9 || b[q] == 10 || b[q] == 13) { q = q + 1 }
+    q
+}
+
+priv fn kolibri_json_value(b: [u8], p0: u64) -> Option<(KolibriJson, u64)> {
+    let p = kolibri_json_ws(b, p0)
+    if p >= b.len() { return .None }
+    let ch = b[p]
+    if ch == 123 {
+        let q = kolibri_json_ws(b, p + 1)
+        let pairs: Vec<(str, KolibriJson)> = Vec.new()
+        if q < b.len() && b[q] == 125 {
+            return .Some((.Obj(pairs), q + 1))
+        }
+        let at = q
+        loop {
+            let (k, q1) = kolibri_json_string(b, at)?
+            let q2 = kolibri_json_ws(b, q1)
+            if q2 >= b.len() || b[q2] != 58 { return .None }
+            let (v, q3) = kolibri_json_value(b, q2 + 1)?
+            pairs.push((k, v))
+            let q4 = kolibri_json_ws(b, q3)
+            if q4 >= b.len() { return .None }
+            if b[q4] == 44 {
+                at = kolibri_json_ws(b, q4 + 1)
+                continue
+            }
+            if b[q4] == 125 {
+                return .Some((.Obj(pairs), q4 + 1))
+            }
+            return .None
+        }
+    }
+    if ch == 91 {
+        let q = kolibri_json_ws(b, p + 1)
+        let items: Vec<KolibriJson> = Vec.new()
+        if q < b.len() && b[q] == 93 {
+            return .Some((.Arr(items), q + 1))
+        }
+        let at = q
+        loop {
+            let (v, q1) = kolibri_json_value(b, at)?
+            items.push(v)
+            let q2 = kolibri_json_ws(b, q1)
+            if q2 >= b.len() { return .None }
+            if b[q2] == 44 {
+                at = q2 + 1
+                continue
+            }
+            if b[q2] == 93 {
+                return .Some((.Arr(items), q2 + 1))
+            }
+            return .None
+        }
+    }
+    if ch == 34 {
+        let (text, q) = kolibri_json_string(b, p)?
+        return .Some((.Str(text), q))
+    }
+    if ch == 116 {
+        if b.len() - p >= 4 && b[p..p + 4] == std.bytes.of_str("true") {
+            return .Some((.Bool(true), p + 4))
+        }
+        return .None
+    }
+    if ch == 102 {
+        if b.len() - p >= 5 && b[p..p + 5] == std.bytes.of_str("false") {
+            return .Some((.Bool(false), p + 5))
+        }
+        return .None
+    }
+    if ch == 110 {
+        if b.len() - p >= 4 && b[p..p + 4] == std.bytes.of_str("null") {
+            return .Some((.Null, p + 4))
+        }
+        return .None
+    }
+    // A number: carried as its source text.
+    let q = p
+    if ch == 45 { q = q + 1 }
+    let digits = 0u64
+    while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+        q = q + 1
+        digits = digits + 1
+    }
+    if digits == 0 { return .None }
+    if q < b.len() && b[q] == 46 {
+        q = q + 1
+        let frac = 0u64
+        while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+            q = q + 1
+            frac = frac + 1
+        }
+        if frac == 0 { return .None }
+    }
+    if q < b.len() && (b[q] == 101 || b[q] == 69) {
+        q = q + 1
+        if q < b.len() && (b[q] == 43 || b[q] == 45) { q = q + 1 }
+        let exp = 0u64
+        while q < b.len() && b[q] >= 48 && b[q] <= 57 {
+            q = q + 1
+            exp = exp + 1
+        }
+        if exp == 0 { return .None }
+    }
+    .Some((.Num(std.text.from_utf8_lossy(b[p..q])), q))
+}
+
+priv fn kolibri_json_string(b: [u8], p0: u64) -> Option<(str, u64)> {
+    let p = kolibri_json_ws(b, p0)
+    if p >= b.len() || b[p] != 34 { return .None }
+    let q = p + 1
+    let out: Vec<u8> = Vec.new()
+    loop {
+        if q >= b.len() { return .None }
+        let ch = b[q]
+        if ch == 34 {
+            return .Some((std.text.from_utf8_lossy(out), q + 1))
+        }
+        if ch == 92 {
+            let e = if q + 1 < b.len() { b[q + 1] } else { return .None }
+            q = q + 2
+            if e == 34 { out.push(34) }
+            else if e == 92 { out.push(92) }
+            else if e == 47 { out.push(47) }
+            else if e == 98 { out.push(8) }
+            else if e == 102 { out.push(12) }
+            else if e == 110 { out.push(10) }
+            else if e == 114 { out.push(13) }
+            else if e == 116 { out.push(9) }
+            else if e == 117 {
+                let (cp, np) = kolibri_hex4(b, q)?
+                q = np
+                let scalar = cp
+                if cp >= 55296 && cp <= 56319 {
+                    // A high surrogate: a low one must follow.
+                    if q + 1 < b.len() && b[q] == 92 && b[q + 1] == 117 {
+                        let (lo, np2) = kolibri_hex4(b, q + 2)?
+                        q = np2
+                        if lo < 56320 || lo > 57343 { return .None }
+                        scalar = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                    } else {
+                        return .None
+                    }
+                }
+                if scalar >= 55296 && scalar <= 57343 { return .None }
+                kolibri_push_utf8(mut out, scalar)
+            } else {
+                return .None
+            }
+            continue
+        }
+        if ch < 32 { return .None }
+        out.push(ch)
+        q = q + 1
+    }
+}
+
+priv fn kolibri_hex4(b: [u8], p: u64) -> Option<(u64, u64)> {
+    if p + 4 > b.len() { return .None }
+    let n = 0u64
+    for i in 0..4u64 {
+        let ch = b[p + i]
+        let d = if ch >= 48 && ch <= 57 { (ch - 48).to_u64() }
+            else if ch >= 97 && ch <= 102 { (ch - 87).to_u64() }
+            else if ch >= 65 && ch <= 70 { (ch - 55).to_u64() }
+            else { return .None }
+        n = n * 16 + d
+    }
+    .Some((n, p + 4))
+}
+
+priv fn kolibri_push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192 + cp / 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else {
+        out.push((240 + cp / 262144).to_u8())
+        out.push((128 + (cp / 4096) % 64).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    }
+}
+
+// Parse a complete JSON text; trailing content fails,
+// as serde_json::from_str does.
+pub fn kolibri_json_parse(s: str) -> Option<KolibriJson> {
+    let b = std.bytes.of_str(s.clone())
+    let (v, q) = kolibri_json_value(b, 0)?
+    if kolibri_json_ws(b, q) != b.len() { return .None }
+    .Some(v)
+}
+
+priv fn kolibri_json_escape(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("\"")
+    for ch in std.bytes.of_str(s.clone()) {
+        if ch == 34 { parts.push("\\\"") }
+        else if ch == 92 { parts.push("\\\\") }
+        else if ch == 10 { parts.push("\\n") }
+        else if ch == 13 { parts.push("\\r") }
+        else if ch == 9 { parts.push("\\t") }
+        else if ch == 8 { parts.push("\\b") }
+        else if ch == 12 { parts.push("\\f") }
+        else if ch < 32 {
+            parts.push("\\u00")
+            parts.push(kolibri_hex2(ch))
+        } else {
+            parts.push(std.text.from_utf8_lossy([ch]))
+        }
+    }
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+priv fn kolibri_hex2(c: u8) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    std.text.from_utf8_lossy([digits[(c / 16).to_u64()], digits[(c % 16).to_u64()]])
+}
+
+// serde_json::Value::to_string: compact, object keys
+// sorted (the default Map ordering); numbers keep their
+// source text (see the header).
+pub fn kolibri_json_dump(v: KolibriJson) -> str {
+    if v is .Null { return "null" }
+    if v is .Bool(b) { return if b { "true" } else { "false" } }
+    if v is .Num(text) { return text.clone() }
+    if v is .Str(s) { return kolibri_json_escape(s) }
+    if v is .Arr(items) {
+        let parts: Vec<str> = Vec.new()
+        for it in items {
+            if !parts.is_empty() { parts.push(",") }
+            parts.push(kolibri_json_dump(it.clone()))
+        }
+        return "[${std.text.join(parts, "")}]"
+    }
+    if v is .Obj(pairs) {
+        let order: Vec<u64> = Vec.new()
+        for i in 0..pairs.len() { order.push(i) }
+        order.sort_by({ (a, b) -> Ordering =>
+            if pairs[a].0 < pairs[b].0 { .Less } else if pairs[a].0 > pairs[b].0 { .Greater } else { .Equal } })
+        let parts: Vec<str> = Vec.new()
+        for oi in order {
+            let (k, val) = pairs[oi]
+            if !parts.is_empty() { parts.push(",") }
+            parts.push(kolibri_json_escape(k))
+            parts.push(":")
+            parts.push(kolibri_json_dump(val.clone()))
+        }
+        return "{${std.text.join(parts, "")}}"
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// parse_calls.
+// ---------------------------------------------------------------------------
+
+priv fn kolibri_ws_end(b: [u8], i0: u64) -> u64 {
+    let q = i0
+    while q < b.len() && kolibri_is_ws_byte(b[q]) { q = q + 1 }
+    q
+}
+
+// The block scan of parse_calls from a start offset:
+// (call block start, call block end, (text before the
+// first call trimmed, calls)). Any malformed block fails
+// the whole scan, as the oracle's `?` chain does.
+priv fn kolibri_scan_calls(text: str, from: u64) -> Option<(u64, u64, (str, Vec<(str, str)>))> {
+    let start = kolibri_find_from(text.clone(), KOLIBRI_CALL, from)?
+    let b = std.bytes.of_str(text.clone())
+    let calls: Vec<(str, str)> = Vec.new()
+    let end = start
+    let at = start
+    loop {
+        at = kolibri_ws_end(b, at)
+        if at >= text.len() { break }
+        if !kolibri_starts_with(text[at..text.len()].clone(), KOLIBRI_CALL) { return .None }
+        let (v, vend) = kolibri_json_value(b, at + KOLIBRI_CALL.len())?
+        let after = kolibri_ws_end(b, vend)
+        if !kolibri_starts_with(text[after..text.len()].clone(), KOLIBRI_CALL_END) { return .None }
+        let name_v = kolibri_json_get(v.clone(), "name")?
+        let name = kolibri_trim(kolibri_json_as_str(name_v)?)
+        if name.is_empty() { return .None }
+        let args_v = kolibri_json_get(v, "arguments")?
+        let args = if args_v is .Str(s) {
+            let parsed = kolibri_json_parse(s)?
+            if parsed is .Obj(_) { kolibri_json_dump(parsed) } else { return .None }
+        } else if args_v is .Obj(_) {
+            kolibri_json_dump(args_v)
+        } else { return .None }
+        end = after + KOLIBRI_CALL_END.len()
+        calls.push((name, args))
+        at = end
+    }
+    if calls.is_empty() { return .None }
+    .Some((start, end, (kolibri_trim(text[from..start].clone()), calls)))
+}
+
+// The tool calls of a reply: the text before the first
+// call and (name, JSON arguments) per call. The thinking
+// part is skipped, so a tag inside it is not a call
+// (crate::chat::parse_after_think's control flow).
+pub fn kolibri_parse_calls(text: str) -> Option<(str, Vec<(str, str)>)> {
+    let open = "<think>"
+    let close = "</think>"
+    let after_open: Option<(u64, str)> = if kolibri_starts_with(text.clone(), open) {
+        .Some((open.len(), text[open.len()..text.len()].clone()))
+    } else {
+        let trimmed = kolibri_trim_start(text.clone())
+        if kolibri_starts_with(trimmed.clone(), open) {
+            .Some(((text.len() - trimmed.len()) + open.len(), trimmed[open.len()..trimmed.len()].clone()))
+        } else { .None }
+    }
+    if after_open is .Some(ao) {
+        let close_rel = kolibri_find_from(ao.1.clone(), close, 0)?
+        let from = ao.0 + close_rel + close.len()
+        if kolibri_scan_calls(text.clone(), from) is .Some(t) { return .Some(t.2) }
+        return .None
+    }
+    if kolibri_find_from(text.clone(), close, 0) is .Some(close_pos) {
+        if kolibri_scan_calls(text.clone(), 0) is .Some(t) {
+            if t.0 < close_pos && close_pos + close.len() <= t.1 { return .Some(t.2) }
+        }
+        let from = close_pos + close.len()
+        if kolibri_scan_calls(text.clone(), from) is .Some(t) { return .Some(t.2) }
+        return .None
+    }
+    if kolibri_scan_calls(text.clone(), 0) is .Some(t) { return .Some(t.2) }
+    .None
+}
+
+// decode's emit gate: the decoded text so far may be
+// shown when it does not end in U+FFFD, has grown past
+// `shown`, and `shown` is a char boundary.
+pub fn kolibri_emit_check(decoded: str, shown: u64) -> bool {
+    if decoded.ends_with("�") { return false }
+    if !(decoded.len() > shown) { return false }
+    if shown == 0 { return true }
+    let b = std.bytes.of_str(decoded.clone())
+    (b[shown] & 192) != 128
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's template_and_calls VERBATIM, plus
+// the port's own effort / emit tests.
+// ---------------------------------------------------------------------------
+
+test "kolibri template and calls" {
+    let no_tools: Vec<str> = Vec.new()
+    let user: Vec<KolibriMsg> = Vec.new()
+    user.push(kolibri_msg_new("user", "hi"))
+    assert kolibri_render(user, no_tools.clone(), "none", false) ==
+        "<|im_start|>system\n# Reasoning effort\n\nReasoning is disabled. Proceed straight to answering according to the user's instructions.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    // A reply before the last user turn loses its
+    // thinking; a tool round after it keeps the think
+    // block.
+    let a = kolibri_msg_new("assistant", "<think>\nplan\n</think>\n\nok")
+    let msgs: Vec<KolibriMsg> = Vec.new()
+    msgs.push(kolibri_msg_new("system", "S"))
+    msgs.push(kolibri_msg_new("user", "q"))
+    msgs.push(a.clone())
+    msgs.push(kolibri_msg_new("user", "q2"))
+    let r = kolibri_render(msgs, no_tools.clone(), "low", false)
+    assert r.starts_with("<|im_start|>system\nS\n\n# Reasoning effort\n\nReasoning effort is set to low.")
+    assert r.ends_with("<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\nok<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n")
+    let a2 = kolibri_msg_new("assistant", "<think>\nplan\n</think>\n\nok")
+    a2.calls.push(KolibriCall { name: "get", args: "{\"city\": \"Kyiv\"}" })
+    let msgs2: Vec<KolibriMsg> = Vec.new()
+    msgs2.push(kolibri_msg_new("system", "S"))
+    msgs2.push(kolibri_msg_new("user", "q"))
+    msgs2.push(a)
+    msgs2.push(kolibri_msg_new("user", "q2"))
+    msgs2.push(a2)
+    msgs2.push(kolibri_msg_new("tool", "sun"))
+    msgs2.push(kolibri_msg_new("tool", "rain"))
+    assert kolibri_render(msgs2, no_tools.clone(), "high", false).ends_with("<|im_start|>assistant\n<think>\nplan\n</think>\n\nok\n<tool_call>\n{\"name\": \"get\", \"arguments\": {\"city\": \"Kyiv\"}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsun\n</tool_response>\n<tool_response>\nrain\n</tool_response><|im_end|>\n<|im_start|>assistant\n")
+    let reply = "<think>\n<tool_call> no\n</think>\n\nok\n<tool_call>\n{\"name\": \"get\", \"arguments\": {\"city\": \"Kyiv\", \"n\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"b\", \"arguments\": {}}\n</tool_call>"
+    let pc = kolibri_parse_calls(reply)
+    if pc is .Some(pair) {
+        let (before, calls) = pair
+        assert before == "ok"
+        assert calls.len() == 2
+        assert calls[0].0 == "get" && calls[0].1 == "{\"city\":\"Kyiv\",\"n\":3}"
+        assert calls[1].0 == "b" && calls[1].1 == "{}"
+    } else { assert false }
+}
+
+test "kolibri effort resolution" {
+    assert kolibri_effort(.None, .None) == "high"
+    assert kolibri_effort(.Some(false), .None) == "none"
+    assert kolibri_effort(.Some(true), .None) == "high"
+    assert kolibri_effort(.Some(false), .Some("low")) == "low"
+    assert kolibri_effort(.None, .Some("none")) == "none"
+}
+
+test "kolibri emit check" {
+    assert kolibri_emit_check("hello", 2)
+    assert !kolibri_emit_check("hello", 5)
+    assert !kolibri_emit_check("abc�", 0)
+}
