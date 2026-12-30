@@ -5,7 +5,7 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 | Check | Result |
 |---|---|
 | Tests in the language, Linux x86-64 | 709 of 709 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 702 of 702 passed for 0.1.0. For 0.1.1, 707 of 709 passed and two hit their time limit while the Mac was busy; they are to be run again |
+| Tests in the language, macOS 27.4 on Apple silicon | 709 of 709 pass |
 | Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
 | Logits against the Rust engine | 10,288,896 compared, all bits equal |
@@ -54,7 +54,14 @@ Most of these files hold only the metadata of the published model, cut out by `t
 
 ### The 0.1.1 release files
 
-Not published yet. The Linux archive was built from commit `69806b9e` and passed `parity.py` on all twelve models above, with no bit different.
+Built from commit `69806b9e`, which carries the tag `v0.1.1`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.1-linux-x86_64.tar.gz` | `b3e0361e2d11c0f50c804c99f383638c21bc2056ce64752f58db93dfc63c8506` | `parity.py` on all twelve models above: no bit differs. The published copy was downloaded again: its checksum matches, and it answers a prompt |
+| `emeraldstrata-0.1.1-macos-arm64.tar.gz` | `af4256e7fab340810eb5dd5d052613c7578ac162cf708c58b827ea37b30a4f33` | 709 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's |
+
+On an earlier, busier run on that Mac, two tests hit their default time limit. With `BLOOD_TEST_TIMEOUT_MS=300000` all of them pass.
 
 ### The 0.1.0 release files
 
