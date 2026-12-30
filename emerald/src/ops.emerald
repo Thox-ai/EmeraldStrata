@@ -562,7 +562,7 @@ pub fn sampler_greedy() -> Sampler {
 // is NOT PORTED (see the header): .None fails NotPorted.
 pub fn seed(s: Option<u64>) -> u64 fails { OpsError } {
     let v = s ?? fail .NotPorted { what: "seed from the system clock (std time unported)" }
-    v * 11400714819323198485 | 1
+    std.u64.wrapping_mul(v, 11400714819323198485) | 1
 }
 
 // NOT PORTED: dry_breakers(tok, model) — needs the Tokenizer's BPE
