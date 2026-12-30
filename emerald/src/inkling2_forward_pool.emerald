@@ -1,0 +1,350 @@
+// EmeraldStrata — emerald/src/inkling2_forward_pool.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/inkling2/forward/pool.rs (356 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 13): the pool's HOST logic is ported —
+//   - the decay constants (KEEP / LONG_KEEP, read from the oracle
+//     source) and the per-token copy budgets (FILLS / SWAPS /
+//     STAGE, likewise);
+//   - pool_floor / pool_floor_with COMPLETE, with the oracle's
+//     own test ported below (its 9 cases, exact byte counts);
+//   - the slot layout arithmetic of Pool::new (dn_off and the
+//     slot size, each rounded up to 256) and the slot-share
+//     arithmetic (want from the room fraction, the staging-only
+//     fit fallback), over supplied byte counts;
+//   - fill's candidate ranking (the saved profile's long counts,
+//     else runs(ip) / (e + 1) per expert, descending, ties keep
+//     the oracle's stable order) and the steady-state count
+//     seeding (counts = long / sum * (1 / (1 - KEEP)) * 8);
+//   - adapt's DECISION as a pure function over supplied state
+//     (ink_pool_adapt_plan): decay both count sets, count the
+//     routing, sort the misses by decayed count descending and
+//     dedup, then fill free slots up to FILLS and swap the
+//     least-used resident out for a miss used more than it by
+//     more than 1.0, up to SWAPS — the expert_cache port's
+//     pattern of porting the swap decision over supplied
+//     parameters. The actions are returned for the caller to
+//     execute; stats follow the oracle's [hit, cpu, copied]
+//     slots. The not-learning path (count routing only) is the
+//     same function with learn = false.
+//
+// NOT PORTED (declared, device/thread runtime):
+//   - Pool::new's device work: slab allocation, table upload,
+//     HostExperts construction over the mapped file, the profile
+//     file read, and InkWorker::new (see the worker port).
+//   - place / upload / upload_on (backend copies), the table
+//     device writes at the end of fill/adapt, unpin_all and
+//     Pool::drop (device pins + the profile file write on drop).
+//     Their host-side inputs (which expert goes to which slot)
+//     are exactly what the ported functions decide.
+//   - PoolLayer's device buffers and the Pool struct's device
+//     fields are not modelled; the port carries the host tables
+//     (owner, per-layer table) the decisions read and write.
+
+namespace emeraldstrata
+
+// Share of a usage count kept per token.
+pub const INK_POOL_KEEP: f32 = 0.995
+// Experts copied into free slots per token while a pool fills,
+// and into a less used expert's slot once it is full.
+pub const INK_POOL_FILLS: u64 = 4
+pub const INK_POOL_SWAPS: u64 = 2
+// Share of a long count kept per token: the saved profile.
+pub const INK_POOL_LONG_KEEP: f32 = 0.9999
+// Slots past each pool's own for a prompt chunk's experts.
+pub const INK_POOL_STAGE: u64 = 32
+
+// Bytes the pool keeps free on GPU 0 after its own allocations,
+// for a given margin-floor switch (backend::margin_floor): off,
+// the margin and the room are the larger of the two; on, the
+// backend refuses to allocate into the margin, so the room
+// comes on top of it. The room is at least 512 MiB, at least
+// f_res + 64 MiB, and at least `state`.
+pub fn ink_pool_floor_with(floor: bool, f_res: u64, margin: u64, state: u64) -> u64 {
+    let room512 = 512u64 << 20
+    let room_f = f_res + (64u64 << 20)
+    let room = if room512 > room_f { room512 } else { room_f }
+    let room2 = if room > state { room } else { state }
+    if floor { margin + room2 } else { if margin > room2 { margin } else { room2 } }
+}
+
+// pool_floor over a supplied margin_floor() switch value (the
+// backend read is the caller's; see the header).
+pub fn ink_pool_floor(margin_floor: bool, f_res: u64, margin: u64, state: u64) -> u64 {
+    ink_pool_floor_with(margin_floor, f_res, margin, state)
+}
+
+// One expert's slot layout in Pool::new: down starts dn_off
+// bytes into a slot (gate_up's bytes rounded up to 256) and a
+// slot is dn_off + down's bytes, rounded up to 256. Returns
+// (dn_off, slot_bytes).
+pub fn ink_pool_slot_layout(gu_len: u64, dn_len: u64) -> (u64, u64) {
+    let dn_off = if gu_len % 256 == 0 { gu_len } else { gu_len + (256 - gu_len % 256) }
+    let raw = dn_off + dn_len
+    let slot = if raw % 256 == 0 { raw } else { raw + (256 - raw % 256) }
+    (dn_off, slot)
+}
+
+// The slots one layout takes in Pool::new: its share of the
+// room (frac of its experts, minus the staging slots, capped
+// at all of them). frac is min(room / total, 1) in the oracle,
+// supplied here as an f64.
+pub fn ink_pool_want(frac: f64, experts_of_layout: u64) -> u64 {
+    let w = (frac * experts_of_layout.to_f64()).to_u64()
+    let sub = if w > INK_POOL_STAGE { w - INK_POOL_STAGE } else { 0 }
+    if sub < experts_of_layout { sub } else { experts_of_layout }
+}
+
+// The staging-only fallback when the wanted allocation fails:
+// what fits in the available room, down to the staging slots
+// alone, capped at want.
+pub fn ink_pool_fit(avail: u64, slot_bytes: u64, want: u64) -> u64 {
+    let f = if slot_bytes == 0 { 0 } else { avail / slot_bytes }
+    let sub = if f > INK_POOL_STAGE { f - INK_POOL_STAGE } else { 0 }
+    if sub < want { sub } else { want }
+}
+
+// fill's candidate ranking for one pool group: every (layer,
+// expert) of the group scored by the saved profile's long
+// count when there is one, else by runs of the layer divided
+// by (expert + 1); sorted by score descending (the oracle's
+// total_cmp sort is stable, so ties keep layer/expert order).
+// Returns the (layer, expert) pairs in placement order; the
+// caller takes the first owner_len of them. layers_of_group
+// lists the group's layers in layer order; runs_per_layer is
+// parallel to the full layer list.
+pub fn ink_pool_fill_order(layers_of_group: [u64], ne: u64, have_profile: bool, long: [f32], runs_per_layer: [f32]) -> Vec<(u64, u64)> {
+    let cand: Vec<(f32, u64, u64)> = Vec.new()
+    for ip in layers_of_group {
+        for e in 0..ne {
+            let score = if have_profile { long[ip * ne + e] } else { runs_per_layer[ip] / (e + 1).to_f32() }
+            cand.push((score, ip, e))
+        }
+    }
+    // Stable descending bubble sort by score (the oracle's
+    // total_cmp sort is stable; ties keep layer/expert order).
+    let sorted = cand.clone()
+    let n = sorted.len()
+    for i in 0..n {
+        for j in 0..n {
+            if j + 1 < n && sorted[j].0 < sorted[j + 1].0 {
+                let tmp = sorted[j]
+                sorted[j] = sorted[j + 1]
+                sorted[j + 1] = tmp
+            }
+        }
+    }
+    let out: Vec<(u64, u64)> = Vec.new()
+    for c in sorted { out.push((c.1, c.2)) }
+    out
+}
+
+// fill's count seeding: counts start from the profile at their
+// steady size, steady = 1 / (1 - KEEP), scaled by 8 and by each
+// layer's share of its long total. Layers with no long counts
+// keep zero counts.
+pub fn ink_pool_steady_counts(long: [f32], n_layer: u64, ne: u64) -> Vec<f32> {
+    let steady = 1.0 / (1.0 - INK_POOL_KEEP)
+    let counts: Vec<f32> = Vec.filled(n_layer * ne, 0.0)
+    for ip in 0..n_layer {
+        let s = 0.0f32
+        for e in 0..ne { s = s + long[ip * ne + e] }
+        if s > 0.0 {
+            for e in 0..ne { counts[ip * ne + e] = long[ip * ne + e] / s * steady * 8.0 }
+        }
+    }
+    counts
+}
+
+// One adapt action: place expert `e` of layer `ip` into slot
+// `slot` of pool group `g`; when evict is .Some((vip, ve)),
+// that resident leaves first (its table entry goes to -1 and
+// its pins are dropped by the caller).
+@derive(Show)
+pub struct InkPoolAction {
+    pub g: u64,
+    pub slot: u64,
+    pub ip: u64,
+    pub e: u64,
+    pub evict: Option<(u64, u64)>,
+}
+
+// adapt's decision over supplied state. `counts` / `long` are
+// the decayed-in-place count sets (this function decays them
+// first, as the oracle does, and returns the updated sets);
+// routing is the token's (layer, expert, slot) triples in run
+// order (slot < 0: on the CPU), as the worker port decodes
+// them, paired with each run's layer. `table` is the flat
+// per-layer expert->slot table (-1 = CPU), `owner` the flat
+// per-group slot owners as (layer, expert) with .None free,
+// `pool_of_layer` each layer's group. Returns (actions,
+// counts, long, table, stats_delta) with stats in the
+// oracle's [hit, cpu, copied] order. When learn is false the
+// oracle only counts hits/cpu and returns no actions.
+pub fn ink_pool_adapt_plan(learn: bool, ne: u64, routing: [(u64, u64, i64)], pool_of_layer: [u64],
+        move counts: Vec<f32>, move long: Vec<f32>, move table: Vec<i64>, owners: Vec<Vec<Option<(u64, u64)>>>) -> (Vec<InkPoolAction>, Vec<f32>, Vec<f32>, Vec<i64>, [u64; 3]) {
+    let stats: [u64; 3] = [0, 0, 0]
+    let actions: Vec<InkPoolAction> = Vec.new()
+    if !learn {
+        for r in routing {
+            if r.2 < 0 { stats[1] = stats[1] + 1 } else { stats[0] = stats[0] + 1 }
+        }
+        return (actions, counts, long, table, stats)
+    }
+    for i in 0..counts.len() { counts[i] = counts[i] * INK_POOL_KEEP }
+    for i in 0..long.len() { long[i] = long[i] * INK_POOL_LONG_KEEP }
+    let missed: Vec<(u64, u64)> = Vec.new()
+    for r in routing {
+        let (ip, e, s) = (r.0, r.1, r.2)
+        if e >= ne { continue }
+        counts[ip * ne + e] = counts[ip * ne + e] + 1.0
+        long[ip * ne + e] = long[ip * ne + e] + 1.0
+        if s < 0 { missed.push((ip, e)); stats[1] = stats[1] + 1 } else { stats[0] = stats[0] + 1 }
+    }
+    // Misses deduped, then by decayed count descending
+    // (stable bubble sort, as in ink_pool_fill_order).
+    let ordered: Vec<(u64, u64)> = Vec.new()
+    for m in missed { if !ordered.contains(m) { ordered.push(m) } }
+    let n = ordered.len()
+    for i in 0..n {
+        for j in 0..n {
+            if j + 1 < n && counts[ordered[j].0 * ne + ordered[j].1] < counts[ordered[j + 1].0 * ne + ordered[j + 1].1] {
+                let tmp = ordered[j]
+                ordered[j] = ordered[j + 1]
+                ordered[j + 1] = tmp
+            }
+        }
+    }
+    let own = owners.clone()
+    let fills = 0u64
+    let swaps = 0u64
+    for m in ordered {
+        let (ip, e) = (m.0, m.1)
+        let g = pool_of_layer[ip]
+        if table[ip * ne + e] >= 0 { continue }
+        let free = 0u64
+        let has_free = false
+        for s in 0..own[g].len() {
+            if own[g][s] is .None { free = s; has_free = true; break }
+        }
+        if has_free {
+            if fills >= INK_POOL_FILLS { continue }
+            fills = fills + 1
+            own[g][free] = .Some((ip, e))
+            table[ip * ne + e] = free.to_i64()
+            actions.push(InkPoolAction { g: g, slot: free, ip: ip, e: e, evict: .None })
+            stats[2] = stats[2] + 1
+            continue
+        }
+        if swaps >= INK_POOL_SWAPS { continue }
+        // The least used resident of the group.
+        let found = false
+        let vslot = 0u64
+        let vip = 0u64
+        let ve = 0u64
+        let vcount = 0.0f32
+        for s in 0..own[g].len() {
+            if own[g][s] is .Some(o) {
+                let c = counts[o.0 * ne + o.1]
+                if !found || c < vcount { found = true; vslot = s; vip = o.0; ve = o.1; vcount = c }
+            }
+        }
+        if !found { continue }
+        if counts[ip * ne + e] <= vcount + 1.0 { continue }
+        table[vip * ne + ve] = -1
+        own[g][vslot] = .Some((ip, e))
+        table[ip * ne + e] = vslot.to_i64()
+        actions.push(InkPoolAction { g: g, slot: vslot, ip: ip, e: e, evict: .Some((vip, ve)) })
+        swaps = swaps + 1
+        stats[2] = stats[2] + 1
+    }
+    (actions, counts, long, table, stats)
+}
+
+test "ink pool floor follows the vram margin and the state" {
+    // The oracle's own test, byte for byte.
+    let mib = 1u64 << 20
+    let f_res = 384u64 << 20
+    let state = 1200 * mib
+    assert ink_pool_floor_with(false, f_res, 0, 300 * mib) == 512 * mib
+    assert ink_pool_floor_with(false, f_res, 0, state) == state
+    assert ink_pool_floor_with(false, f_res, 2048 * mib, state) == 2048 * mib
+    assert ink_pool_floor_with(false, f_res, 128 * mib, 300 * mib) == 512 * mib
+    assert ink_pool_floor_with(false, f_res, 512 * mib, 1800 * mib) == 1800 * mib
+    assert ink_pool_floor_with(true, f_res, 0, 300 * mib) == 512 * mib
+    assert ink_pool_floor_with(true, f_res, 2048 * mib, state) == 2048 * mib + state
+    assert ink_pool_floor_with(true, f_res, 128 * mib, 300 * mib) == 640 * mib
+    assert ink_pool_floor_with(true, f_res, 512 * mib, 1800 * mib) == 2312 * mib
+    assert ink_pool_floor(true, f_res, 128 * mib, 300 * mib) == 640 * mib
+}
+
+test "ink pool slot layout rounds to 256" {
+    let (off, slot) = ink_pool_slot_layout(1000, 500)
+    assert off == 1024 && slot == 1536
+    let (off2, slot2) = ink_pool_slot_layout(512, 256)
+    assert off2 == 512 && slot2 == 768
+    assert ink_pool_want(0.5, 100) == 50 - INK_POOL_STAGE
+    assert ink_pool_want(2.0, 10) == 0
+    assert ink_pool_fit(10000, 1000, 50) == 0
+    assert ink_pool_fit(100000, 1000, 50) == 50
+    assert ink_pool_fit(68000, 1000, 50) == 36
+}
+
+test "ink pool fill order and steady counts" {
+    // No profile: score runs(ip) / (e + 1); layer 1 runs twice.
+    let order = ink_pool_fill_order([0, 1], 3, false, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 2.0])
+    assert order[0] == (1, 0) && order[1] == (0, 0) && order[2] == (1, 1)
+    assert order[3] == (1, 2) && order[4] == (0, 1) && order[5] == (0, 2)
+    // Profile: the long counts decide, ties keep layer order.
+    let order2 = ink_pool_fill_order([0, 1], 2, true, [0.5, 2.0, 2.0, 0.25], [9.0, 9.0])
+    assert order2[0] == (0, 1) && order2[1] == (1, 0) && order2[2] == (0, 0) && order2[3] == (1, 1)
+    let counts = ink_pool_steady_counts([1.0, 3.0, 0.0, 0.0], 2, 2)
+    let steady = 1.0 / (1.0 - INK_POOL_KEEP)
+    assert std.f32.abs(counts[0] - 0.25 * steady * 8.0) < 0.01
+    assert std.f32.abs(counts[1] - 0.75 * steady * 8.0) < 0.01
+    assert counts[2] == 0.0 && counts[3] == 0.0
+}
+
+test "ink pool adapt plan fills swaps and counts" {
+    // One group, two slots, both taken; three misses.
+    let ne = 4u64
+    let counts: Vec<f32> = Vec.filled(8, 0.0)
+    counts[0 * ne + 1] = 10.0
+    counts[0 * ne + 2] = 1.0
+    counts[1 * ne + 0] = 5.0
+    let long: Vec<f32> = Vec.filled(8, 0.0)
+    let table: Vec<i64> = Vec.filled(8, -1)
+    table[0 * ne + 1] = 0
+    table[0 * ne + 2] = 1
+    let owners: Vec<Vec<Option<(u64, u64)>>> = Vec.new()
+    let g0: Vec<Option<(u64, u64)>> = Vec.new()
+    g0.push(.Some((0, 1)))
+    g0.push(.Some((0, 2)))
+    owners.push(g0)
+    // Routing: a hit on expert 1, misses on (0,0) and (1,0).
+    let routing: [(u64, u64, i64)] = [(0, 1, 0), (0, 0, -1), (1, 0, -1), (1, 0, -1)]
+    let (actions, c2, l2, t2, stats) = ink_pool_adapt_plan(true, ne, routing, [0, 0], counts.clone(), long.clone(), table.clone(), owners.clone())
+    assert stats == [1, 3, 1]
+    // Only one swap: (1,0) at 5*0.995+2 beats the victim (0,2)
+    // at 0.995 by more than 1; (0,0) at 0.995 does not.
+    assert actions.len() == 1 && actions[0].ip == 1 && actions[0].e == 0 && actions[0].slot == 1
+    assert actions[0].evict == .Some((0, 2))
+    assert t2[1 * ne + 0] == 1 && t2[0 * ne + 2] == -1
+    assert std.f32.abs(c2[1 * ne + 0] - (5.0 * INK_POOL_KEEP + 2.0)) < 0.0001
+    assert std.f32.abs(l2[0 * ne + 1] - 1.0) < 0.0001 && std.f32.abs(l2[1 * ne + 0] - 2.0) < 0.0001
+    // Not learning: routing is only counted, no actions.
+    let (a2, _, _, _, s2) = ink_pool_adapt_plan(false, ne, routing, [0, 0], counts.clone(), long.clone(), table.clone(), owners.clone())
+    assert a2.is_empty() && s2 == [1, 3, 0]
+    // A free slot fills before any swap is considered.
+    let owners2: Vec<Vec<Option<(u64, u64)>>> = Vec.new()
+    let h0: Vec<Option<(u64, u64)>> = Vec.new()
+    h0.push(.Some((0, 1)))
+    h0.push(.None)
+    owners2.push(h0)
+    let (a3, _, _, t3, _) = ink_pool_adapt_plan(true, ne, [(0, 3, -1)], [0, 0], counts, long, table, owners2)
+    assert a3.len() == 1 && a3[0].slot == 1 && a3[0].evict is .None
+    assert t3[0 * ne + 3] == 1
+}

@@ -1,0 +1,168 @@
+// EmeraldStrata — emerald/src/inkling2_forward_worker.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/inkling2/forward/worker.rs (115 lines, v1.9.1, upstream
+// HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 13): the worker's HOST logic is ported as
+// supplied-parameter predicates and arithmetic, following the
+// cpu_worker port's pattern (the thread body is not ported
+// anywhere in this rewrite):
+//   - the mailbox sizing of InkWorker::new: the Mailbox layout
+//     itself is the cpu_worker port's cw_mailbox_new; the
+//     buffer length is stride * (largest mailbox index + 1),
+//     or stride * 1 with no runs;
+//   - mb(il): the device address of run il's mailbox,
+//     dev + 4 * il * stride;
+//   - begin's sequence arithmetic: wrapping_add(1).max(1) over
+//     u32 (a wrapped 0 is skipped, exactly as the oracle's
+//     wrapping_add + max do);
+//   - the spin loop's ahead predicate: a word is ahead of seq
+//     when it is nonzero and (word - seq) read as wrapping i32
+//     is >= 0 — the same wrapping arithmetic the cpu_worker
+//     port's cw_skip_word uses, here over supplied words;
+//   - the wait decision for one run (ink_worker_wait): keep
+//     spinning while the REQ word is not seq, unless stopped or
+//     the REQ/SKIP word is already ahead (a newer seq: the GPU
+//     moved on), in which case the run is skipped; when REQ is
+//     seq the run proceeds;
+//   - routing's decode: from a supplied IDS word block, the k
+//     (expert, slot) pairs, slot read as the i32 the bits hold;
+//   - the CPU-expert selection of the thread body, over the
+//     decoded block: the picks whose slot is negative and that
+//     cpu_worker's tail_select keeps (the worker calls
+//     tail_select(&v, k, k); the port's cw_tail_select returns
+//     the keep set). run_experts itself is forward-core work:
+//     its empty-list case is ported in inkling2_forward_core
+//     and the general case stays with the forward (declared
+//     there).
+//
+// NOT PORTED (declared, threading/device runtime):
+//   - InkWorker::new's backend host_mailbox allocation, the
+//     mpsc channel, the rayon pool and the spawned thread with
+//     its volatile mailbox reads/writes, fences and busy-time
+//     accounting, and Drop (stop flag + join). busy() is an
+//     atomic read of the thread's accounting; not modelled.
+//   - HostExperts' Mat views into the mapped file are DsMat
+//     values in the deepseek_mat port; the struct is not
+//     re-declared here.
+
+namespace emeraldstrata
+
+// InkWorker::new's mailbox buffer length in words: stride
+// times one past the largest run mailbox index, or one stride
+// when there are no runs (the oracle's unwrap_or(1)).
+pub fn ink_worker_mailbox_len(stride: u64, runs: [(u64, u64)]) -> u64 {
+    let top = 1u64
+    for r in runs { if r.0 + 1 > top { top = r.0 + 1 } }
+    stride * top
+}
+
+// mb(il): run il's mailbox address on the device.
+pub fn ink_worker_mb(dev: u64, stride: u64, il: u64) -> u64 {
+    dev + 4 * il * stride
+}
+
+// begin: the next sequence number, wrapping_add(1).max(1).
+pub fn ink_worker_begin(seq: u32) -> u32 {
+    let next = if seq == 4294967295u32 { 0u32 } else { seq + 1u32 }
+    if next < 1u32 { 1u32 } else { next }
+}
+
+// A mailbox word is ahead of seq when it is nonzero and the
+// wrapping i32 difference (word - seq) is >= 0.
+pub fn ink_worker_ahead(word: u32, seq: u32) -> bool {
+    if word == 0u32 { return false }
+    let diff = (word.to_u64() + 4294967296 - seq.to_u64()) % 4294967296
+    diff < 2147483648
+}
+
+// The spin decision for one run: .Proceed when the REQ word is
+// seq; .Skip when stopped, or the REQ or SKIP word is already
+// ahead (a newer seq — the GPU moved on without waiting);
+// .Spin while REQ is an older word and nothing is ahead.
+pub enum InkWait {
+    Proceed,
+    Skip,
+    Spin,
+}
+
+pub fn ink_worker_wait(req: u32, skip: u32, seq: u32, stopped: bool) -> InkWait {
+    if req == seq { return .Proceed }
+    if stopped { return .Skip }
+    if ink_worker_ahead(req, seq) || ink_worker_ahead(skip, seq) { return .Skip }
+    .Spin
+}
+
+// routing's decode: from the IDS block (3k words: ids, weight
+// bits, slots) the k (expert, slot) pairs of a run, the slot
+// read as the i32 its bits hold (returned as i64).
+pub fn ink_worker_routing(words: [u32], k: u64) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = Vec.new()
+    for j in 0..k {
+        let bits = words[2 * k + j].to_u64()
+        let slot = if bits >= 2147483648 { bits.to_i64() - 4294967296 } else { bits.to_i64() }
+        out.push((words[j].to_u64(), slot))
+    }
+    out
+}
+
+// The thread body's CPU picks: the indices j whose slot is
+// negative and that tail_select keeps. `keep` is the keep set
+// of cw_tail_select over the same block (the oracle calls
+// tail_select(&v, k, k)).
+pub fn ink_worker_cpu_picks(words: [u32], k: u64, keep: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for j in 0..k {
+        let bits = words[2 * k + j].to_u64()
+        let slot_neg = bits >= 2147483648
+        if slot_neg && keep[j] { out.push(j) }
+    }
+    out
+}
+
+test "ink worker mailbox arithmetic" {
+    let layout = cw_mailbox_new(8, 64)
+    assert ink_worker_mailbox_len(layout.stride, []) == layout.stride
+    assert ink_worker_mailbox_len(layout.stride, [(0, 3), (2, 1), (1, 4)]) == 3 * layout.stride
+    assert ink_worker_mb(4096, layout.stride, 0) == 4096
+    assert ink_worker_mb(4096, layout.stride, 2) == 4096 + 8 * layout.stride
+    assert ink_worker_begin(0) == 1
+    assert ink_worker_begin(41) == 42
+    assert ink_worker_begin(4294967295u32) == 1
+    assert ink_worker_begin(4294967294u32) == 4294967295u32
+}
+
+test "ink worker ahead and wait decisions" {
+    assert !ink_worker_ahead(0, 5)
+    assert ink_worker_ahead(5, 5)
+    assert ink_worker_ahead(6, 5)
+    assert !ink_worker_ahead(4, 5)
+    // Wrapping: 0 is 1 ahead of u32::MAX, u32::MAX is behind 0.
+    assert ink_worker_ahead(0u32, 4294967295u32) == false
+    assert ink_worker_ahead(1, 4294967295u32)
+    assert !ink_worker_ahead(4294967295u32, 0u32)
+    assert ink_worker_wait(7, 0, 7, false) is .Proceed
+    assert ink_worker_wait(6, 0, 7, false) is .Spin
+    assert ink_worker_wait(8, 0, 7, false) is .Skip
+    assert ink_worker_wait(6, 9, 7, false) is .Skip
+    assert ink_worker_wait(6, 0, 7, true) is .Skip
+    assert ink_worker_wait(7, 0, 7, true) is .Proceed
+}
+
+test "ink worker routing decode and cpu picks" {
+    // k = 4: ids, weight bits, slots [0, 1, -1, -1] (the
+    // forward test's mailbox block shape).
+    let v: Vec<u32> = Vec.new()
+    for x in [10u32, 11, 12, 13] { v.push(x) }
+    for x in [0.4f32, 0.3, 0.2, 0.1] { v.push(std.f32.to_bits(x)) }
+    for x in [0u32, 1, 4294967295, 4294967295] { v.push(x) }
+    let r = ink_worker_routing(v.clone(), 4)
+    assert r == [(10, 0), (11, 1), (12, -1), (13, -1)]
+    // tail_select at rank 4 keeps everything (the forward
+    // test's on_cpu counts at ranks 0/3/2 are exercised in the
+    // forward core's tests through cw_tail_keep directly).
+    let (keep, _, _) = cw_tail_select(v.clone(), 4, 4, 4)
+    assert ink_worker_cpu_picks(v.clone(), 4, keep) == [2, 3]
+}
