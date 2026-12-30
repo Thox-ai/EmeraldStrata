@@ -1,0 +1,157 @@
+// EmeraldStrata — emerald/src/muse_glimmer_dev.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/muse_glimmer/dev.rs (297 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 15): the file's HOST-SIDE SURFACE is
+// ported — the pure sizing and placement arithmetic over
+// supplied values:
+//   - MUSE_ROWS0 (1024, rows a global layer's cache starts
+//     with) and MUSE_DEV_STEPS (64);
+//   - muse_window_rows (2 * window + max(chunk, STEPS));
+//   - muse_grown (half as much again, rounded up to a ROWS0
+//     multiple, within the context limit — past the limit the
+//     rows are still there; the caller enforces the context);
+//   - muse_sections / muse_scratch_bytes (the nine scratch
+//     sections' float counts and their 16-byte-rounded byte
+//     total for a chunk of nt tokens);
+//   - the Kv placement arithmetic over supplied cache sizes:
+//     muse_kv_bytes, muse_global_vram (only global caches in
+//     VRAM count), muse_vram_bytes and muse_placement (host
+//     layer count, VRAM MiB, host MiB).
+// All three oracle tests are ported below; the oracle file's
+// Kv carries backend buffers, so the port carries their byte
+// lengths (MuseKvSize) — the arithmetic is the oracle's.
+//
+// NOT PORTED (declared, device runtime entire): MuseDev
+// itself — the backend buffer allocation, the residency
+// gate (STRATA_MUSE_DEV / STRATA_MUSE_KV_MB env reads
+// included), cache replacement and make_room's device
+// copies, reset's device reallocation, and the whole GPU
+// forward (backend kernels: rms_norm_rope_pairs, kv_store,
+// attn_decode_gq / attn_prefill_m, gemvn / gemm_dense). They
+// execute over device buffers through the backend; no GPU
+// exists on the build host and nothing here fakes them.
+
+namespace emeraldstrata
+
+// Rows a global layer's cache starts with.
+pub const MUSE_ROWS0: u64 = 1024
+// Verify-batch step rows in the device steps buffer.
+pub const MUSE_DEV_STEPS: u64 = 64
+
+// One K/V cache's placement facts, as dev.rs's Kv reduces to
+// for the sizing arithmetic: byte lengths of the K and V
+// buffers, whether they sit in host memory, and whether the
+// layer is a sliding-window layer.
+@derive(Show)
+pub struct MuseKvSize {
+    pub k_len: u64,
+    pub v_len: u64,
+    pub host: bool,
+    pub window: bool,
+}
+
+pub fn muse_kv_bytes(c: MuseKvSize) -> u64 { c.k_len + c.v_len }
+
+// VRAM the global layers' caches take: what
+// STRATA_MUSE_KV_MB caps. The window caches have a fixed
+// size and host caches are not in VRAM.
+pub fn muse_global_vram(kv: [MuseKvSize]) -> u64 {
+    let sum = 0u64
+    for c in kv { if !c.host && !c.window { sum = sum + muse_kv_bytes(c) } }
+    sum
+}
+
+pub fn muse_vram_bytes(kv: [MuseKvSize]) -> u64 {
+    let sum = 0u64
+    for c in kv { if !c.host { sum = sum + muse_kv_bytes(c) } }
+    sum
+}
+
+// Layers whose cache is in host memory, and the MiB of K/V
+// in VRAM and on the host.
+pub fn muse_placement(kv: [MuseKvSize]) -> (u64, u64, u64) {
+    let host = 0u64
+    let host_count = 0u64
+    for c in kv {
+        if c.host { host = host + muse_kv_bytes(c); host_count = host_count + 1 }
+    }
+    (host_count, muse_vram_bytes(kv) >> 20, host >> 20)
+}
+
+// Rows of a sliding-window cache: the window moves to the
+// front once per `window` tokens, never onto itself.
+pub fn muse_window_rows(window: u64, chunk: u64) -> u64 {
+    2 * window + if chunk > MUSE_DEV_STEPS { chunk } else { MUSE_DEV_STEPS }
+}
+
+priv fn muse_next_multiple(x: u64, m: u64) -> u64 {
+    if x == 0 { 0 } else { ((x + m - 1) / m) * m }
+}
+
+// The size a global cache of `rows` grows to for `need`
+// rows: half as much again, within the context limit.
+pub fn muse_grown(rows: u64, need: u64, ctx: u64) -> u64 {
+    let half = rows + rows / 2
+    let grown = muse_next_multiple(if half > need { half } else { need }, MUSE_ROWS0)
+    let cap = if ctx > need { ctx } else { need }
+    if grown < cap { grown } else { cap }
+}
+
+// Floats of the scratch sections for `nt` tokens: x, normed
+// x (then a layer's output), q, gate, attention, k, v, FFN
+// gate, up.
+pub fn muse_sections(cfg: MuseConfig, nt: u64) -> Vec<u64> {
+    let n = cfg.n_embd
+    let qw = cfg.n_head * cfg.head_dim
+    let kvw = cfg.n_head_kv * cfg.head_dim
+    let widths: Vec<u64> = [n, n, qw, qw, qw, kvw, kvw, cfg.n_ff, cfg.n_ff]
+    let out: Vec<u64> = Vec.new()
+    for w in widths { out.push(w * nt) }
+    out
+}
+
+// Bytes of scratch a chunk of `nt` tokens takes.
+pub fn muse_scratch_bytes(cfg: MuseConfig, nt: u64) -> u64 {
+    let sum = 0u64
+    for count in muse_sections(cfg, nt) { sum = sum + muse_next_multiple(4 * count, 16) }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle file's three tests, ported verbatim.
+// ---------------------------------------------------------------------------
+
+priv fn muse_kv_size(len: u64, host: bool, window: bool) -> MuseKvSize {
+    MuseKvSize { k_len: len, v_len: len, host: host, window: window }
+}
+
+test "muse caches grow by half within the context" {
+    assert muse_grown(1024, 1025, 8192) == 2048
+    assert muse_grown(4096, 4097, 1 << 20) == 6144
+    assert muse_grown(6144, 6145, 8192) == 8192
+    assert muse_grown(1024, 5000, 1 << 20) == 5120
+    // Past the limit the rows are still there: the caller
+    // enforces the context.
+    assert muse_grown(8192, 8200, 8192) == 8200
+}
+
+test "muse the cap counts only global caches in vram" {
+    let caches: Vec<MuseKvSize> = Vec.new()
+    caches.push(muse_kv_size(1000, false, true))
+    caches.push(muse_kv_size(10, false, false))
+    caches.push(muse_kv_size(100, true, false))
+    assert muse_global_vram(caches.view_of()) == 20
+}
+
+test "muse the window never moves onto itself" {
+    let (win, chunk) = (2048u64, 256u64)
+    // The first chunk that does not fit leaves at least two
+    // windows of rows behind it.
+    for nt in [1u64, 7, chunk] { assert muse_window_rows(win, chunk) - nt + 1 - win >= win }
+    // A verify batch with a chunk of one token.
+    assert muse_window_rows(win, 1) - MUSE_DEV_STEPS + 1 - win >= win
+}
