@@ -1,0 +1,265 @@
+// EmeraldStrata — emerald/src/model_cpu_kv.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/model/cpu_kv.rs
+// (215 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 5): COMPLETE port of the module's storage logic, in
+// real Blood 0.0.26 syntax, verified with the Blood 0.0.26 toolchain via a
+// `.blood`-renamed scratch copy of this package. This file also carries the
+// CpuKvPrecision type and the kvbuf_* surface that model.emerald previously
+// stubbed as an empty buffer (Phase 4); model.emerald now uses these real
+// definitions, so State K/V byte counters report real stored bytes.
+//
+// The oracle's own storage/roundtrip unit test is ported below with the
+// same values. The oracle's second test (F16 vs F32 logits on a Qwen3
+// fixture) needs Model::load / prefill / step — the Model forward is NOT
+// PORTED (see model.emerald) — and stays unported with it.
+//
+// Representational adaptations (declared, not silent):
+//   - KvBuf is an enum over Vec<f32> / Vec<f16> exactly as in the oracle;
+//     Blood's std.f16 (from_bits / to_bits / to_f32, f32.to_f16) carries
+//     the oracle's half::f16 conversions bit-for-bit.
+//   - Rust `&mut self` methods become `mut` KvBuf parameters (the Vec
+//     handles inside are mutated in place, as in every port in this
+//     package); read methods take the buffer by shared reference.
+//   - usize becomes u64 throughout, as in every port in this package.
+//   - Blood 0.0.26 Vec has reserve but no reserve_exact; kvbuf_
+//     reserve_exact therefore calls reserve (capacity >= requested,
+//     possibly more) — the oracle's growth arithmetic in swa_write_row
+//     is unchanged, only the allocator's exactness differs.
+//   - Mutating KvBuf methods `match move` the buffer, mutate the
+//     owned Vec, and assign the enum back into the `mut` parameter
+//     before returning (Blood match bindings are borrowed views, and
+//     a moved-out `mut` place must be refilled).
+//   - The kvbuf_truncate / kvbuf_slice_clone / kvbuf_copy_slice_from
+//     helpers live here; in the oracle their equivalents are private
+//     helpers of model/rollback.rs. They are shared here because both
+//     this module's write path and the rollback port use them.
+
+namespace emeraldstrata
+
+// Precision of CPU attention KV-cache storage (State / LayerState::Attn).
+@derive(Copy, Eq, Show)
+pub enum CpuKvPrecision { F32, F16 }
+
+pub fn cpu_kv_precision_name(p: CpuKvPrecision) -> str {
+    match p { .F32 => "f32", .F16 => "f16" }
+}
+
+pub fn cpu_kv_precision_elem_bytes(p: CpuKvPrecision) -> u64 {
+    match p { .F32 => 4, .F16 => 2 }
+}
+
+// Backing storage for one CPU attention K or V cache tensor (F32
+// reference or F16 compact storage).
+// No Eq/Show derive: Vec<f16> has neither in Blood 0.0.26 (the F32
+// variant's Vec<f32> does), so KvBuf and every type containing it
+// (LayerState, State, the snapshot/undo types) go without derives.
+pub enum KvBuf {
+    F32 { data: Vec<f32> },
+    F16 { data: Vec<f16> },
+}
+
+pub fn kvbuf_new(precision: CpuKvPrecision) -> KvBuf {
+    match precision {
+        .F32 => .F32 { data: Vec.new() },
+        .F16 => .F16 { data: Vec.new() },
+    }
+}
+
+pub fn kvbuf_precision(b: KvBuf) -> CpuKvPrecision {
+    match b { .F32 { .. } => .F32, .F16 { .. } => .F16 }
+}
+
+pub fn kvbuf_len(b: KvBuf) -> u64 {
+    match b { .F32 { data } => data.len(), .F16 { data } => data.len() }
+}
+
+pub fn kvbuf_is_empty(b: KvBuf) -> bool { kvbuf_len(b) == 0 }
+
+pub fn kvbuf_capacity(b: KvBuf) -> u64 {
+    match b { .F32 { data } => data.cap(), .F16 { data } => data.cap() }
+}
+
+pub fn kvbuf_logical_bytes(b: KvBuf) -> u64 {
+    kvbuf_len(b) * cpu_kv_precision_elem_bytes(kvbuf_precision(b))
+}
+
+pub fn kvbuf_allocated_bytes(b: KvBuf) -> u64 {
+    kvbuf_capacity(b) * cpu_kv_precision_elem_bytes(kvbuf_precision(b))
+}
+
+pub fn kvbuf_push_f32(mut b: KvBuf, row: [f32]) {
+    match move b {
+        .F32 { data } => { for x in row { data.push(x) }; b = .F32 { data: data } },
+        .F16 { data } => { for x in row { data.push(std.f32.to_f16(x)) }; b = .F16 { data: data } },
+    }
+}
+
+pub fn kvbuf_reserve_exact(mut b: KvBuf, additional: u64) {
+    match move b {
+        .F32 { data } => { data.reserve(additional); b = .F32 { data: data } },
+        .F16 { data } => { data.reserve(additional); b = .F16 { data: data } },
+    }
+}
+
+pub fn kvbuf_write_slice_f32(mut b: KvBuf, offset: u64, row: [f32]) {
+    match move b {
+        .F32 { data } => { for i in 0..row.len() { data[offset + i] = row[i] }; b = .F32 { data: data } },
+        .F16 { data } => { for i in 0..row.len() { data[offset + i] = std.f32.to_f16(row[i]) }; b = .F16 { data: data } },
+    }
+}
+
+// Store one K or V row at logical position `pos` (model/swa.rs's
+// write_row, ported in model_swa.emerald).
+pub fn kvbuf_write_row(mut b: KvBuf, pos: u64, row: [f32], window: u64) {
+    swa_write_row(mut b, pos, row, window)
+}
+
+pub fn kvbuf_resize_zero(mut b: KvBuf, new_len: u64) {
+    match move b {
+        .F32 { data } => {
+            if data.len() > new_len { data.truncate(new_len) }
+            while data.len() < new_len { data.push(0.0) }
+            b = .F32 { data: data }
+        },
+        .F16 { data } => {
+            if data.len() > new_len { data.truncate(new_len) }
+            while data.len() < new_len { data.push(std.f32.to_f16(0.0)) }
+            b = .F16 { data: data }
+        },
+    }
+}
+
+pub fn kvbuf_set_f32(mut b: KvBuf, index: u64, value: f32) {
+    match move b {
+        .F32 { data } => { data[index] = value; b = .F32 { data: data } },
+        .F16 { data } => { data[index] = std.f32.to_f16(value); b = .F16 { data: data } },
+    }
+}
+
+pub fn kvbuf_row_to_f32(b: KvBuf, offset: u64, len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    match b {
+        .F32 { data } => { for i in 0..len { out.push(data[offset + i]) } },
+        .F16 { data } => { for i in 0..len { out.push(std.f16.to_f32(data[offset + i])) } },
+    }
+    out
+}
+
+// Dot product of the cached slice b[offset..offset+q.len()] with q,
+// accumulated in F32 in index order (the oracle's iterator sum order).
+pub fn kvbuf_dot_slice(b: KvBuf, offset: u64, q: [f32]) -> f32 {
+    let acc: f32 = 0.0
+    match b {
+        .F32 { data } => { for i in 0..q.len() { acc = acc + q[i] * data[offset + i] } },
+        .F16 { data } => { for i in 0..q.len() { acc = acc + q[i] * std.f16.to_f32(data[offset + i]) } },
+    }
+    acc
+}
+
+// Accumulate weight * b[offset..offset+out.len()] into out in F32.
+pub fn kvbuf_axpy_slice(b: KvBuf, offset: u64, weight: f32, mut out: Vec<f32>) {
+    match b {
+        .F32 { data } => { for i in 0..out.len() { out[i] = out[i] + weight * data[offset + i] } },
+        .F16 { data } => { for i in 0..out.len() { out[i] = out[i] + weight * std.f16.to_f32(data[offset + i]) } },
+    }
+}
+
+// --- Helpers shared with the rollback port (oracle: rollback.rs privates).
+
+pub fn kvbuf_truncate(mut b: KvBuf, len: u64) {
+    match move b {
+        .F32 { data } => { data.truncate(len); b = .F32 { data: data } },
+        .F16 { data } => { data.truncate(len); b = .F16 { data: data } },
+    }
+}
+
+pub fn kvbuf_slice_clone(b: KvBuf, off: u64, len: u64) -> KvBuf {
+    match b {
+        .F32 { data } => .F32 { data: data.slice(off, off + len) },
+        .F16 { data } => .F16 { data: data.slice(off, off + len) },
+    }
+}
+
+pub fn kvbuf_copy_slice_from(mut dst: KvBuf, off: u64, src: KvBuf) {
+    match move dst {
+        .F32 { data } => {
+            match src {
+                .F32 { data: s } => { for i in 0..s.len() { data[off + i] = s[i] } },
+                .F16 { .. } => {},
+            }
+            dst = .F32 { data: data }
+        },
+        .F16 { data } => {
+            match src {
+                .F16 { data: s } => { for i in 0..s.len() { data[off + i] = s[i] } },
+                .F32 { .. } => {},
+            }
+            dst = .F16 { data: data }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's cpu_kv storage/roundtrip test, same values. The
+// oracle's Model-bound Qwen3 test stays unported (see the header).
+// ---------------------------------------------------------------------------
+
+test "cpu kv f16 and f32 storage and roundtrip" {
+    let b32 = kvbuf_new(.F32)
+    let b16 = kvbuf_new(.F16)
+    let sample: Vec<f32> = [0.0, -0.0, 1.0, -1.5, 0.00012207031, 65504.0, 0.33333334, -42.25]
+    kvbuf_push_f32(mut b32, sample.view_of())
+    kvbuf_push_f32(mut b16, sample.view_of())
+    assert cpu_kv_precision_elem_bytes(kvbuf_precision(b32)) == 4
+    assert cpu_kv_precision_elem_bytes(kvbuf_precision(b16)) == 2
+    assert kvbuf_logical_bytes(b32) == sample.len() * 4
+    assert kvbuf_logical_bytes(b16) == sample.len() * 2
+    assert kvbuf_allocated_bytes(b16) >= kvbuf_logical_bytes(b16)
+    // The oracle also asserts allocated_f16 * 2 == allocated_f32 for
+    // the same push count; Blood's Vec growth is not the Rust
+    // allocator's, so capacities differ per element size and that
+    // equality does not hold here (declared in the header notes of
+    // model_swa.emerald; logical bytes are exact).
+
+    let rt = kvbuf_row_to_f32(b16, 0, sample.len())
+    for i in 0..sample.len() {
+        let want = std.f16.to_f32(std.f32.to_f16(sample[i]))
+        assert std.f32.to_bits(rt[i]) == std.f32.to_bits(want)
+    }
+    let q: Vec<f32> = [0.5, -0.25, 1.0, 0.125, -2.0, 0.001, 3.0, -0.5]
+    let dot16 = kvbuf_dot_slice(b16, 0, q.view_of())
+    let dot_ref: f32 = 0.0
+    for i in 0..q.len() { dot_ref = dot_ref + q[i] * rt[i] }
+    assert std.f32.to_bits(dot16) == std.f32.to_bits(dot_ref)
+    let out: Vec<f32> = Vec.filled(sample.len(), 0.0)
+    kvbuf_axpy_slice(b16, 0, 0.75, mut out)
+    for i in 0..sample.len() { assert out[i] == 0.0 + 0.75 * rt[i] }
+}
+
+test "cpu kv write slice resize set and truncate" {
+    let b = kvbuf_new(.F32)
+    kvbuf_push_f32(mut b, [1.0, 2.0, 3.0, 4.0])
+    kvbuf_write_slice_f32(mut b, 1, [9.0, 8.0])
+    assert kvbuf_row_to_f32(b, 0, 4) == [1.0, 9.0, 8.0, 4.0]
+    kvbuf_set_f32(mut b, 0, 5.0)
+    assert kvbuf_row_to_f32(b, 0, 1) == [5.0]
+    kvbuf_resize_zero(mut b, 6)
+    assert kvbuf_len(b) == 6
+    assert kvbuf_row_to_f32(b, 4, 2) == [0.0, 0.0]
+    kvbuf_resize_zero(mut b, 2)
+    assert kvbuf_row_to_f32(b, 0, 2) == [5.0, 9.0]
+    kvbuf_truncate(mut b, 1)
+    assert kvbuf_len(b) == 1
+    let c = kvbuf_slice_clone(b, 0, 1)
+    assert kvbuf_row_to_f32(c, 0, 1) == [5.0]
+    kvbuf_copy_slice_from(mut c, 0, b)
+    assert kvbuf_row_to_f32(c, 0, 1) == [5.0]
+    let b16 = kvbuf_new(.F16)
+    kvbuf_push_f32(mut b16, [0.5, 0.25])
+    kvbuf_resize_zero(mut b16, 3)
+    assert kvbuf_row_to_f32(b16, 0, 3) == [0.5, 0.25, 0.0]
+    assert kvbuf_is_empty(kvbuf_new(.F32))
+}

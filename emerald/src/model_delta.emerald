@@ -1,0 +1,113 @@
+// EmeraldStrata — emerald/src/model_delta.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata
+// src/model/delta_avx2.rs (103 lines, v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 5): the module's MATH is ported completely as the
+// scalar equivalent; the AVX2 kernel itself is NOT PORTED and is not
+// faked. Blood 0.0.26 has std.simd vectors, but the oracle kernel is a
+// hand-scheduled 8-row transpose/FMA pipeline whose rounding contract is
+// defined by its scalar reference; the honest port is that scalar
+// reference, which is exactly what the oracle's own unit test checks the
+// SIMD kernel against, element for element, bit for bit:
+//
+//   for each value row j (of 128):
+//     row *= decay
+//     sk = dot(row, k)              (increasing key order, F32 sum)
+//     d  = beta * (v[j] - sk)
+//     row += d * k
+//     out[j] = dot(row, q) * scale  (increasing key order, F32 sum)
+//
+// Rows are independent in the oracle kernel (each tile row uses its own
+// v[j] and its own dot products), so the per-row scalar order above is
+// the same computation, not an approximation of it. The oracle test is
+// ported below unchanged in structure: the same LCG (seed 617), the same
+// decay/beta cycles, 12 repeated updates, and bit-exact assertions of
+// both the state and the output against an in-test scalar reference.
+// Note the limit this implies: the port proves the scalar math matches
+// the oracle's scalar reference (which is also the SIMD kernel's
+// contract); it does not re-verify the AVX2 assembly-level scheduling,
+// which has no Emerald counterpart.
+//
+// Representational adaptations (declared, not silent):
+//   - The fixed [f32; 128] output and 128x128 state become Vec<f32> of
+//     the same lengths; D is the constant 128, as in the oracle.
+//   - The oracle asserts the input lengths; the port fails with
+//     ModelError.Msg on a length mismatch instead of panicking.
+//   - The LCG in the test uses masked u64 arithmetic in place of Rust's
+//     wrapping u32 arithmetic; the produced sequence is identical.
+
+namespace emeraldstrata
+
+pub const DELTA_D: u64 = 128
+
+// One DeltaNet head, scalar form (see the header). The stored state
+// remains row-major: 128 value rows of 128 keys.
+pub fn delta_update(mut state: Vec<f32>, v: [f32], k: [f32], q: [f32], decay: f32, beta: f32, scale: f32, mut out: Vec<f32>) fails { ModelError } {
+    if state.len() != DELTA_D * DELTA_D || v.len() != DELTA_D || k.len() != DELTA_D || q.len() != DELTA_D || out.len() != DELTA_D {
+        fail .Msg { msg: "delta_update: state/v/k/q/out must be 128x128 / 128 / 128 / 128 / 128" }
+    }
+    for j in 0..DELTA_D {
+        let base = j * DELTA_D
+        for i in 0..DELTA_D { state[base + i] = state[base + i] * decay }
+        let sk: f32 = 0.0
+        for i in 0..DELTA_D { sk = sk + state[base + i] * k[i] }
+        let d = beta * (v[j] - sk)
+        for i in 0..DELTA_D { state[base + i] = state[base + i] + d * k[i] }
+        let y: f32 = 0.0
+        for i in 0..DELTA_D { y = y + state[base + i] * q[i] }
+        out[j] = y * scale
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the oracle's delta_avx2 test, same seed, same cycles, same
+// bit-exact assertions against the scalar reference.
+// ---------------------------------------------------------------------------
+
+priv fn delta_test_next(s: u64) -> (u64, f32) {
+    let ns = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+    (ns, ns.to_u32().to_i32().to_f32() * 1e-10)
+}
+
+test "delta state and output match after repeated updates" {
+    let seed: u64 = 617
+    let state: Vec<f32> = Vec.new()
+    for _ in 0..DELTA_D * DELTA_D {
+        let (ns, x) = delta_test_next(seed)
+        seed = ns
+        state.push(x)
+    }
+    let reference = state.clone()
+    let decays: Vec<f32> = [0.0, 1.0, 0.997, 0.75]
+    let betas: Vec<f32> = [0.33, 0.0, 0.93]
+    for t in 0..12 {
+        let q: Vec<f32> = Vec.new()
+        let k: Vec<f32> = Vec.new()
+        let v: Vec<f32> = Vec.new()
+        for _ in 0..DELTA_D { let (ns, x) = delta_test_next(seed); seed = ns; q.push(x) }
+        for _ in 0..DELTA_D { let (ns, x) = delta_test_next(seed); seed = ns; k.push(x) }
+        for _ in 0..DELTA_D { let (ns, x) = delta_test_next(seed); seed = ns; v.push(x) }
+        let decay = decays[t % 4]
+        let beta = betas[t % 3]
+        let scale = 1.0 / std.f32.sqrt(128.0)
+        let out: Vec<f32> = Vec.filled(DELTA_D, 0.0)
+        delta_update(mut state, v.view_of(), k.view_of(), q.view_of(), decay, beta, scale, mut out)?
+        for j in 0..DELTA_D {
+            let base = j * DELTA_D
+            for i in 0..DELTA_D { reference[base + i] = reference[base + i] * decay }
+            let sk: f32 = 0.0
+            for i in 0..DELTA_D { sk = sk + reference[base + i] * k[i] }
+            let d = beta * (v[j] - sk)
+            for i in 0..DELTA_D { reference[base + i] = reference[base + i] + d * k[i] }
+            let y: f32 = 0.0
+            for i in 0..DELTA_D { y = y + reference[base + i] * q[i] }
+            assert std.f32.to_bits(out[j]) == std.f32.to_bits(y * scale)
+        }
+        for i in 0..DELTA_D * DELTA_D {
+            assert std.f32.to_bits(state[i]) == std.f32.to_bits(reference[i])
+        }
+    }
+}

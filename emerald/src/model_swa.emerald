@@ -1,0 +1,128 @@
+// EmeraldStrata — emerald/src/model_swa.emerald
+//
+// Emerald (Blood-syntax) port of upstream RustingStrata src/model/swa.rs
+// (196 lines, v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+//
+// Port status (Phase 5): COMPLETE port of the module's logic — ring_slot
+// and write_row are small pure index/storage functions over KvBuf
+// (model_cpu_kv.emerald) — in real Blood 0.0.26 syntax, verified with the
+// Blood 0.0.26 toolchain via a `.blood`-renamed scratch copy of this
+// package.
+//
+// The oracle's only unit test drives a full 2-layer Qwen3 Model through
+// step/prefill and compares bounded vs unbounded runs; the Model forward
+// is NOT PORTED (see model.emerald), so that test stays unported. The
+// tests below instead exercise write_row directly at the buffer level
+// with the same window (W=4), the same crossing points (W-1, W, W+1,
+// >2W, repeated wraparound over 14 rows) and the same storage assertions
+// the oracle test makes on its SWA layer (live length and contents;
+// the capacity bound is allocator-specific, see below), for both
+// precisions.
+//
+// Representational adaptations (declared, not silent):
+//   - usize becomes u64 throughout, as in every port in this package.
+//   - The oracle's reserve_exact calls map to Blood's Vec reserve
+//     (Blood 0.0.26 has no reserve_exact); the growth arithmetic
+//     (target = (capacity * 2).max(width).min(max_elems), reserve
+//     target - len) is the oracle's, unchanged, but Blood's allocator
+//     may grant more than requested, so allocated_bytes can exceed
+//     the Rust oracle's exact-reserve capacity for the same writes.
+//     Logical lengths and contents are exact; the oracle test's
+//     capacity-bound assertion is therefore not ported (its length
+//     and content assertions are, in buffer-level form).
+
+namespace emeraldstrata
+
+// Map logical token position `pos` to its physical row slot in a KV
+// cache.
+// - `window == 0`: full-attention unbounded storage (slot = `pos`).
+// - `window > 0`: bounded sliding-window ring buffer (slot = `pos %
+//   window`).
+pub fn ring_slot(pos: u64, window: u64) -> u64 {
+    if window > 0 { pos % window } else { pos }
+}
+
+// Store one K or V row at logical position `pos`.
+// - `window == 0`: full-attention unbounded append (physical slot =
+//   `pos`).
+// - `window > 0`: bounded sliding-window ring buffer of at most
+//   `window` rows (physical slot = `pos % window`), growing with exact
+//   capacity up to `window * row.len()` and reusing expired slots in
+//   place thereafter.
+pub fn swa_write_row(mut buf: KvBuf, pos: u64, row: [f32], window: u64) {
+    if window == 0 {
+        kvbuf_push_f32(mut buf, row)
+        return
+    }
+    let width = row.len()
+    let max_elems = window * width
+    let slot = ring_slot(pos, window)
+    let off = slot * width
+    if kvbuf_len(buf) < max_elems && off == kvbuf_len(buf) {
+        if kvbuf_len(buf) + width > kvbuf_capacity(buf) {
+            let target = std.num.max(kvbuf_capacity(buf) * 2, width)
+            let capped = std.num.min(target, max_elems)
+            kvbuf_reserve_exact(mut buf, capped - kvbuf_len(buf))
+        }
+        kvbuf_push_f32(mut buf, row)
+    } else {
+        if kvbuf_len(buf) < off + width {
+            let need = std.num.min(off + width, max_elems)
+            if need > kvbuf_capacity(buf) {
+                kvbuf_reserve_exact(mut buf, need - kvbuf_len(buf))
+            }
+            kvbuf_resize_zero(mut buf, need)
+        }
+        kvbuf_write_slice_f32(mut buf, off, row)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: buffer-level ring behaviour (see the header for why the
+// oracle's Model-level test is not the one ported).
+// ---------------------------------------------------------------------------
+
+test "swa ring slot mapping" {
+    assert ring_slot(0, 0) == 0
+    assert ring_slot(17, 0) == 17
+    assert ring_slot(0, 4) == 0
+    assert ring_slot(3, 4) == 3
+    assert ring_slot(4, 4) == 0
+    assert ring_slot(13, 4) == 1
+}
+
+test "swa write row ring wraps and stays bounded f32" {
+    let w: u64 = 4
+    let width: u64 = 2
+    let buf = kvbuf_new(.F32)
+    for pos in 0..14 {
+        let row: Vec<f32> = [pos.to_f32(), (100 + pos).to_f32()]
+        swa_write_row(mut buf, pos, row.view_of(), w)
+        let live = std.num.min(pos + 1, w)
+        assert kvbuf_len(buf) == live * width
+    }
+    // After 14 rows the ring holds rows 10..13 in slots 2,3,0,1.
+    assert kvbuf_row_to_f32(buf, 0, 2) == [12.0, 112.0]
+    assert kvbuf_row_to_f32(buf, 2, 2) == [13.0, 113.0]
+    assert kvbuf_row_to_f32(buf, 4, 2) == [10.0, 110.0]
+    assert kvbuf_row_to_f32(buf, 6, 2) == [11.0, 111.0]
+}
+
+test "swa write row unbounded appends and f16 ring matches" {
+    let buf = kvbuf_new(.F32)
+    for pos in 0..5 {
+        swa_write_row(mut buf, pos, [pos.to_f32()], 0)
+    }
+    assert kvbuf_len(buf) == 5
+    assert kvbuf_row_to_f32(buf, 0, 5) == [0.0, 1.0, 2.0, 3.0, 4.0]
+    let b16 = kvbuf_new(.F16)
+    for pos in 0..6 {
+        swa_write_row(mut b16, pos, [pos.to_f32(), 0.5], 4)
+    }
+    assert kvbuf_len(b16) == 8
+    // Slots: pos4 -> slot0, pos5 -> slot1, pos2/pos3 remain in slots 2/3.
+    assert kvbuf_row_to_f32(b16, 0, 2) == [4.0, 0.5]
+    assert kvbuf_row_to_f32(b16, 2, 2) == [5.0, 0.5]
+    assert kvbuf_row_to_f32(b16, 4, 2) == [2.0, 0.5]
+}
