@@ -71,11 +71,13 @@ const TOO_BIG = 950e9 / 2.6;
 const where = (cls) => (runsIn(cls) === 'emerald' ? 'Runs in EmeraldStrata' : 'Runs in llama.cpp');
 const convertible = (m) => runsIn(classOf(m)) && !m.gated && !packed(m) && !SCORES.includes(m.pipeline_tag);
 async function newest() {
-  const want = ['config', 'gated', 'pipeline_tag', 'createdAt', 'safetensors', 'cardData'].map((x) => `expand[]=${x}`).join('&');
+  const want = ['config', 'gated', 'pipeline_tag', 'createdAt', 'safetensors', 'cardData', 'trendingScore'].map((x) => `expand[]=${x}`).join('&');
   const lists = await Promise.all(['text-generation', 'image-text-to-text'].map((t) => api(`/api/models?pipeline_tag=${t}&filter=safetensors&sort=trendingScore&direction=-1&limit=100&${want}`)));
-  const recent = Date.now() - 200 * 864e5, bytes = (m) => Object.entries(m.safetensors?.parameters ?? {}).reduce((n, [k, v]) => n + v * ({ F64: 8, F32: 4, I32: 4, F16: 2, BF16: 2 }[k] ?? 1), 0);
-  return lists.flat().filter((m) => MAKERS.has(m.id.split('/')[0]) && convertible(m) && m.cardData?.license && Date.parse(m.createdAt) > recent && bytes(m) > 0 && bytes(m) < TOO_BIG)
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 10).map((m) => ({ id: m.id, note: `${where(classOf(m))}. ${gb(bytes(m))}, ${new Date(m.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}` }));
+  const seen = {}, recent = Date.now() - 200 * 864e5, bytes = (m) => Object.entries(m.safetensors?.parameters ?? {}).reduce((n, [k, v]) => n + v * ({ F64: 8, F32: 4, I32: 4, F16: 2, BF16: 2 }[k] ?? 1), 0);
+  return lists.flat().filter((m) => MAKERS.has(m.id.split('/')[0]) && convertible(m) && !/ocr/i.test(m.id) && m.cardData?.license && Date.parse(m.createdAt) > recent && bytes(m) > 0 && bytes(m) < TOO_BIG)
+    .sort((a, b) => (b.trendingScore ?? 0) - (a.trendingScore ?? 0))
+    .filter((m) => { const o = m.id.split('/')[0]; seen[o] = (seen[o] ?? 0) + 1; return seen[o] <= 2; }) // No maker fills the list.
+    .slice(0, 10).map((m) => ({ id: m.id, note: `${where(classOf(m))}. ${gb(bytes(m))}, ${new Date(m.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}` }));
 }
 
 const starters = () => START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`));
