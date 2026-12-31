@@ -19,20 +19,20 @@
 <header class="bar">
   <a class="brand" href="https://www.thox.ai" target="_blank" rel="noopener" aria-label="THOX.ai"><!--{logo}--></a>
   <nav>
-    <button id="account" class="btn ghost" type="button" hidden></button>
-    <a class="btn secondary" href="https://github.com/Thox-ai/EmeraldStrata/releases/latest" target="_blank" rel="noopener"><i class="ic" data-i="download"></i>Get EmeraldStrata</a>
+    <a class="btn ghost" href="https://github.com/Thox-ai/EmeraldStrata/releases/latest" target="_blank" rel="noopener"><i class="ic" data-i="download"></i>Get EmeraldStrata</a>
+    <button id="account" class="btn secondary" type="button"></button>
   </nav>
 </header>
 <main id="main">
   <section class="intro">
     <h1>Will it run in EmeraldStrata?</h1>
-    <p>Find a Hugging Face model and check it before you download it.</p>
+    <p>Check a Hugging Face model before you download it. If it only needs converting, sign in and Hugging Face’s computers do the work.</p>
     <form id="search" role="search">
       <label class="sr" for="q">Model name</label>
       <div class="find"><i class="ic" data-i="search"></i><input id="q" name="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" placeholder="Model name or link"><button class="btn primary" type="submit">Search</button></div>
       <fieldset class="seg"><legend class="sr">What to look for</legend>
         <label><input type="radio" name="kind" value="gguf" checked><span>Ready to run</span></label>
-        <label><input type="radio" name="kind" value="source"><span>Needs converting</span></label>
+        <label><input type="radio" name="kind" value="source"><span>Convert one</span></label>
       </fieldset>
     </form>
   </section>

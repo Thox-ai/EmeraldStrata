@@ -1,7 +1,7 @@
 // The page: search, check, convert.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
 import { archVerdict, CONVERTS, judge, PLANNED, readHeader, RUNS, VERSION } from './engine.js';
-import { canSignIn, finishSignIn, inFrame, ownTab, session, signIn, signOut, wanted } from './oauth.js';
+import { canSignIn, finishSignIn, inFrame, ownTab, session, signIn, signOut, wanted, wantsSignIn } from './oauth.js';
 
 const HUB = 'https://huggingface.co', REPO = 'https://github.com/Thox-ai/EmeraldStrata';
 const JOB = { url: '{job}', sha: '{jobsha}' }; // The conversion script, pinned to a commit and checked before use.
@@ -30,7 +30,8 @@ const START = {
   source: [['Qwen/Qwen3-0.6B', '1.5 GB'], ['Qwen/Qwen3.5-0.8B', '1.7 GB'], ['Qwen/Qwen3-1.7B', '4.1 GB'], ['Qwen/Qwen3-4B', '8.1 GB'], ['Qwen/Qwen3.5-4B', '9.3 GB'], ['Qwen/Qwen3-8B', '16.4 GB']],
 };
 const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
-const request = (id, arch) => `${REPO}/issues/new?${new URLSearchParams({ template: 'model-request.yml', title: `Model request: ${id}`, model: `${HUB}/${id}`, architecture: arch ?? '' })}`;
+// Requests go to the engine's own page on Hugging Face, so the account people have there is enough.
+const request = (id, arch) => `${HUB}/Thox-ai/EmeraldStrata/discussions/new?${new URLSearchParams({ title: `Model request: ${id}`, description: `Please add this model to EmeraldStrata.\n\nModel: ${HUB}/${id}\nFamily: ${arch ?? 'not listed'}\n\nWhat I would use it for: ` })}`;
 let turn = 0; // The newest request wins; older answers are dropped.
 
 async function api(url) {
@@ -62,30 +63,35 @@ function row(id, ok, note) {
   return el('li', {}, b);
 }
 
+const starters = () => START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`));
+
 async function search(q) {
   const my = ++turn, ready = kind() === 'gguf';
   closeDetail();
   $('listname').textContent = q ? 'Results' : 'Good places to start';
-  if (!q) { status(''); $('results').replaceChildren(...START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`))); return; }
+  if (!q) { status(''); $('results').replaceChildren(...starters()); return; }
   $('results').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'skel' }, el('i'), el('i'))));
   status('Searching');
   const p = new URLSearchParams({ search: q, limit: '30', sort: 'downloads', direction: '-1' });
   p.append('filter', ready ? 'gguf' : 'safetensors');
-  for (const x of ['downloads', 'gated', 'pipeline_tag', ready ? 'gguf' : 'config']) p.append('expand[]', x);
+  for (const x of ['downloads', 'gated', 'pipeline_tag', 'gguf', ...(ready ? [] : ['config'])]) p.append('expand[]', x);
   let list;
   try { list = await api(`/api/models?${p}`); } catch (e) { if (my === turn) $('results').replaceChildren(); throw e; }
   if (my !== turn) return;
   const judged = list.map((m) => {
-    const c = classOf(m), arch = ready ? m.gguf?.architecture : CONVERTS[c], a = archVerdict(arch);
+    const c = classOf(m), arch = ready ? m.gguf?.architecture : CONVERTS[c] ?? (c ? undefined : m.gguf?.architecture), a = archVerdict(arch);
     const scores = SCORES.includes(m.pipeline_tag) || /embed|rerank/i.test(m.id);
-    const small = !ready && packed(m), ok = a.ok && !scores && !small && (ready || !m.gated);
-    const why = ok ? a.name : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok ? 'Asks for permission first' : arch || c ? `${arch ? a.name : c} does not run yet` : 'Family not listed';
+    const small = !ready && packed(m), ok = a.ok && !scores && !small && (ready || (c && !m.gated));
+    const why = ok ? a.name : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok ? 'Asks for permission first' : arch || c ? `${arch ? a.name : c.replace(/For(CausalLM|ConditionalGeneration)$/, '')} does not run yet` : 'Family not listed';
     return { m, ok, why };
   });
   judged.sort((a, b) => b.ok - a.ok);
   const good = judged.filter((x) => x.ok).length;
-  status(!list.length ? 'No models match. Try fewer words.' : `${good} of ${list.length} ${ready ? 'look ready to run' : 'can be converted'}`);
-  $('results').replaceChildren(...judged.map(({ m, ok, why }) => row(m.id, ok, (o) => `${why}. By ${o}, ${count(m.downloads)} downloads`)));
+  status(!list.length ? 'No models match. Try fewer words.' : !good ? (ready ? 'None of these run yet' : 'None of these can be converted yet') : `${good} of ${list.length} ${ready ? 'look ready to run' : 'can be converted'}`);
+  const rows = judged.map(({ m, ok, why }) => row(m.id, ok, (o) => `${why}. By ${o}, ${count(m.downloads)} downloads`));
+  // Never leave people at a dead end: offer models that do run.
+  if (!good) rows.splice(4, 0, el('li', { className: 'sep', textContent: ready ? 'These run today' : 'These convert today' }), ...starters().slice(0, 4), el('li', { className: 'sep', textContent: rows.length > 4 ? 'More matches' : 'Or try another name' }));
+  $('results').replaceChildren(...rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +129,7 @@ async function open(id, from) {
   return show(verdict('not', 'no', 'Nothing to check', 'This page has no GGUF file and no safetensors weights.'));
 }
 
-const notYet = (id, why, arch) => [verdict('not', 'no', 'Not yet', why), el('p', { className: 'hint', textContent: 'Converting it would not help. The engine needs code for this kind of model first.' }),
+const notYet = (id, why, arch) => [verdict('not', 'no', 'Not yet', why), el('p', { className: 'hint', textContent: 'No conversion can change that: EmeraldStrata needs its own code for each family. Ask for it, and we can see which families people want most.' }),
   el('p', { className: 'acts' }, linkButton('secondary', 'ask', 'Request this model', request(id, arch)), linkButton('secondary', 'book-open', 'Add it yourself', `${REPO}/blob/main/docs/ADD_A_MODEL.md`))];
 
 function codeBlock(text) {
@@ -199,40 +205,41 @@ function convertView(show, m) {
   const intro = [verdict('yes', 'convert', 'Yes, after converting', `${RUNS[arch]} runs. This page has only the original weights.`),
     el('p', { className: 'hint' }, 'Someone may have done it already. ', link(others, 'See converted copies'), '.')];
   const s = session(), price = big ? '$1.00' : '$0.03';
-  const terms = facts([['Original', gb(bytes)], ['Runs on', 'Your Hugging Face account'], ['Price', `About ${price} an hour`], ['License', license]]);
+  const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * 0.31)}`], ['Hugging Face charges', `About ${price} an hour`], ['License', license]]);
   if (!s) {
-    const go = button('primary', 'login', 'Sign in to convert'), note = el('p', { role: 'status', className: 'hint' });
-    go.disabled = !canSignIn();
-    note.textContent = go.disabled ? 'Signing in works only on Hugging Face.' : 'You will be asked for two permissions: to run jobs, and to create repositories. Your other repositories stay closed to this page.';
-    go.onclick = async () => {
-      go.disabled = true;
-      // Browsers keep a framed page's storage apart, so sign-in has to start in a tab of its own.
-      try { if (inFrame()) { ownTab(m.id); note.textContent = 'Carry on in the new tab.'; go.disabled = false; } else await signIn({ open: m.id }); }
-      catch (e) { note.textContent = e.message; note.className = 'bad'; go.disabled = false; }
-    };
-    return show(...intro, terms, el('p', { className: 'acts' }, go), note);
+    const go = button('primary', 'login', 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'Hugging Face will ask you to let this page run jobs and create repositories for you. It cannot open your other repositories.' });
+    go.onclick = () => startSignIn(m.id, go, note);
+    return show(...intro, terms, el('p', { className: 'acts one' }, go), note);
   }
   const size = el('select', { id: 'size' }, ...SIZES.map(([v, t, r]) => el('option', { value: v, textContent: `${t}, about ${gb(bytes * r)} (${v})` })));
   const base = m.id.split('/')[1].replace(/[^\w.-]/g, '-').slice(0, 70);
   const name = el('input', { id: 'name', className: 'text', type: 'text', value: `${base}-EmeraldStrata-GGUF`, maxLength: 96, spellcheck: false, autocapitalize: 'off' });
-  const open_ = el('input', { type: 'checkbox' }), agree = el('input', { type: 'checkbox' });
-  const go = button('primary', 'convert', 'Convert and publish'), out = el('div', { role: 'status', className: 'said' });
-  const wrong = (t, at) => { out.replaceChildren(el('p', { className: 'bad', textContent: t })); at?.focus(); };
+  const open_ = el('input', { type: 'checkbox' });
+  const options = el('details', {}, el('summary', { textContent: 'Options' }), el('div', { className: 'opts' },
+    el('div', { className: 'field' }, el('label', { htmlFor: 'size', textContent: 'Size' }), size),
+    el('div', { className: 'field' }, el('label', { htmlFor: 'name', textContent: 'New model name' }), name, el('small', { textContent: `Published under ${s.user}` })),
+    el('label', { className: 'check' }, open_, el('span', { textContent: 'Make it public. Otherwise only you can see it, and you can open it later.' }))));
+  const go = button('primary', 'convert', 'Convert now'), out = el('div', { role: 'status', className: 'said' });
+  const wrong = (t, at) => { out.replaceChildren(el('p', { className: 'bad', textContent: t })); if (at) { options.open = true; at.focus(); } };
   go.onclick = async () => {
     const repo = name.value.trim();
     if (!/^[A-Za-z0-9][\w.-]{0,95}$/.test(repo) || /\.\.|--/.test(repo)) return wrong('Use letters, digits, dots, dashes and underscores for the name.', name);
-    if (!agree.checked) return wrong('Please confirm the license first.', agree);
     go.disabled = true;
     try { await convert(s, m, { quant: size.value, target: `${s.user}/${repo}`, isPublic: open_.checked, flavor }, out); }
     catch (e) { e.node ? out.replaceChildren(e.node) : wrong(said(e)); go.disabled = false; }
     return undefined;
   };
-  return show(...intro, terms,
-    el('div', { className: 'field' }, el('label', { htmlFor: 'size', textContent: 'Size' }), size),
-    el('div', { className: 'field' }, el('label', { htmlFor: 'name', textContent: 'New model name' }), name, el('small', { textContent: `Published under ${s.user}` })),
-    el('label', { className: 'check' }, open_, el('span', { textContent: 'Make it public. Otherwise only you can see it, and you can open it later.' })),
-    el('label', { className: 'check' }, agree, el('span', {}, `I have read the ${license} license on `, link(`${HUB}/${path(m.id)}`, 'the model page'), ' and may share a converted copy.')),
-    el('p', { className: 'acts' }, go), el('p', { className: 'hint', textContent: `Hugging Face charges your account for the time it runs, so add some credit first. It stops by itself after ${big ? 'six hours' : 'two hours'}.` }), out);
+  return show(...intro, terms, el('p', { className: 'acts one' }, go),
+    el('p', { className: 'hint' }, `It runs on your account as ${s.user}, stops by itself after ${big ? 'six hours' : 'two hours'}, and needs some compute credit. By converting, you confirm that the ${license} license on `, link(`${HUB}/${path(m.id)}`, 'the model page'), ' lets you make this copy.'), out, options);
+}
+
+// Browsers keep a framed page's storage apart, so signing in happens in a tab of its own.
+async function startSignIn(id, go, note) {
+  const tell = (t, bad) => { if (note) { note.textContent = t; note.className = bad ? 'bad' : 'hint'; } else status(t); };
+  if (!canSignIn()) { tell('Signing in works only on Hugging Face.', true); return; }
+  go.disabled = true;
+  try { if (inFrame()) { ownTab(id); tell('Carry on in the new tab.'); go.disabled = false; } else await signIn({ open: id }); }
+  catch (e) { tell(e.message, true); go.disabled = false; }
 }
 
 // The script is the one in our repository, and nothing else: its checksum has to match.
@@ -324,8 +331,9 @@ async function guard(work) { try { await work(); } catch (e) { status(said(e)); 
 
 function showAccount() {
   const s = session(), b = $('account');
-  b.hidden = !s;
-  if (s) { b.replaceChildren(icon('logout'), el('span', { textContent: 'Sign out' })); b.title = `Signed in as ${s.user}`; b.onclick = () => { signOut(); showAccount(); closeDetail(); status('Signed out'); }; }
+  b.replaceChildren(icon(s ? 'logout' : 'login'), el('span', { textContent: s ? 'Sign out' : 'Sign in' }));
+  b.title = s ? `Signed in as ${s.user}` : 'Sign in with Hugging Face';
+  b.onclick = () => { if (!s) { startSignIn('', b); return; } signOut(); showAccount(); closeDetail(); status('Signed out'); };
 }
 
 $('search').onsubmit = (e) => {
@@ -344,9 +352,13 @@ guard(async () => {
   let back = null, wrong = null;
   try { back = await finishSignIn(); } catch (e) { wrong = e; }
   showAccount();
-  const id = back?.carry?.open ?? wanted();
+  // This tab was opened to sign in, so go straight there.
+  if (!back && !wrong && !session() && wantsSignIn()) { status('Opening the Hugging Face sign-in'); await signIn({ open: wanted() ?? '' }); return; }
+  const id = back?.carry?.open || wanted();
+  if (back && !id) document.querySelector('input[value=source]').checked = true;
   if (id) document.querySelector('input[value=source]').checked = true;
   const first = search('').catch((e) => status(said(e)));
   if (id) { await first; await open(id); }
+  if (back && !id) { await first; status(`Signed in as ${session()?.user}. Pick a model to convert.`); }
   if (wrong) { await first; status(wrong.message); }
 });

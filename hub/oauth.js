@@ -22,8 +22,9 @@ export const signOut = () => write(SESSION, null);
 // Safari gives a framed page storage of its own, so the whole sign-in runs in a tab.
 export const inFrame = () => window.top !== window.self;
 export function ownTab(id) {
-  if (!window.open(`${here()}#convert=${encodeURIComponent(id)}`, '_blank')) throw new Error('Your browser blocked the new tab. Allow pop-ups for this page and try again.');
+  if (!window.open(`${here()}#${id ? `convert=${encodeURIComponent(id)}` : 'signin'}`, '_blank')) throw new Error('Your browser blocked the new tab. Allow pop-ups for this page and try again.');
 }
+export const wantsSignIn = () => !inFrame() && canSignIn() && /^#(signin$|convert=)/.test(location.hash);
 export function wanted() {
   const m = /^#convert=([\w.%-]+)$/.exec(location.hash), id = m ? decodeURIComponent(m[1]) : '';
   return /^[\w.-]+\/[\w.-]+$/.test(id) ? id : null;
