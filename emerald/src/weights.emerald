@@ -51,8 +51,8 @@
 //   - Tensor owns its bytes (Vec<u8>); the oracle borrows the map. The
 //     oracle's leaked / boxed storage for synthesized tensors is just the
 //     built map here.
-//   - Weights holds the aux Gguf as Option<Gguf> instead of an optional
-//     borrow; aliases / phys_layer are copied out of ModelConfig.
+//   - Weights borrows its Gguf, and holds the aux one as Option<Gguf>
+//     instead of an optional borrow; aliases / phys_layer are copied out of ModelConfig.
 //   - Paths are str; the mountinfo helpers take the file's text, exactly
 //     like the oracle's *_in functions take the mounts text (the oracle's
 //     own tests call those).
@@ -189,7 +189,8 @@ pub fn tensor_to_f32(t: Tensor) -> Vec<f32> {
 // ---------------------------------------------------------------------------
 
 pub struct Weights {
-    pub g: Gguf,
+    // The oracle borrows its file too.
+    pub g: view Gguf,
     pub aux_g: Option<Gguf>,
     pub aliases: Vec<(str, str)>,
     pub phys_layer: Vec<u64>,
@@ -303,7 +304,7 @@ priv fn is_missing(e: WeightsError) -> bool {
     }
 }
 
-pub fn weights_new(move g: Gguf, move aux_g: Option<Gguf>) -> Weights fails { WeightsError } {
+pub fn weights_new(g: Gguf, move aux_g: Option<Gguf>) -> Weights fails { WeightsError } {
     let c = try {
         model_config_from_gguf(g)?
     } catch {

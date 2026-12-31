@@ -3,21 +3,24 @@
 // runtime_cpu.emerald in github.com/Thox-ai/EmeraldStrata.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
 
-export const VERSION = '0.1.4';
+export const VERSION = '0.1.5';
 
 // general.architecture values that run on the CPU.
 export const RUNS = {
-  qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen3next: 'Qwen3-Next', qwen35: 'Qwen3.5', qwen35moe: 'Qwen3.5 MoE',
+  qwen4exp: 'Qwen4', qwen35: 'Qwen3.5 to 3.8', qwen35moe: 'Qwen3.5 to 3.8 MoE', qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen3next: 'Qwen3-Next',
   minicpm5_moe: 'MiniCPM5 MoE', flint: 'Recursive Flint',
 };
 // Families the Rust original runs and this engine does not yet.
 export const PLANNED = {
-  qwen4exp: 'Qwen3.8-Flash-Next', mellum: 'Mellum 2.1', sensenova_loop: 'SenseNova-Loop', gemma4: 'Gemma 4', 'glm5-next': 'GLM-5.3-Flash',
+  mellum: 'Mellum 2.1', sensenova_loop: 'SenseNova-Loop', gemma4: 'Gemma 4', 'glm5-next': 'GLM-5.3-Flash',
   deepseek41: 'DeepSeek V4.1', hy_v4_flash: 'Hy4', kolibri1: 'Kolibri', gigachat4: 'GigaChat 4', inkling2: 'Inkling 2', inkling2_loop: 'Inkling 2',
   raon1: 'Raon', nemochonk: 'NemoChonk', 'muse-glimmer': 'Muse Glimmer', nemotron_h_moe: 'Nemotron Cascade', kazet: 'SparkV1', spark11: 'SparkV1.1',
 };
 // Transformers classes that llama.cpp converts to an architecture above.
 export const CONVERTS = {
+  Qwen4MoeForConditionalGeneration: 'qwen4exp', Qwen4MoeForCausalLM: 'qwen4exp', Qwen4ForConditionalGeneration: 'qwen4exp', Qwen4ForCausalLM: 'qwen4exp',
+  Qwen4ExpForConditionalGeneration: 'qwen4exp', Qwen4ExpForCausalLM: 'qwen4exp',
+  MiniCPM5MoEForCausalLM: 'minicpm5_moe', MiniCPM5MoeForCausalLM: 'minicpm5_moe', FlintForCausalLM: 'flint',
   Qwen3ForCausalLM: 'qwen3', Qwen3MoeForCausalLM: 'qwen3moe', Qwen3NextForCausalLM: 'qwen3next',
   Qwen3_5ForConditionalGeneration: 'qwen35', Qwen3_5ForCausalLM: 'qwen35',
   Qwen3_5MoeForConditionalGeneration: 'qwen35moe', Qwen3_5MoeForCausalLM: 'qwen35moe',
@@ -46,11 +49,8 @@ export function judge(h) {
     reasons.push(a.planned ? `${a.name} models do not run yet. The family is on the list.` : `The model family "${a.name}" is not supported.`);
     return { ok: false, fast: false, reasons, name: a.name, arch, planned: a.planned };
   }
-  if (Number(m['split.count'] ?? 1) > 1) reasons.push('The model comes in several files. Merge them into one first.');
   const n = (k) => Number(m[`${arch}.${k}`] ?? 0);
-  if (n('hyper_connection.count') > 0 || n('mhc.streams') > 0) reasons.push('It uses hyper-connections, which do not run yet.');
-  if (n('embedding_length_per_layer_input') > 0) reasons.push('It uses per-layer n-gram embeddings, which do not run yet.');
-  if (n('attention.indexer.top_k') > 0) reasons.push('It uses sparse attention, which does not run yet.');
+  if (n('embedding_length_per_layer_input') > 0 && !h.tensors.some((t) => t.name === 'per_layer_token_embd.weight')) reasons.push('Its n-gram table is in another file. Choose a version that includes it.');
   if (n('pooling_type') > 0) reasons.push('It scores or indexes text instead of writing it, and EmeraldStrata only writes text.');
   if (n('expert_count') > 512) reasons.push('It has more than 512 experts.');
   if (Object.keys(m).some((k) => k.startsWith('prism.hadamard.'))) reasons.push('Its weights are Hadamard-rotated, which does not run yet.');

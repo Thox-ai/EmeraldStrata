@@ -11,9 +11,20 @@ namespace emeraldstrata
 // A two-layer qwen3moe model, 8 wide: a dense layer, then 2 of 3 experts.
 // Weights come from a small LCG. `drop` leaves one tensor out; `arch`
 // replaces the architecture name.
-priv fn tiny_gguf(arch: str, drop: str) -> Vec<u8> {
+priv fn tiny_gguf(arch: str, drop: str) -> Vec<u8> { tiny_part(arch, drop, "", 0, 1) }
+
+// The same model as file `no` of `count`, with only the tensor `only` if that
+// is not empty.
+priv fn tiny_part(arch: str, drop: str, only: str, no: u32, count: u32) -> Vec<u8> {
     let kv: Vec<u8> = Vec.new()
     let n: u64 = 0
+    if count > 1 {
+        for i in [("split.no", no), ("split.count", count)] {
+            let b: Vec<u8> = Vec.new()
+            b.push_u32_le(i.1)
+            n = push_gguf_kv(mut kv, n, i.0, 4, b)
+        }
+    }
     n = push_gguf_kv(mut kv, n, "general.architecture", 8, tiny_str(arch))
     let ints: [(str, u32); 8] = [("block_count", 2), ("embedding_length", 8), ("attention.head_count", 2), ("attention.head_count_kv", 1),
         ("attention.key_length", 4), ("expert_count", 3), ("expert_used_count", 2), ("leading_dense_block_count", 1)]
@@ -58,14 +69,18 @@ priv fn tiny_gguf(arch: str, drop: str) -> Vec<u8> {
     let infos: Vec<u8> = Vec.new()
     let data: Vec<u8> = Vec.new()
     let seed: u64 = 1
-    let count: u64 = 0
+    let tensors: u64 = 0
     for s in shapes {
-        if s.0 == drop { continue }
-        count = count + 1
+        let elems: u64 = 1
+        for d in s.1 { elems = elems * d }
+        if s.0 == drop || (only != "" && s.0 != only) {
+            for _ in 0..elems { seed = (seed * 1103515245 + 12345) % 2147483648 }
+            continue
+        }
+        tensors = tensors + 1
         push_gguf_str(mut infos, s.0)
         infos.push_u32_le(s.1.len().to_u32())
-        let elems: u64 = 1
-        for d in s.1 { infos.push_u64_le(d); elems = elems * d }
+        for d in s.1 { infos.push_u64_le(d) }
         infos.push_u32_le(0)
         infos.push_u64_le(data.len())
         for _ in 0..elems {
@@ -77,7 +92,7 @@ priv fn tiny_gguf(arch: str, drop: str) -> Vec<u8> {
     }
     let out: Vec<u8> = [71, 71, 85, 70]
     out.push_u32_le(3)
-    out.push_u64_le(count)
+    out.push_u64_le(tensors)
     out.push_u64_le(n)
     out.push_bytes(kv)
     out.push_bytes(infos)
@@ -366,4 +381,64 @@ test "a cut, empty or missing model file is a clean error" {
             false } catch { std.sys.IoError { .. } => true, std.os.Errno { .. } => false }
         assert missing
     }
+}
+
+priv fn open_error(paths: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let maps = rt_map_files(paths)?
+    defer { rt_close_files(move maps) }
+    let files: Vec<[u8]> = [m.view_of() for m in maps]
+    try {
+        let _ = rt_open_parts(files, paths)?
+        ""
+    } catch { RuntimeError.Msg { msg } => msg }
+}
+
+test "a model in two files answers like the same model in one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let x = "blk.1.ffn_up_exps.weight"
+        std.sys.Fs.write("/m-00001-of-00002.gguf", tiny_part("qwen3moe", x, "", 0, 2))?
+        assert rt_part_paths("/m-00001-of-00002.gguf")? == ["/m-00001-of-00002.gguf"]
+        assert open_error(rt_part_paths("/m-00001-of-00002.gguf")?)?.contains("this model is in 2 parts and 1 can be read here")
+        std.sys.Fs.write("/m-00002-of-00002.gguf", tiny_part("qwen3moe", "", x, 1, 2))?
+        let paths = rt_part_paths("/m-00001-of-00002.gguf")?
+        assert paths == ["/m-00001-of-00002.gguf", "/m-00002-of-00002.gguf"]
+        let maps = rt_map_files(paths)?
+        defer { rt_close_files(move maps) }
+        let files: Vec<[u8]> = [m.view_of() for m in maps]
+        let g = rt_open_parts(files, paths)?
+        assert gguf_mapped_len(g) == files[0].len() + files[1].len()
+        let a = rt_load(g, false)?
+        let b = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?, false)?
+        let sa = rt_state_new(a.cfg, .F32)
+        let sb = rt_state_new(b.cfg, .F32)
+        assert rt_prefill(a, mut sa, [1, 5, 2, 7]) == rt_prefill(b, mut sb, [1, 5, 2, 7])
+        // The second file alone, a file in the wrong place, a tensor twice.
+        assert open_error(["/m-00002-of-00002.gguf"])?.contains("this model is in 2 parts")
+        assert open_error(["/m-00001-of-00002.gguf", "/m-00001-of-00002.gguf"])? == "/m-00001-of-00002.gguf: this is not part 2 of 2"
+        std.sys.Fs.write("/twice.gguf", tiny_part("qwen3moe", "", "token_embd.weight", 1, 2))?
+        assert open_error(["/m-00001-of-00002.gguf", "/twice.gguf"])? == "/twice.gguf: tensor token_embd.weight is in two parts"
+    }
+}
+
+test "only names that say so have further files" {
+    provide { std.sys.MemFs } {
+        let names: Vec<str> = ["/m.gguf", "/m-00002-of-00002.gguf", "/m-00001-of-0000x.gguf", "-00001-of-00002.gguf", "00001-of-00002.gguf"]
+        for p in names {
+            let got = rt_part_paths(p)?
+            assert got.len() == 1 && got[0] == p
+        }
+    }
+}
+
+test "n-gram rows: wrapped hash, end of text and start hide what came before" {
+    let e = RtPle {
+        table: RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, file: 0, at: 0, own: Vec.new(), fast: false },
+        mult: [0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9], off: [0, 97, 300, 500], vocab: [97, 101, 103, 107], eos: 5, heads_per_ngram: 2,
+    }
+    let prev: Vec<i64> = [-1, -1]
+    assert rt_ple_rows(e, mut prev, 17) == [82, 149, 397, 557]
+    assert rt_ple_rows(e, mut prev, 5) == [37, 174, 377, 547]
+    assert rt_ple_rows(e, mut prev, 9) == [78, 120, 351, 602]
+    assert rt_ple_rows(e, mut prev, 11) == [52, 115, 312, 573]
+    assert prev == [11, 9]
 }

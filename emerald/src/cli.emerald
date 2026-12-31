@@ -11,9 +11,9 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.4"
+pub const CLI_VERSION: str = "0.1.5"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.4: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.5: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:
@@ -128,12 +128,12 @@ priv fn cli_text(arg: str) -> str needs { std.sys.Stdio } fails { CliFault, std.
     b.to_str() ?? fail CliFault.Failed { msg: "standard input is not UTF-8" }
 }
 
-// The model in a mapped file. Every command maps, uses, then closes the file;
+// The model in its mapped files. Every command maps, uses, then closes them;
 // the compiler refuses a close while the model still reads from it.
-priv fn cli_open(data: [u8], path: str) -> Gguf fails { CliFault } {
-    try { rt_open_gguf(data, path)? } catch {
+priv fn cli_open(files: [[u8]], paths: [str]) -> Gguf fails { CliFault } {
+    try { rt_open_parts(files, paths)? } catch {
         // The truncation message already names the file.
-        RuntimeError.Msg { msg } => fail CliFault.Failed { msg: if msg.starts_with(path) { msg } else { "${path}: ${msg}" } },
+        RuntimeError.Msg { msg } => fail CliFault.Failed { msg: if msg.starts_with(paths[0]) { msg } else { "${paths[0]}: ${msg}" } },
     }
 }
 
@@ -145,8 +145,8 @@ priv fn cli_encode(t: BpeTokenizer, text: str, special: bool) -> Vec<u64> fails 
     try { bpe_encode_special(t, text, special)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
 }
 
-priv fn cli_load(move g: Gguf, fast: bool) -> RtModel fails { CliFault } {
-    try { rt_load(move g, fast)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+priv fn cli_load(g: Gguf, fast: bool) -> RtModel fails { CliFault } {
+    try { rt_load(g, fast)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
 }
 
 priv fn u64_list(xs: [u64]) -> str {
@@ -179,7 +179,7 @@ pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
     s.push("heads         ${c.n_head} query, ${c.n_head_kv} key/value, ${c.head_dim} wide\n")
     if c.n_expert > 0 { s.push("experts       ${c.n_expert}, ${c.n_expert_used} per token\n") }
     s.push("vocabulary    ${c.n_vocab}\n")
-    s.push("file bytes    ${g.data.len()}\n")
+    s.push("file bytes    ${gguf_mapped_len(g)}\n")
     s.push("tensors       ${g.tensors.len()}\n")
     let names: Vec<str> = Vec.new()
     let counts: Map<str, u64> = Map.new()
@@ -198,9 +198,11 @@ pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
 priv fn cmd_info(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliFault, std.sys.IoError } {
     let a = cli_split(args, ["--model"], [])?
     let path = a.options.lookup("--model") ?? (if a.operands.len() == 1 { a.operands[0].clone() } else { fail .Usage { msg: "info needs one MODEL.gguf" } })
-    let map = rt_map_file(path)?
-    defer { let _ = try std.ReadMap.close(move map) }
-    std.sys.Stdio.write_out(cli_info_text(cli_open(map.view_of(), path)?)?)?
+    let paths = rt_part_paths(path)?
+    let maps = rt_map_files(paths)?
+    defer { rt_close_files(move maps) }
+    let files: Vec<[u8]> = [m.view_of() for m in maps]
+    std.sys.Stdio.write_out(cli_info_text(cli_open(files, paths)?)?)?
 }
 
 priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliFault, std.sys.IoError } {
@@ -208,9 +210,11 @@ priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Cl
     cli_no_operands(a)?
     let path = cli_need(a, "--model")?
     let text = cli_text(cli_need(a, "--input")?)?
-    let map = rt_map_file(path)?
-    defer { let _ = try std.ReadMap.close(move map) }
-    let t = cli_bpe(cli_open(map.view_of(), path)?)?
+    let paths = rt_part_paths(path)?
+    let maps = rt_map_files(paths)?
+    defer { rt_close_files(move maps) }
+    let files: Vec<[u8]> = [m.view_of() for m in maps]
+    let t = cli_bpe(cli_open(files, paths)?)?
     std.sys.Stdio.write_out("{\"tokens\":${u64_list(cli_encode(t, text, a.switches.contains("--parse-special"))?)}}\n")?
 }
 
@@ -228,9 +232,12 @@ priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     let input = try { score_parse_input(text)? } catch { ScoreError.Msg { msg } => fail CliFault.Failed { msg: msg } }
     let full = a.options.lookup("--full-logits")
     if full is .Some(p) && std.sys.Fs.exists(p)? { fail .Failed { msg: "--full-logits ${p} already exists" } }
-    let map = rt_map_file(path)?
-    defer { let _ = try std.ReadMap.close(move map) }
-    let m = cli_load(cli_open(map.view_of(), path)?, a.switches.contains("--fast-cpu"))?
+    let paths = rt_part_paths(path)?
+    let maps = rt_map_files(paths)?
+    defer { rt_close_files(move maps) }
+    let files: Vec<[u8]> = [m.view_of() for m in maps]
+    let g = cli_open(files, paths)?
+    let m = cli_load(g, a.switches.contains("--fast-cpu"))?
     let prompt: Vec<u64> = [id.to_u64() for id in input.prompt]
     let cont: Vec<u64> = [id.to_u64() for id in input.continuation]
     for id in prompt { cli_check_id(m, id)? }
@@ -294,15 +301,17 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     let n = cli_u64(a, "-n")? ?? 128
     if a.switches.contains("--no-think") && !a.switches.contains("--chat") { fail .Usage { msg: "--no-think needs --chat" } }
     let text = cli_text(cli_need(a, "--prompt")?)?
-    let map = rt_map_file(path)?
-    defer { let _ = try std.ReadMap.close(move map) }
-    let g = cli_open(map.view_of(), path)?
+    let paths = rt_part_paths(path)?
+    let maps = rt_map_files(paths)?
+    defer { rt_close_files(move maps) }
+    let files: Vec<[u8]> = [m.view_of() for m in maps]
+    let g = cli_open(files, paths)?
     let sampler = cli_sampler(a, g.meta)?
     let t = cli_bpe(g)?
     let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"))? } else { text }
     let ids = cli_encode(t, prompt, false)?
     if ids.len() == 0 { fail .Failed { msg: "empty prompt" } }
-    let m = cli_load(move g, a.switches.contains("--fast-cpu"))?
+    let m = cli_load(g, a.switches.contains("--fast-cpu"))?
     let st = rt_state_new(m.cfg, kv)
     let t0 = std.perf.now_ns()
     let logits = rt_prefill(m, mut st, ids)

@@ -2,6 +2,16 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-31: release 0.1.5, Qwen4 (Odette Lark)
+
+Tommy Xaypanya asked for Qwen4 and other new models, in the engine and on the conversion page.
+
+- **Qwen4 before the twelve families with their own forward pass.** It shares most of its layers with Qwen3.5, and its files are among the most downloaded on Hugging Face.
+- **Several files stay separate.** Each is mapped, and a weight names its file. Merging them on the user's disk would need the space twice.
+- **A loaded model keeps the file bytes, not the parsed header.** The compiler cannot follow a list of borrowed files through a function that takes the header and gives back the model. The loader now borrows the header instead.
+- **Experts run side by side for a single token**, and narrow matrices go out in larger groups. Handing out small tasks had left both cores idle for part of the time.
+- **The conversion page lists the newest families first**, and looks up models their makers published after the list was written.
+
 ## 2026-12-31: the product page is on thox.ai (Odette Lark)
 
 Tommy Xaypanya asked for a page on GitHub, then for it to be part of our website, with the converter.

@@ -35,9 +35,9 @@
 //
 // Representational adaptations (declared, not silent):
 //   - The Rust Gguf owns memory maps of one or more shard files. This port
-//     borrows ONE file's bytes (`data: [u8]`) and holds its `data_offset`;
-//     the command owns the mapping (rt_map_file) and closes it when the
-//     model is done. Split-shard opening is not ported (see below).
+//     borrows the bytes: `data` for the first file, `parts` for the others.
+//     The command owns the mappings (rt_map_files) and closes them when the
+//     model is done.
 //   - gguf_raw_bytes returns an owned Vec<u8> copy (the forward pass reads
 //     rows in place instead); the oracle returns a
 //     borrowed slice of the map.
@@ -49,11 +49,11 @@
 // What is NOT PORTED (present in the Rust oracle, absent or stubbed here;
 // do not treat this file as their port):
 //   - File opening: gguf_open / open_with_moe_options /
-//     open_with_ple / head / arch, the split-shard loop, the PLE shard
-//     substitution (add_ple / take_ple), page-cache preloading and its
+//     open_with_ple / head / arch, the PLE shard substitution (add_ple /
+//     take_ple), page-cache preloading and its
 //     deferred state, the --arena anonymous-memory copy, mlock of expert
-//     pages, weights::* RAM accounting. rt_map_file and rt_open_gguf
-//     (runtime_cpu.emerald) map one file and parse it.
+//     pages, weights::* RAM accounting. rt_map_files and rt_open_parts
+//     (runtime_cpu.emerald) map a model's files and parse them.
 //   - write_gguf_file: not started; it needs only std.sys.Fs.
 //   - (Phase 3) The multi-shard forms of expert_ranges / mlock_experts:
 //     gguf_expert_ranges below is the single-file form; mlock itself is
@@ -212,6 +212,29 @@ pub struct Gguf {
     pub data: [u8],
     // Offset of the tensor data area within `data`.
     pub data_offset: u64,
+    // The other files of a split model; `TensorInfo.file` k > 0 is parts[k - 1].
+    pub parts: Vec<[u8]> = Vec.new(),
+    // Where the tensor data of each of them starts.
+    pub part_offsets: Vec<u64> = Vec.new(),
+}
+
+// The bytes of file `file`, and the offset of its tensor data.
+pub fn gguf_part(g: Gguf, file: u64) -> ([u8], u64) {
+    if file > 0 { (g.parts[file - 1], g.part_offsets[file - 1]) } else { (g.data, g.data_offset) }
+}
+
+// Take the tensors of `s`, file `i` (from 0) of a split model that has
+// `n` files, into `g`. Files are added in order.
+pub fn gguf_add_part(mut g: Gguf, s: Gguf, i: u64, n: u64) fails { GgufError } {
+    if s.meta.lookup("split.no") is .Some(v) && (v.as_u64() ?? i) != i { fail .Msg { msg: "this is not part ${i + 1} of ${n}" } }
+    let data = s.data
+    g.parts.push(data)
+    g.part_offsets.push(s.data_offset)
+    for k in s.tensors.keys_view() {
+        let t = s.tensors.lookup(k) ?? continue
+        if g.tensors.contains(k) { fail .Msg { msg: "tensor ${k} is in two parts" } }
+        g.tensors.insert(k.clone(), TensorInfo { name: t.name.clone(), dims: t.dims.clone(), ty: t.ty, offset: t.offset, file: i })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,7 +355,9 @@ pub fn gguf_get(g: Gguf, key: str) -> Value fails { GgufError } {
 // Total byte length of the model's file (diagnostic estimate; the oracle
 // sums its mapped shards).
 pub fn gguf_mapped_len(g: Gguf) -> u64 {
-    g.data.len()
+    let n = g.data.len()
+    for p in g.parts { n = n + p.len() }
+    n
 }
 
 // Whether a file holds only the n-gram table (`per_layer_token_embd.weight`).
@@ -358,22 +383,28 @@ pub fn gguf_is_mtp_head(g: Gguf) -> bool {
 
 // Total size of the model's files and a hash of their headers and sizes:
 // two machines that compare these run the same file without hashing
-// gigabytes of weights. (Single-file form; the oracle iterates its shards.)
+// gigabytes of weights.
 pub fn gguf_header_hash(g: Gguf) -> (u64, u64) {
     let bytes: Vec<u8> = Vec.new()
     bytes.push_bytes(g.data[..g.data_offset])
     bytes.push_u64_le(g.data.len())
-    (g.data.len(), fnv1a64(bytes))
+    for i in 0..g.part_offsets.len() {
+        let p = g.parts[i]
+        bytes.push_bytes(p[..g.part_offsets[i]])
+        bytes.push_u64_le(p.len())
+    }
+    (gguf_mapped_len(g), fnv1a64(bytes))
 }
 
 // Raw bytes for auxiliary metadata tensors whose GGML type is not in
 // GgmlType (e.g. EAGLE3 `d2t` I32/I64). Returns an owned copy; the oracle
 // returns a slice of the map.
 pub fn gguf_raw_bytes(g: Gguf, t: TensorInfo, byte_len: u64) -> Vec<u8> fails { GgufError } {
-    if t.offset > std.u64.MAX - g.data_offset { fail .Msg { msg: "GGUF tensor offset overflow" } }
-    let o = g.data_offset + t.offset
-    if o > g.data.len() || byte_len > g.data.len() - o { fail .Msg { msg: "GGUF tensor bytes out of range" } }
-    g.data[o..o + byte_len].to_vec()
+    let (data, base) = gguf_part(g, t.file)
+    if t.offset > std.u64.MAX - base { fail .Msg { msg: "GGUF tensor offset overflow" } }
+    let o = base + t.offset
+    if o > data.len() || byte_len > data.len() - o { fail .Msg { msg: "GGUF tensor bytes out of range" } }
+    data[o..o + byte_len].to_vec()
 }
 
 // The tensor's bytes, sized by its GGML type (the oracle's Gguf.bytes).

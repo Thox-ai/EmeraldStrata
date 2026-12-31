@@ -8,9 +8,10 @@ It suits people who want to try the Emerald engine, or need logits they can comp
 
 | Architecture in the file | Models |
 |---|---|
+| `qwen4exp` | Qwen4 and Qwen3.8-Flash-Next, text only |
 | `qwen3`, `qwen3moe` | Qwen3 |
 | `qwen3next` | Qwen3-Next |
-| `qwen35`, `qwen35moe` | Qwen3.5 and Qwen3.6, text only |
+| `qwen35`, `qwen35moe` | Qwen3.5, Qwen3.6 and Qwen3.8, text only |
 | `minicpm5_moe` | MiniCPM5 |
 | `flint` | Recursive Flint |
 
@@ -25,6 +26,14 @@ Its last line is `runs here     yes, on the CPU` or `no:` with the reason.
 The model file is read from the drive as it is needed, not copied into memory first. The command itself takes little: 50 to 90 MB for the two small models we measured, more as the chat grows. The system keeps the file's data in spare memory, and it can drop that data when another program needs room.
 
 For good speed, have free memory for the whole file. With less, the model still runs, but it reads the drive again for every token and becomes very slow. The first run after a restart is also slower, because the file is read during the prompt.
+
+### Models in several files
+
+Large models often come in parts, such as `MODEL-00001-of-00002.gguf` and `MODEL-00002-of-00002.gguf`. Download all of them into one folder, keep their names, and pass the first one:
+
+```sh
+emeraldstrata generate --model MODEL-00001-of-00002.gguf --chat --fast-cpu --prompt "Hello"
+```
 
 Do not change, shorten or replace a model file in place while a command uses it. The command can stop with an error, or answer wrongly. Deleting the file, or moving a new one over it, is safe on Linux and macOS.
 
@@ -86,7 +95,7 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **"GGUF truncated ... re-download it"**: the download stopped early. Fetch the file again.
 
-**"split GGUF files are not supported"**: the model comes in parts. Merge them first with llama.cpp's `llama-gguf-split --merge`.
+**"this model is in 2 parts and 1 can be read here"**: some files of the model are missing. See [models in several files](#models-in-several-files).
 
 **"unsupported tokenizer model" or "unsupported pre-tokenizer"**: neither this engine nor the Rust one reads the file's vocabulary format.
 

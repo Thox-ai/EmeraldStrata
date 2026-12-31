@@ -8,8 +8,8 @@ Download the release. It needs Linux x86-64 with AVX2 and glibc 2.34 or later (U
 
 ```sh
 p=linux-x86_64     # on a Mac: p=macos-arm64
-curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.4/emeraldstrata-0.1.4-$p.tar.gz
-tar xzf emeraldstrata-0.1.4-$p.tar.gz && cd emeraldstrata-0.1.4-$p
+curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.5/emeraldstrata-0.1.5-$p.tar.gz
+tar xzf emeraldstrata-0.1.5-$p.tar.gz && cd emeraldstrata-0.1.5-$p
 ./emeraldstrata version
 ```
 

@@ -24,7 +24,9 @@ LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
 QUANTS = {"Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"}
 MODEL_ID = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
-RUNS = {"Qwen3ForCausalLM", "Qwen3MoeForCausalLM", "Qwen3NextForCausalLM", "Qwen3_5ForConditionalGeneration",
+RUNS = {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM", "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM",
+        "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM", "FlintForCausalLM",
+        "Qwen3ForCausalLM", "Qwen3MoeForCausalLM", "Qwen3NextForCausalLM", "Qwen3_5ForConditionalGeneration",
         "Qwen3_5ForCausalLM", "Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}
 
 

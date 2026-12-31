@@ -146,6 +146,106 @@ PACKED = [
 ]
 
 
+def write_qwen4(path, *, hc=4, top_k=8, quant=Q.Q8_0, merged=True, parts=1, seed=100):
+    """A small qwen4exp model: residual streams, n-gram embeddings, sparse attention, DeltaNet, experts."""
+    arch, layers, e, vocab = "qwen4exp", 4, 256, VOCAB
+    heads, kv, hd, ff, experts, rank = 8, 1, 32, 256, 8, 32
+    dk, nk, nv, inner, idx_h, idx_d = 32, 2, 4, 128, 4, 32
+    ch, d = inner + 2 * nk * dk, hc * e
+    rng = np.random.default_rng(seed)
+    w = gguf.GGUFWriter(str(path), arch, split_max_tensors=0 if parts == 1 else 40)
+    for k, v in (("block_count", layers), ("embedding_length", e), ("attention.head_count", heads), ("attention.head_count_kv", kv),
+                 ("attention.key_length", hd), ("feed_forward_length", ff), ("expert_count", experts), ("expert_used_count", 3),
+                 ("expert_feed_forward_length", ff), ("expert_shared_feed_forward_length", ff), ("full_attention_interval", 2),
+                 ("ssm.inner_size", inner), ("ssm.state_size", dk), ("ssm.group_count", nk), ("ssm.time_step_rank", nv), ("ssm.conv_kernel", 4),
+                 ("hyper_connection.count", hc), ("hyper_connection.low_rank", rank), ("embedding_length_per_layer_input", 32),
+                 ("ple.heads_per_ngram", 4), ("ple.ngram_size", 3), ("ple.conv_kernel", 4), ("ple.eos_token_id", 5),
+                 ("attention.indexer.head_count", idx_h), ("attention.indexer.key_length", idx_d), ("attention.indexer.top_k", top_k),
+                 ("rope.dimension_count", 16)):
+        w.add_uint32(f"{arch}.{k}", v)
+    w.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_float32(f"{arch}.rope.freq_base", 1e7)
+    w.add_array(f"{arch}.rope.dimension_sections", [3, 3, 2, 0])
+    sizes = [31, 37, 41, 43, 47, 53, 59, 61]
+    # Large enough that the hash wraps at 64 bits.
+    w.add_key_value(f"{arch}.ple.layer_multipliers", [0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9],
+                    gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT64)
+    w.add_array(f"{arch}.ple.head_vocab_sizes", sizes)
+    w.add_array(f"{arch}.ple.head_offsets", [sum(sizes[:i]) for i in range(8)])
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("qwen2")
+    w.add_token_list([f"t{i}" for i in range(vocab)])
+    w.add_token_types([1] * vocab)
+    w.add_token_merges(["t 0"])
+
+    def add(name, *shape, qt=None, std=0.06, mean=0.0):
+        a = rng.normal(mean, std, shape).astype(np.float32)
+        if qt is None:
+            w.add_tensor(name, a)
+        else:
+            w.add_tensor(name, gguf.quants.quantize(a, qt), raw_dtype=qt)
+
+    def norm(name, n):
+        add(name, n, std=0.1, mean=1.0)
+
+    def hyper(p, inject=True):
+        norm(p + "norm.weight", d)
+        if inject and merged:
+            add(p + "down_inject.weight", rank + hc, d, qt=quant)
+        else:
+            add(p + "down.weight", rank, d, qt=quant)
+            if inject:
+                add(p + "inject.weight", hc, d, qt=quant)
+        add(p + "up.weight", d, rank, qt=quant)
+
+    add("token_embd.weight", vocab, e, qt=quant)
+    add("output.weight", vocab, e, qt=quant)
+    add("per_layer_token_embd.weight", sum(sizes), 32, qt=quant, std=0.5)
+    hyper("output_hc_", inject=False)
+    for il in range(layers):
+        p = f"blk.{il}."
+        hyper(p + "hc_attn_")
+        hyper(p + "hc_ffn_")
+        if il == 1:
+            add(p + "ple_key.weight", d, e, qt=quant)
+            add(p + "ple_value.weight", e, e, qt=quant)
+            for n in ("key", "query", "conv"):
+                norm(p + f"ple_norm_{n}.weight", d)
+            add(p + "ple_conv1d.weight", d, 4, std=0.4)
+        if (il + 1) % 2:
+            add(p + "attn_qkv.weight", ch, e, qt=quant)
+            add(p + "attn_gate.weight", inner, e, qt=quant)
+            add(p + "ssm_beta.weight", nv, e)
+            add(p + "ssm_alpha.weight", nv, e)
+            add(p + "ssm_out.weight", e, inner, qt=quant)
+            add(p + "ssm_dt.bias", nv, std=1.0)
+            add(p + "ssm_a", nv, std=0.2, mean=-1.0)
+            add(p + "ssm_conv1d.weight", ch, 4, std=0.4)
+            norm(p + "ssm_norm.weight", inner // nv)
+        else:
+            add(p + "attn_q.weight", heads * 2 * hd, e, qt=quant)
+            add(p + "attn_k.weight", kv * hd, e, qt=quant)
+            add(p + "attn_v.weight", kv * hd, e, qt=quant)
+            add(p + "attn_output.weight", e, heads * hd, qt=quant)
+            norm(p + "attn_q_norm.weight", hd)
+            norm(p + "attn_k_norm.weight", hd)
+            add(p + "indexer.k_proj.weight", idx_d, e, qt=quant)
+            add(p + "indexer.q_proj.weight", idx_h * idx_d, e, qt=quant)
+            norm(p + "indexer.k_norm.weight", idx_d)
+            norm(p + "indexer.q_norm.weight", idx_d)
+        add(p + "ffn_gate_inp.weight", experts, e)
+        for n, a, b in (("gate", ff, e), ("up", ff, e), ("down", e, ff)):
+            add(p + f"ffn_{n}_exps.weight", experts, a, b, qt=quant)
+            add(p + f"ffn_{n}_shexp.weight", a, b, qt=quant)
+        add(p + "ffn_gate_inp_shexp.weight", 1, e)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    first = sorted(pathlib.Path(path).parent.glob(pathlib.Path(path).stem + "*.gguf"))[0]
+    return str(first)
+
+
 def write_packed(outdir):
     """Yields one small qwen3 model per packed type, all codes random, with rows of several whole 256-weight blocks."""
     gguf.GGML_QUANT_SIZES[Extra.Q2_0] = (64, 18)
@@ -221,6 +321,12 @@ def write_all(outdir):
         path = pathlib.Path(outdir, f"synthetic-{i}.gguf")
         build(path, seed=i, **kw)
         yield name, str(path), VOCAB
+    for i, (name, kw) in enumerate({
+        "qwen4exp (Q8_0, sparse attention)": {},
+        "qwen4exp (Q4_0, 2 streams, dense attention, separate matrices)": dict(hc=2, top_k=4096, quant=Q.Q4_0, merged=False),
+        "qwen4exp (Q8_0, in several files, 68 positions kept)": dict(top_k=68, parts=2),
+    }.items()):
+        yield name, write_qwen4(pathlib.Path(outdir, f"qwen4-{i}.gguf"), seed=100 + i, **kw), VOCAB
 
 
 if __name__ == "__main__":

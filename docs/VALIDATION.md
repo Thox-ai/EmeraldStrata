@@ -1,15 +1,15 @@
 # Validation report
 
-What was checked, how, and what was not. Everything here was run on 30 December 2026.
+What was checked, how, and what was not. Everything here was run on 30 and 31 December 2026.
 
 | Check | Result |
 |---|---|
-| Tests in the language, Linux x86-64 | 719 of 719 pass |
+| Tests in the language, Linux x86-64 | 722 of 722 pass |
 | Tests in the language, macOS 27.4 on Apple silicon | 719 of 719 pass |
-| Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
+| Token ids against the Rust engine | 96 of 96 texts equal, on six models |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
-| Logits against the Rust engine, default mode | 10,334,976 compared, all bits equal |
-| Logits against the Rust engine, both with `--fast-cpu` | 10,334,976 compared, all bits equal |
+| Logits against the Rust engine, default mode | 13,321,728 compared, all bits equal |
+| Logits against the Rust engine, both with `--fast-cpu` | 13,321,728 compared, all bits equal |
 | Generated text against the Rust engine | Equal on 2 prompts of 40 tokens each, on two models |
 | Apple silicon against Linux | The `score` output file has the same SHA-256 on both (Qwen3-0.6B Q8_0, 303,872 logits), and a 40-token text is equal |
 
@@ -24,6 +24,7 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 | Qwen3-0.6B IQ4_XS | F32, IQ4_XS, Q6_K | 16 of 16 | 1,823,232 | 0 |
 | Qwen3-0.6B UD-IQ1_S | F32, IQ1_M, IQ1_S, IQ2_S, IQ2_XXS, IQ3_S, IQ3_XXS, Q2_K, Q5_K | 16 of 16 | 1,823,232 | 0 |
 | Qwen3.5-0.8B Q4_K_M (18 of 24 layers DeltaNet) | F32, Q4_K, Q5_K, Q6_K, Q8_0 | 16 of 16 | 2,979,840 | 0 |
+| Qwen4-35B-A3B UD-IQ1_S, 21.9 GB in two files (30 of 40 layers DeltaNet, 256 experts) | F32, F16, BF16, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ4_NL, Q4_K, Q5_K, Q8_0 | 16 of 16 | 2,979,840 | 0 |
 | Synthetic `qwen3`, tied head | F32, BF16 | | 2,304 | 0 |
 | Synthetic `qwen3moe` | F32, Q4_0 | | 2,304 | 0 |
 | Synthetic `minicpm5_moe` | F32, Q8_0 | | 2,304 | 0 |
@@ -31,6 +32,9 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 | Synthetic `qwen35`, M-RoPE | F32, F16 | | 2,304 | 0 |
 | Synthetic `qwen35moe`, shared expert | F32, Q8_0 | | 2,304 | 0 |
 | Synthetic `qwen3next` | F32, Q4_1 | | 2,304 | 0 |
+| Synthetic `qwen4exp`, sparse attention | F32, Q8_0 | | 2,304 | 0 |
+| Synthetic `qwen4exp`, two streams, no sparse attention | F32, Q4_0 | | 2,304 | 0 |
+| Synthetic `qwen4exp`, in several files | F32, Q8_0 | | 2,304 | 0 |
 | 20 synthetic `qwen3`, one per packed type | Q8_0, Q2_K to Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, IQ1 to IQ4 | | 46,080 | 0 |
 
 The synthetic models are small and random. They show that the arithmetic agrees, including expert routing, and say nothing about the quality of a real model of that kind.
@@ -41,7 +45,7 @@ Two longer runs with six scored positions each, for 0.1.1: Qwen3-0.6B Q4_K_M aft
 
 For 0.1.2, and again for 0.1.4, the same was done with `--fast-cpu`: Qwen3-0.6B Q4_K_M after 1,500 tokens and Qwen3.5-0.8B Q4_K_M after 700. No bit differed.
 
-The seven small architecture models have rows too short for the integer kernels, so with `--fast-cpu` they test the plain products. The 20 packed models exist to test the kernels.
+Seven of the small architecture models have rows too short for the integer kernels, so with `--fast-cpu` they test the plain products. The 20 packed models exist to test the kernels.
 
 ### Tokenizers
 
@@ -178,6 +182,8 @@ On the M4 Pro Mac, with Qwen3-0.6B Q8_0, the same prompt was read at 34.3 and 36
 
 On a Mac with an M4 Pro, 0.1.2 with `--fast-cpu` read an 8-token prompt at 136.2 tokens a second and wrote 200 tokens at 57.6 (Qwen3-0.6B Q8_0). Tommy Xaypanya ran it once from Terminal, with the build from commit `20675176`, whose engine is the released one. The default mode and the Rust engine were not timed there. Earlier runs on that Mac, started by a background service at low priority, wrote only 7.4 to 8.7.
 
+For 0.1.5: Qwen4-35B-A3B UD-IQ1_S on the same two cores, `--fast-cpu`, a 48-token prompt and 48 tokens. The file is larger than that machine's 15 GB of memory, and part of it was cached. 0.1.5 read the prompt at 7.3 tokens a second and wrote 3.0. Before experts ran side by side it wrote 2.7. Rust read it at 11.4 and wrote 4.4.
+
 The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
 
 ## Memory
@@ -193,7 +199,7 @@ Since 0.1.3 the model file is mapped: the system reads each part of it on first 
 
 With the file not cached, repeat runs took 0.3 to 0.9 seconds longer than 0.1.2. `info` on the first file took 0.02 seconds instead of about 0.9.
 
-With all memory limited to 300 MB, the system stopped 0.1.2 on the first model. 0.1.3 finished: the prompt at 4.07 tokens a second, 12 tokens at 0.56, and the same text as without the limit. That is one small model under an artificial limit. No model larger than a whole machine's memory was tried, on Linux or on a Mac.
+With all memory limited to 300 MB, the system stopped 0.1.2 on the first model. 0.1.3 finished: the prompt at 4.07 tokens a second, 12 tokens at 0.56, and the same text as without the limit. That is one small model under an artificial limit. For 0.1.5, a 21.9 GB Qwen4 ran on the Linux machine with 15 GB of memory. No model larger than a Mac's memory was tried.
 
 On the M4 Pro Mac, the first model and the same 40 tokens had a peak memory footprint of 1,515 MB with 0.1.2 and 70 MB with 0.1.3, by `/usr/bin/time -l`. One run each.
 
@@ -217,6 +223,8 @@ A file emptied while a command was using it stopped the command with a bus error
 | Qwen3-0.6B-IQ4_XS | same | `dacc1fe1dc6f4799f366ac3385299f71c7e02c58b8702448a174f14d91b1c64d` |
 | Qwen3-0.6B-UD-IQ1_S | same | `fcb165efedaee2cfbdefe02bd3bbf22c80cfdb728915fbbe54fa809a8556710a` |
 | Qwen3.5-0.8B-Q4_K_M | `unsloth/Qwen3.5-0.8B-GGUF`, `6ab46149` | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
+| Qwen4-35B-A3B-UD-IQ1_S, part 1 | `unsloth/Qwen4-35B-A3B-GGUF` | `defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053` |
+| Same, part 2 | same | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
 | Gemma 4 E2B, metadata only | `unsloth/gemma-4-E2B-it-GGUF`, `0314792d`, `MTP/mtp-gemma-4-E2B-it-BF16.gguf` | `e36741883d402517b5a98ea7936d1901319d360b38c178889007d3237086319f` |
 | Raon-1 nano, metadata only | `KRAFTON/Raon-1-nano-gguf`, `680b8f82`, `raon-1-nano-F16.gguf` | `d2e62d33482b493de8e7141e7ac48a8abfcd7eca16c323fd9b196984873e073f` |
 | Mellum 2.1 12B-A2.5B, metadata only | `JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF`, `a7b59537`, `Mellum2.1-12B-A2.5B-Instruct-BF16.gguf` | `cda232b9be94d2e71229003df335381afc1cf1fa18ac990da9b2d891d24e8dcf` |
@@ -228,7 +236,7 @@ To repeat it, follow [Compare with the Rust engine](DEVELOPMENT.md#compare-with-
 ## Limits
 
 - **No GPU code runs**, so nothing here is evidence about CUDA, Vulkan or HIP.
-- **No real mixture-of-experts model was run.** Routing was compared on synthetic models only.
+- **One real mixture-of-experts model was run**, Qwen4 35B, in one quantization. Qwen3.8-Flash-Next shares its code and was not run. The other expert families were compared on synthetic models only.
 - **Long contexts were compared once each.** 1,500 tokens on Qwen3-0.6B Q4_K_M and 400 on Qwen3.5-0.8B Q4_K_M, both with a 32-bit cache. Nothing longer was tried.
 - **Sampling with a temperature was not compared.** The parity runs are on logits and greedy text.
 - **Six tokenizer kinds were compared on real vocabularies**: Qwen, Gemma 4, Raon, Mellum 2 and both Sparks. The other split patterns load, but no file that uses them was checked.

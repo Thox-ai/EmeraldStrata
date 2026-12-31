@@ -17,13 +17,15 @@
 //   from the default's, as they do in the oracle.
 // The harness is tools/parity.py; results are in docs/VALIDATION.md.
 //
-// Runs: qwen3, qwen3moe, minicpm5_moe, flint, qwen35, qwen35moe and
-// qwen3next, with F32 or F16 KV cache, sliding windows, attention sinks,
-// M-RoPE text positions, shared and routed experts and DeltaNet layers.
+// Runs: qwen3, qwen3moe, minicpm5_moe, flint, qwen35, qwen35moe, qwen3next
+// and qwen4exp, with F32 or F16 KV cache, sliding windows, attention sinks,
+// M-RoPE text positions, shared and routed experts, DeltaNet layers,
+// hyper-connections, per-layer n-gram embeddings (PLE) and QSA sparse
+// attention. A model may come in several files.
 //
-// Refused at load with a reason, never run wrongly: hyper-connections
-// (qwen4exp, sensenova_loop), per-layer n-gram embeddings, QSA, Hadamard
-// rotation, Mellum's reductions, per-expert NVFP4 scales, split GGUF files.
+// Refused at load with a reason, never run wrongly: SenseNova-Loop's
+// hyper-connections, Hadamard rotation, Mellum's reductions, per-expert NVFP4
+// scales.
 // Not in this file: LoRA, control vectors, MTP and draft models, and every
 // GPU backend.
 //
@@ -41,8 +43,11 @@ pub enum RuntimeError {
     Msg { msg: str },
 }
 
-// Rows per parallel task (the oracle's par_chunks_mut(16)).
+// Fewest rows per parallel task (the oracle's par_chunks_mut(16)), and the
+// values a task should at least hold: narrow rows go out in larger groups,
+// because handing out a task costs as much as some thousands of products.
 const RT_ROWS: u64 = 16
+const RT_TASK: u64 = 65536
 
 // Prompt tokens that go through a layer together.
 const RT_BATCH: u64 = 128
@@ -51,7 +56,7 @@ const RT_BATCH: u64 = 128
 // that, handing them out costs more than it saves.
 const RT_PAR_HEADS: u64 = 64
 
-// One matrix: `at` is its byte offset in the model file, unless the loader
+// One matrix: `at` is its byte offset in model file `file`, unless the loader
 // built it, when `own` holds its bytes. `rows == 0` marks an absent one.
 // `fast` selects the products of --fast-cpu.
 pub struct RtMat {
@@ -59,6 +64,7 @@ pub struct RtMat {
     pub cols: u64,
     pub rows: u64,
     pub scale: f32,
+    pub file: u64,
     pub at: u64,
     pub own: Vec<u8>,
     pub fast: bool,
@@ -97,17 +103,61 @@ pub struct RtLayer {
     pub sh_up: RtMat,
     pub sh_down: RtMat,
     pub sh_router: RtMat,
+    // Qwen4: how the layer reads the residual streams, its sparse-attention
+    // indexer, and the n-gram block of the layers that have one.
+    pub hc_attn: RtHyper,
+    pub hc_ffn: RtHyper,
+    pub idx_k: RtMat,
+    pub idx_q: RtMat,
+    pub idx_k_norm: Vec<f32>,
+    pub idx_q_norm: Vec<f32>,
+    pub ple: RtPleLayer,
 }
+
+// One read of the residual streams (hyper-connections). `inject` is absent
+// in the read before the output head.
+pub struct RtHyper {
+    pub norm: Vec<f32>,
+    pub down: RtMat,
+    pub up: RtMat,
+    pub inject: RtMat,
+}
+
+// The n-gram embedding block (PLE) of one layer; `key` is absent without it.
+pub struct RtPleLayer {
+    pub key: RtMat,
+    pub value: RtMat,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    pub conv: Vec<f32>,
+}
+
+// The n-gram table, and how a token and the two before it pick its rows.
+pub struct RtPle {
+    pub table: RtMat,
+    pub mult: Vec<u64>,
+    pub off: Vec<u64>,
+    pub vocab: Vec<u64>,
+    pub eos: i64,
+    pub heads_per_ngram: u64,
+}
+
+// The bytes of the model's files, in the order of RtMat.file.
+pub struct RtFiles { pub files: Vec<[u8]> }
 
 pub struct RtModel {
     pub cfg: ModelConfig,
-    pub w: Weights,
+    pub w: RtFiles,
     pub layers: Vec<RtLayer>,
     pub embd: RtMat,
     pub head: RtMat,
     pub out_norm: Vec<f32>,
     // Absent for M-RoPE models, which take ops.rope_mrope.
     pub rope: Option<RopeFreq>,
+    // Qwen4: the read before the head, in place of out_norm, and the table.
+    pub hc_out: RtHyper,
+    pub ple: Option<RtPle>,
 }
 
 // One layer's cache: K/V rows for attention, K in groups of eight rows
@@ -119,11 +169,17 @@ pub struct RtCache {
     pub window: u64,
     pub conv: Vec<f32>,
     pub s: Vec<RtDeltaHead>,
+    // One pooled indexer key per QSA_POOL positions (push_qsa_key).
+    pub ik: Vec<f32>,
 }
 
 pub struct RtState {
     pub caches: Vec<RtCache>,
     pub pos: u64,
+    // Qwen4: the last PLE_HIST rows into the n-gram convolution, oldest first,
+    // and the two previous tokens, newest first, -1 for none.
+    pub ple_hist: Vec<f32>,
+    pub ple_prev: Vec<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,8 +187,12 @@ pub struct RtState {
 // ---------------------------------------------------------------------------
 
 priv fn rt_none() -> RtMat {
-    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, at: 0, own: Vec.new(), fast: false }
+    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, file: 0, at: 0, own: Vec.new(), fast: false }
 }
+
+priv fn rt_no_ple() -> RtPleLayer { RtPleLayer { key: rt_none(), value: rt_none(), norm_key: Vec.new(), norm_query: Vec.new(), norm_conv: Vec.new(), conv: Vec.new() } }
+
+priv fn rt_no_hyper() -> RtHyper { RtHyper { norm: Vec.new(), down: rt_none(), up: rt_none(), inject: rt_none() } }
 
 pub fn rt_present(t: RtMat) -> bool { t.rows > 0 }
 
@@ -161,14 +221,82 @@ pub fn rt_map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sy
     }
 }
 
+// rt_map_file for each file of a model.
+pub fn rt_map_files(paths: [str]) -> Vec<std.ReadMap> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<std.ReadMap> = Vec.new()
+    for p in paths {
+        try { out.push(rt_map_file(p)?) } catch { std.sys.IoError { path: at, kind } => {
+            rt_close_files(move out)
+            fail std.sys.IoError { path: at, kind: kind }
+        } }
+    }
+    out
+}
+
+pub fn rt_close_files(move maps: Vec<std.ReadMap>) {
+    for m in move maps { let _ = try std.ReadMap.close(move m) }
+}
+
+// The files of the model at `path`: itself, and for a name that ends in
+// -00001-of-0000N.gguf the N - 1 others beside it. A part that is not there
+// ends the list; rt_open_parts reports it.
+pub fn rt_part_paths(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = [path.clone()]
+    let n = path.len()
+    // "-00001-of-NNNNN.gguf" is 20 bytes.
+    if n <= 20 || !path.ends_with(".gguf") || path[n - 20..n - 10] != "-00001-of-" { return out }
+    let count: u64 = 0
+    for i in n - 10..n - 5 {
+        let b = path.byte(i)
+        if b < 48 || b > 57 { return out }
+        count = count * 10 + (b - 48).to_u64()
+    }
+    for i in 2..count + 1 {
+        let p = "${path[0..n - 20]}-${rt_five(i)}-of-${path[n - 10..n]}"
+        if !std.sys.Fs.exists(p)? { return out }
+        out.push(p)
+    }
+    out
+}
+
+priv fn rt_five(i: u64) -> str {
+    let s = "${i}"
+    while s.len() < 5 { s = "0${s}" }
+    s
+}
+
 // Parse the bytes of one GGUF file, with the oracle's truncation check.
 // `path` is only for the message.
 pub fn rt_open_gguf(data: [u8], path: str) -> Gguf fails { RuntimeError } {
+    let g = rt_open_one(data, path)?
+    let n = rt_part_count(g)
+    if n > 1 { fail .Msg { msg: rt_part_missing(path, n, 1) } }
+    g
+}
+
+priv fn rt_part_count(g: Gguf) -> u64 {
+    if g.meta.lookup("split.count") is .Some(v) { v.as_u64() ?? 1 } else { 1 }
+}
+
+priv fn rt_part_missing(path: str, n: u64, have: u64) -> str {
+    "${path}: this model is in ${n} parts and ${have} can be read here. Keep all of them in one folder under their own names, and open the one that ends in -00001-of-${rt_five(n)}.gguf"
+}
+
+// rt_open_gguf for a model of one or more files; `paths` is from rt_part_paths.
+pub fn rt_open_parts(files: [[u8]], paths: [str]) -> Gguf fails { RuntimeError } {
+    let g = rt_open_one(files[0], paths[0])?
+    let n = rt_part_count(g)
+    if files.len() < n { fail .Msg { msg: rt_part_missing(paths[0], n, files.len()) } }
+    for i in 1..n {
+        let s = rt_open_one(files[i], paths[i])?
+        try { gguf_add_part(mut g, s, i, n)? } catch { e => fail RuntimeError.Msg { msg: "${paths[i]}: ${rt_gguf_msg(e)}" } }
+    }
+    g
+}
+
+priv fn rt_open_one(data: [u8], path: str) -> Gguf fails { RuntimeError } {
     try {
         let g = gguf_parse(data)?
-        if g.meta.lookup("split.count") is .Some(v) && (v.as_u64() ?? 1) > 1 {
-            fail GgufError.Msg { msg: "split GGUF files are not supported by the Emerald runtime yet; merge the parts first" }
-        }
         gguf_validate_truncation(g, path)?
         g
     } catch {
@@ -178,9 +306,7 @@ pub fn rt_open_gguf(data: [u8], path: str) -> Gguf fails { RuntimeError } {
 
 // Why this runtime cannot run a model that the configuration accepts.
 pub fn rt_refusal(c: ModelConfig) -> Option<str> {
-    if c.hc_n > 0 || c.mhc_streams > 0 { return .Some("hyper-connections (${c.arch})") }
-    if c.n_embd_ple > 0 { return .Some("per-layer n-gram embeddings (${c.arch})") }
-    if c.idx_top_k > 0 { return .Some("QSA sparse attention (${c.arch})") }
+    if c.mhc_streams > 0 { return .Some("manifold-constrained hyper-connections (${c.arch})") }
     if c.hadamard.is_some() { return .Some("prism.hadamard rotated weights") }
     if c.arch == MELLUM_ARCH { return .Some("mellum") }
     .None
@@ -192,6 +318,15 @@ pub fn rt_foreign_arch(g: Gguf) -> Option<str> {
     let a = rt_meta_str(g, "general.architecture") ?? return .Some("the file names no general.architecture")
     for own in OWN_ARCHS { if own == a { return .Some("the Emerald runtime does not run '${a}' models yet") } }
     .None
+}
+
+priv fn rt_files(g: Gguf) -> RtFiles {
+    let files: Vec<[u8]> = Vec.new()
+    for i in 0..g.parts.len() + 1 {
+        let (d, _) = gguf_part(g, i)
+        files.push(d)
+    }
+    RtFiles { files: files }
 }
 
 priv fn rt_find(w: Weights, name: str) -> Option<TensorInfo> {
@@ -215,7 +350,8 @@ priv fn rt_scale(g: Gguf, name: str) -> f32 fails { RuntimeError } {
         fail .Msg { msg: "unsupported per-expert scales in ${st.name}. Use a different quantization for this model" }
     }
     if st.ty != 0 || n != 1 { return 1.0 }
-    quant_f32_at(g.data, g.data_offset + st.offset)
+    let (data, base) = gguf_part(g, st.file)
+    quant_f32_at(data, base + st.offset)
 }
 
 priv fn quant_f32_at(b: [u8], o: u64) -> f32 {
@@ -225,14 +361,14 @@ priv fn quant_f32_at(b: [u8], o: u64) -> f32 {
 // The tensor `name`, or absent.
 priv fn rt_opt(w: Weights, name: str) -> RtMat fails { RuntimeError } {
     if w.built.lookup(name) is .Some(t) {
-        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, at: 0, own: t.data, fast: false }
+        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, file: 0, at: 0, own: t.data, fast: false }
     }
     let t = rt_find(w, name) ?? return rt_none()
     let ty = try { ggml_from_u32(t.ty.to_u64())? } catch { QuantError.Msg { msg } => fail RuntimeError.Msg { msg: "tensor ${t.name}: ${msg}" } }
     if t.dims.len() == 0 || t.dims[0] == 0 { fail .Msg { msg: "tensor ${t.name}: empty shape" } }
     let rows: u64 = 1
     for d in t.dims[1..t.dims.len()] { rows = rows * d }
-    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, at: w.g.data_offset + t.offset, own: Vec.new(), fast: false }
+    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, file: t.file, at: gguf_part(w.g, t.file).1 + t.offset, own: Vec.new(), fast: false }
 }
 
 priv fn rt_need(w: Weights, name: str) -> RtMat fails { RuntimeError } {
@@ -254,7 +390,8 @@ priv fn rt_shaped(w: Weights, name: str, cols: u64, rows: u64) -> RtMat fails { 
 priv fn rt_floats(w: Weights, name: str) -> Vec<f32> fails { RuntimeError } {
     let t = rt_need(w, name)?
     let all: Vec<f32> = Vec.with_capacity(t.rows * t.cols)
-    for r in 0..t.rows { for x in rt_row(w, t, r) { all.push(x) } }
+    let files = rt_files(w.g)
+    for r in 0..t.rows { for x in rt_row(files, t, r) { all.push(x) } }
     all
 }
 
@@ -273,7 +410,64 @@ priv fn rt_layer_empty() -> RtLayer {
         dt_bias: Vec.new(), ssm_a: Vec.new(), conv1d: Vec.new(), ssm_norm: Vec.new(),
         ff_gate: rt_none(), ff_up: rt_none(), ff_down: rt_none(), router: rt_none(), router_bias: Vec.new(),
         sh_gate: rt_none(), sh_up: rt_none(), sh_down: rt_none(), sh_router: rt_none(),
+        hc_attn: rt_no_hyper(), hc_ffn: rt_no_hyper(),
+        idx_k: rt_none(), idx_q: rt_none(), idx_k_norm: Vec.new(), idx_q_norm: Vec.new(), ple: rt_no_ple(),
     }
+}
+
+// The tensors `<p>norm`, `<p>down`, `<p>up` and, for a layer, `<p>inject`.
+priv fn rt_load_hyper(w: Weights, c: ModelConfig, p: str, inject: bool) -> RtHyper fails { RuntimeError } {
+    let d = c.hc_n * c.n_embd
+    let down = rt_need(w, "${p}down.weight")?
+    if down.cols != d { fail .Msg { msg: "tensor ${p}down.weight has ${down.cols} columns, expected ${d}" } }
+    RtHyper {
+        norm: rt_vec(w, "${p}norm.weight", d)?, up: rt_shaped(w, "${p}up.weight", down.rows, d)?, down: down,
+        inject: if inject { rt_shaped(w, "${p}inject.weight", d, c.hc_n)? } else { rt_none() },
+    }
+}
+
+priv fn rt_load_ple_layer(w: Weights, c: ModelConfig, p: str) -> RtPleLayer fails { RuntimeError } {
+    if !rt_present(rt_opt(w, "${p}.ple_key.weight")?) { return rt_no_ple() }
+    let d = c.hc_n * c.n_embd
+    RtPleLayer {
+        key: rt_shaped(w, "${p}.ple_key.weight", c.n_embd, d)?, value: rt_shaped(w, "${p}.ple_value.weight", c.n_embd, c.n_embd)?,
+        norm_key: rt_vec(w, "${p}.ple_norm_key.weight", d)?, norm_query: rt_vec(w, "${p}.ple_norm_query.weight", d)?,
+        norm_conv: rt_vec(w, "${p}.ple_norm_conv.weight", d)?, conv: rt_vec(w, "${p}.ple_conv1d.weight", PLE_KERNEL * d)?,
+    }
+}
+
+priv fn rt_meta_ints(g: Gguf, key: str) -> Vec<u64> fails { RuntimeError } {
+    let out: Vec<u64> = Vec.new()
+    match g.meta.lookup(key) {
+        .Some(.Arr(a)) => { for v in a { out.push(v.as_u64() ?? fail RuntimeError.Msg { msg: "${key} is not a list of whole numbers" }) } },
+        .Some(v) => out.push(v.as_u64() ?? fail RuntimeError.Msg { msg: "${key} is not a whole number" }),
+        .None => fail .Msg { msg: "the file has no ${key}" },
+    }
+    out
+}
+
+// The n-gram table and its hash, checked so that no token asks for a row
+// that the table does not have.
+priv fn rt_load_ple(w: Weights, c: ModelConfig) -> RtPle fails { RuntimeError } {
+    let p = "${c.arch}.ple."
+    let heads_per_ngram = rt_meta_ints(w.g, "${p}heads_per_ngram")?[0]
+    let (ngram, kernel) = (rt_meta_ints(w.g, "${p}ngram_size")?[0], rt_meta_ints(w.g, "${p}conv_kernel")?[0])
+    if ngram != PLE_NGRAM || kernel != PLE_KERNEL { fail .Msg { msg: "n-grams of ${ngram} with a kernel of ${kernel}; only ${PLE_NGRAM} and ${PLE_KERNEL} are supported" } }
+    let table = rt_opt(w, "per_layer_token_embd.weight")?
+    if !rt_present(table) { fail .Msg { msg: "this file has no n-gram table (per_layer_token_embd.weight); use a file that includes it" } }
+    let e = RtPle {
+        table: table, mult: rt_meta_ints(w.g, "${p}layer_multipliers")?, off: rt_meta_ints(w.g, "${p}head_offsets")?,
+        vocab: rt_meta_ints(w.g, "${p}head_vocab_sizes")?, eos: rt_meta_ints(w.g, "${p}eos_token_id")?[0].to_i64(), heads_per_ngram: heads_per_ngram,
+    }
+    let heads = heads_per_ngram * (PLE_NGRAM - 1)
+    let need: u64 = 0
+    let ok = e.mult.len() == PLE_NGRAM && e.off.len() == heads && e.vocab.len() == heads && heads * c.n_embd_ple == c.n_embd
+    for h in 0..e.vocab.len() {
+        if e.vocab[h] == 0 || h >= e.off.len() || e.off[h] > std.u64.MAX - e.vocab[h] { ok = false } else { need = std.num.max(need, e.off[h] + e.vocab[h]) }
+    }
+    if !ok { fail .Msg { msg: "bad n-gram metadata (${p}*)" } }
+    if e.table.cols != c.n_embd_ple || e.table.rows < need { fail .Msg { msg: "the n-gram table is ${e.table.cols} x ${e.table.rows}, this model needs ${c.n_embd_ple} x ${need}" } }
+    e
 }
 
 priv fn rt_load_layer(w: Weights, c: ModelConfig, il: u64) -> RtLayer fails { RuntimeError } {
@@ -282,8 +476,14 @@ priv fn rt_load_layer(w: Weights, c: ModelConfig, il: u64) -> RtLayer fails { Ru
     let l = rt_layer_empty()
     l.delta = c.layers[il] == .Delta
     l.moe = config_is_moe_layer(c, il)
-    l.attn_norm = rt_vec(w, "${p}.attn_norm.weight", e)?
-    l.ffn_norm = rt_vec(w, "${p}.post_attention_norm.weight", e)?
+    if c.hc_n > 0 {
+        l.hc_attn = rt_load_hyper(w, c, "${p}.hc_attn_", true)?
+        l.hc_ffn = rt_load_hyper(w, c, "${p}.hc_ffn_", true)?
+        if c.n_embd_ple > 0 { l.ple = rt_load_ple_layer(w, c, p)? }
+    } else {
+        l.attn_norm = rt_vec(w, "${p}.attn_norm.weight", e)?
+        l.ffn_norm = rt_vec(w, "${p}.post_attention_norm.weight", e)?
+    }
     if l.delta {
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank)
         let channels = c.ssm_d_inner + 2 * nk * dk
@@ -309,6 +509,12 @@ priv fn rt_load_layer(w: Weights, c: ModelConfig, il: u64) -> RtLayer fails { Ru
             l.k_norm = rt_vec(w, "${p}.attn_k_norm.weight", hd)?
         }
         if c.attn_sinks { l.sinks = rt_vec(w, "${p}.attn_sinks.weight", c.n_head)? }
+        if c.idx_top_k > 0 && rt_present(rt_opt(w, "${p}.indexer.k_proj.weight")?) {
+            l.idx_k = rt_shaped(w, "${p}.indexer.k_proj.weight", e, c.idx_head_dim)?
+            l.idx_q = rt_shaped(w, "${p}.indexer.q_proj.weight", e, c.idx_n_head * c.idx_head_dim)?
+            l.idx_k_norm = rt_vec(w, "${p}.indexer.k_norm.weight", c.idx_head_dim)?
+            l.idx_q_norm = rt_vec(w, "${p}.indexer.q_norm.weight", c.idx_head_dim)?
+        }
     }
     if l.moe {
         let ne = c.n_expert
@@ -365,18 +571,30 @@ priv fn rt_layer_fast(mut l: RtLayer) fails { RuntimeError } {
     rt_set_fast(mut l.sh_up)?
     rt_set_fast(mut l.sh_down)?
     rt_set_fast(mut l.sh_router)?
+    rt_set_fast(mut l.idx_k)?
+    rt_set_fast(mut l.idx_q)?
+    rt_hyper_fast(mut l.hc_attn)?
+    rt_hyper_fast(mut l.hc_ffn)?
+    rt_set_fast(mut l.ple.key)?
+    rt_set_fast(mut l.ple.value)?
+}
+
+priv fn rt_hyper_fast(mut h: RtHyper) fails { RuntimeError } {
+    rt_set_fast(mut h.down)?
+    rt_set_fast(mut h.up)?
+    rt_set_fast(mut h.inject)?
 }
 
 // Model::load for the architectures listed in the header; `fast` is the
 // oracle's --fast-cpu.
-pub fn rt_load(move g: Gguf, fast: bool) -> RtModel fails { RuntimeError } {
+pub fn rt_load(g: Gguf, fast: bool) -> RtModel fails { RuntimeError } {
     if rt_foreign_arch(g) is .Some(why) { fail .Msg { msg: why } }
     let c = try { model_config_from_gguf(g)? } catch {
         ConfigError.Unsupported { msg } | ConfigError.Missing { msg } => fail RuntimeError.Msg { msg: msg },
     }
     if rt_refusal(c) is .Some(why) { fail .Msg { msg: "the Emerald runtime does not run ${why} yet" } }
     let w = try {
-        let w = weights_new(move g, .None)?
+        let w = weights_new(g, .None)?
         let _ = weights_validate(w, c.n_layer)?
         w
     } catch { e => fail RuntimeError.Msg { msg: rt_weights_msg(e) } }
@@ -392,9 +610,12 @@ pub fn rt_load(move g: Gguf, fast: bool) -> RtModel fails { RuntimeError } {
     let head = if rt_present(own_head) { own_head } else { rt_need(w, "token_embd.weight")? }
     if head.cols != c.n_embd { fail .Msg { msg: "the output head has ${head.cols} columns, expected ${c.n_embd}" } }
     if fast { rt_set_fast(mut head)? }
-    let out_norm = rt_vec(w, "output_norm.weight", c.n_embd)?
+    let out_norm: Vec<f32> = if c.hc_n > 0 { Vec.new() } else { rt_vec(w, "output_norm.weight", c.n_embd)? }
+    let hc_out = if c.hc_n > 0 { rt_load_hyper(w, c, "output_hc_", false)? } else { rt_no_hyper() }
+    if fast { rt_hyper_fast(mut hc_out)? }
+    let ple: Option<RtPle> = if c.n_embd_ple > 0 { .Some(rt_load_ple(w, c)?) } else { .None }
     let rope: Option<RopeFreq> = if c.mrope_sections.is_none() && c.n_rot > 0 { .Some(rope_freq_neox(c.n_rot, c.rope_base)) } else { .None }
-    RtModel { cfg: c, w: w, layers: layers, embd: embd, head: head, out_norm: out_norm, rope: rope }
+    RtModel { cfg: c, w: rt_files(g), layers: layers, embd: embd, head: head, out_norm: out_norm, rope: rope, hc_out: hc_out, ple: ple }
 }
 
 pub fn rt_vocab(m: RtModel) -> u64 { m.embd.rows }
@@ -410,10 +631,10 @@ pub fn rt_state_new(c: ModelConfig, precision: CpuKvPrecision) -> RtState {
             k: kvbuf_new(precision), v: kvbuf_new(precision),
             window: if il < c.swa.len() && c.swa[il] { c.n_swa } else { 0 },
             conv: if delta { Vec.filled((c.ssm_conv - 1) * channels, 0.0) } else { Vec.new() },
-            s: s,
+            s: s, ik: Vec.new(),
         })
     }
-    RtState { caches: caches, pos: 0 }
+    RtState { caches: caches, pos: 0, ple_hist: if c.n_embd_ple > 0 { Vec.filled(PLE_HIST * c.hc_n * c.n_embd, 0.0) } else { Vec.new() }, ple_prev: [-1, -1] }
 }
 
 // ---------------------------------------------------------------------------
@@ -421,15 +642,15 @@ pub fn rt_state_new(c: ModelConfig, precision: CpuKvPrecision) -> RtState {
 // ---------------------------------------------------------------------------
 
 // The bytes of row `r`: a view into the file, or into the built copy.
-priv fn rt_row_bytes(w: Weights, t: RtMat, r: u64) -> [u8] { rt_rows_bytes(w, t, r, 1) }
+priv fn rt_row_bytes(w: RtFiles, t: RtMat, r: u64) -> [u8] { rt_rows_bytes(w, t, r, 1) }
 
 // The bytes of rows [r, r + n).
-priv fn rt_rows_bytes(w: Weights, t: RtMat, r: u64, n: u64) -> [u8] {
+priv fn rt_rows_bytes(w: RtFiles, t: RtMat, r: u64, n: u64) -> [u8] {
     let rb = ggml_row_bytes(t.ty, t.cols)
-    if t.own.len() > 0 { t.own.view_of()[r * rb..(r + n) * rb] } else { w.g.data[t.at + r * rb..t.at + (r + n) * rb] }
+    if t.own.len() > 0 { t.own.view_of()[r * rb..(r + n) * rb] } else { w.files[t.file][t.at + r * rb..t.at + (r + n) * rb] }
 }
 
-pub fn rt_row(w: Weights, t: RtMat, r: u64) -> Vec<f32> {
+pub fn rt_row(w: RtFiles, t: RtMat, r: u64) -> Vec<f32> {
     let y = dequant_row(t.ty, rt_row_bytes(w, t, r), t.cols)
     if t.scale != 1.0 { for i in 0..y.len() { y[i] = y[i] * t.scale } }
     y
@@ -437,7 +658,7 @@ pub fn rt_row(w: Weights, t: RtMat, r: u64) -> Vec<f32> {
 
 // Rows [r, r + ys.len()) dot `x`, summed in index order. Eight rows are added
 // side by side: lane j is row r + j's own sum.
-priv fn rt_rows_dot(w: Weights, t: RtMat, r: u64, x: [f32], mut ys: [f32]) {
+priv fn rt_rows_dot(w: RtFiles, t: RtMat, r: u64, x: [f32], mut ys: [f32]) {
     let at: u64 = 0
     while at + 8 <= ys.len() {
         let d: Vec<Vec<f32>> = [rt_row(w, t, r + at + j) for j in 0..8]
@@ -511,28 +732,34 @@ priv fn rt_halves(a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 
     (std.simd.f32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]]), std.simd.f32x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]]))
 }
 
-// y = T x over rows [from, from + n), in parallel by groups of RT_ROWS.
-priv fn rt_mv_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+// Rows per task for a matrix of `cols` columns. Each row's result does not
+// depend on its group.
+priv fn rt_group(cols: u64) -> u64 { std.num.max(RT_ROWS, RT_TASK / (cols + 1)) }
+
+// y = T x over rows [from, from + n), in parallel by groups of rows.
+priv fn rt_mv_rows(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     if t.fast { return rt_fast_rows(w, t, from, n, x, 1) }
     let y: Vec<f32> = Vec.filled(n, 0.0)
-    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS, |ci: u64, mut ys: [f32]| -> () {
-        rt_rows_dot(w, t, from + ci * RT_ROWS, x, mut ys)
+    let group = rt_group(t.cols)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), group, |ci: u64, mut ys: [f32]| -> () {
+        rt_rows_dot(w, t, from + ci * group, x, mut ys)
     })
     y
 }
 
-pub fn rt_mv(w: Weights, t: RtMat, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn rt_mv(w: RtFiles, t: RtMat, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     rt_mv_rows(w, t, 0, t.rows, x)
 }
 
 // rt_mv_rows for a batch of `nt` tokens.
-priv fn rt_mm_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+priv fn rt_mm_rows(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     if t.fast { return rt_fast_rows(w, t, from, n, x, nt) }
     if nt == 1 { return rt_mv_rows(w, t, from, n, x) }
     let y: Vec<f32> = Vec.filled(n * nt, 0.0)
-    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS * nt, |ci: u64, mut ys: [f32]| -> () {
+    let group = rt_group(t.cols * nt)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), group * nt, |ci: u64, mut ys: [f32]| -> () {
         for j in 0..(ys.len() / nt) {
-            rt_sums(mut ys[j * nt..j * nt + nt], rt_row(w, t, from + ci * RT_ROWS + j), x)
+            rt_sums(mut ys[j * nt..j * nt + nt], rt_row(w, t, from + ci * group + j), x)
         }
     })
     y
@@ -540,8 +767,8 @@ priv fn rt_mm_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -
 
 // The same products for --fast-cpu. A type without integer kernels, or rows
 // that do not fill whole blocks, use the oracle's float dot.
-priv fn rt_fast_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let whole = fast_has(t.ty) && t.cols % 256 == 0
+priv fn rt_fast_rows(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let whole = rt_whole(t)
     let xs: Vec<Vec<f32>> = if whole { Vec.new() } else { [rt_token(x, nt, k) for k in 0..nt] }
     let qs: Vec<FastX> = Vec.new()
     if whole {
@@ -549,45 +776,60 @@ priv fn rt_fast_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64)
         std.tasks.par_for_chunks_mut(mut qs.view_of_mut(), 1, |k: u64, mut q: [FastX]| -> () { q[0] = fast_x(rt_token(x, nt, k)) })
     }
     let y: Vec<f32> = Vec.filled(n * nt, 0.0)
-    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS * nt, |ci: u64, mut ys: [f32]| -> () {
-        let nr = ys.len() / nt
-        if whole && nt > 1 {
-            // Four rows at a time are decoded once for the whole batch. A
-            // last group of fewer than four tokens repeats its last one.
-            let b = rt_rows_bytes(w, t, from + ci * RT_ROWS, nr)
-            let rb = b.len() / nr
-            let dec: Vec<FastRow> = [fast_row_new(t.cols) for _ in 0..std.num.min(nr, 4)]
-            let j0: u64 = 0
-            while j0 < nr {
-                let m = std.num.min(nr - j0, 4)
-                for j in 0..m { fast_decode(t.ty, b[(j0 + j) * rb..(j0 + j + 1) * rb], mut dec[j]) }
-                let k: u64 = 0
-                while k < nt {
-                    let e = nt - 1
-                    for j in 0..m {
-                        let v = fast_dot4(t.ty, dec[j], qs[k], qs[std.num.min(k + 1, e)], qs[std.num.min(k + 2, e)], qs[std.num.min(k + 3, e)])
-                        for i in 0..std.num.min(nt - k, 4) { ys[(j0 + j) * nt + k + i] = v[i] * t.scale }
-                    }
-                    k = k + 4
-                }
-                j0 = j0 + m
-            }
-            return
-        }
-        if whole {
-            let b = rt_rows_bytes(w, t, from + ci * RT_ROWS, nr)
-            let v: Vec<f32> = Vec.filled(nr, 0.0)
-            for k in 0..nt {
-                fast_rows(t.ty, b, b.len() / nr, qs[k], mut v)
-                for j in 0..nr { ys[j * nt + k] = v[j] * t.scale }
-            }
-            return
-        }
-        for j in 0..nr {
-            let row = rt_row(w, t, from + ci * RT_ROWS + j)
-            for k in 0..nt { ys[j * nt + k] = fast_float_dot(row, xs[k]) }
-        }
+    let group = rt_group(t.cols * nt)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), group * nt, |ci: u64, mut ys: [f32]| -> () {
+        rt_fast_task(w, t, from + ci * group, xs, qs, nt, mut ys)
     })
+    y
+}
+
+priv fn rt_whole(t: RtMat) -> bool { fast_has(t.ty) && t.cols % 256 == 0 }
+
+// One task of rt_fast_rows: the rows from `row` on that fill `ys`.
+priv fn rt_fast_task(w: RtFiles, t: RtMat, row: u64, xs: Vec<Vec<f32>>, qs: Vec<FastX>, nt: u64, mut ys: [f32]) {
+    let nr = ys.len() / nt
+    if qs.len() > 0 && nt > 1 {
+        // Four rows at a time are decoded once for the whole batch. A
+        // last group of fewer than four tokens repeats its last one.
+        let b = rt_rows_bytes(w, t, row, nr)
+        let rb = b.len() / nr
+        let dec: Vec<FastRow> = [fast_row_new(t.cols) for _ in 0..std.num.min(nr, 4)]
+        let j0: u64 = 0
+        while j0 < nr {
+            let m = std.num.min(nr - j0, 4)
+            for j in 0..m { fast_decode(t.ty, b[(j0 + j) * rb..(j0 + j + 1) * rb], mut dec[j]) }
+            let k: u64 = 0
+            while k < nt {
+                let e = nt - 1
+                for j in 0..m {
+                    let v = fast_dot4(t.ty, dec[j], qs[k], qs[std.num.min(k + 1, e)], qs[std.num.min(k + 2, e)], qs[std.num.min(k + 3, e)])
+                    for i in 0..std.num.min(nt - k, 4) { ys[(j0 + j) * nt + k + i] = v[i] * t.scale }
+                }
+                k = k + 4
+            }
+            j0 = j0 + m
+        }
+        return
+    }
+    if qs.len() > 0 {
+        let b = rt_rows_bytes(w, t, row, nr)
+        let v: Vec<f32> = Vec.filled(nr, 0.0)
+        fast_rows(t.ty, b, b.len() / nr, qs[0], mut v)
+        for j in 0..nr { ys[j] = v[j] * t.scale }
+        return
+    }
+    for j in 0..nr {
+        let r = rt_row(w, t, row + j)
+        for k in 0..nt { ys[j * nt + k] = fast_float_dot(r, xs[k]) }
+    }
+}
+
+// rt_mv_rows without tasks of its own, for work that is already in one.
+priv fn rt_mv_here(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32]) -> Vec<f32> {
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    if !t.fast { rt_rows_dot(w, t, from, x, mut y) }
+    else if rt_whole(t) { rt_fast_task(w, t, from, Vec.new(), [fast_x(x)], 1, mut y) }
+    else { rt_fast_task(w, t, from, [[v for v in x]], Vec.new(), 1, mut y) }
     y
 }
 
@@ -601,7 +843,7 @@ priv fn rt_sums(mut acc: [f32], row: [f32], x: [f32]) {
     }
 }
 
-priv fn rt_mm(w: Weights, t: RtMat, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+priv fn rt_mm(w: RtFiles, t: RtMat, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     rt_mm_rows(w, t, 0, t.rows, x, nt)
 }
 
@@ -650,11 +892,11 @@ priv fn rt_attention(m: RtModel, il: u64, h: [f32], nt: u64, mut cache: RtCache,
         // A sliding layer reuses slots: each token attends before the next writes.
         for t in 0..nt {
             rt_write_kv(m, il, rt_token(kraw, nt, t), rt_token(v, nt, t), mut cache, pos + t)
-            for x in rt_attend(m, il, rt_token(qg, nt, t), cache, pos + t) { out.push(x) }
+            for x in rt_attend(m, il, rt_token(qg, nt, t), cache, pos + t, []) { out.push(x) }
         }
     } else {
         for t in 0..nt { rt_write_kv(m, il, rt_token(kraw, nt, t), rt_token(v, nt, t), mut cache, pos + t) }
-        out = rt_attend_all(m, il, qg, nt, cache, pos)
+        out = rt_attend_all(m, il, qg, nt, cache, pos, rt_qsa(m, il, h, nt, mut cache.ik, pos))
     }
     if rt_present(l.gate) {
         let g = rt_mm(m.w, l.gate, h, nt)
@@ -686,32 +928,36 @@ priv fn rt_write_kv(m: RtModel, il: u64, kraw: [f32], v: [f32], mut cache: RtCac
 
 // Every token of a batch, in parallel: each sees only positions up to its own.
 // A single token with enough positions to look at takes its heads in parallel.
-priv fn rt_attend_all(m: RtModel, il: u64, qg: [f32], nt: u64, cache: RtCache, pos: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+// `cells` has, for each token, the positions it may look at; empty means all.
+priv fn rt_attend_all(m: RtModel, il: u64, qg: [f32], nt: u64, cache: RtCache, pos: u64, cells: Vec<Vec<u64>>) -> Vec<f32> needs { std.tasks.Tasks } {
     let (hd, width) = (m.cfg.head_dim, m.cfg.n_head * m.cfg.head_dim)
     let out: Vec<f32> = Vec.filled(nt * width, 0.0)
     if nt == 1 && pos >= RT_PAR_HEADS {
         std.tasks.par_for_chunks_mut(mut out.view_of_mut(), hd, |i: u64, mut os: [f32]| -> () {
-            let o = rt_attend_head(m, il, qg, cache, pos, i)
+            let o = rt_attend_head(m, il, qg, cache, pos, i, cells[0])
             for j in 0..hd { os[j] = o[j] }
         })
         return out
     }
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), width, |t: u64, mut os: [f32]| -> () {
-        let o = rt_attend(m, il, rt_token(qg, nt, t), cache, pos + t)
+        let o = rt_attend(m, il, rt_token(qg, nt, t), cache, pos + t, cells[t])
         for i in 0..width { os[i] = o[i] }
     })
     out
 }
 
 // The heads' outputs for the token at `pos`, whose key and value are written.
-priv fn rt_attend(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64) -> Vec<f32> {
+priv fn rt_attend(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64, cells: [u64]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(m.cfg.n_head * m.cfg.head_dim)
-    for i in 0..m.cfg.n_head { for x in rt_attend_head(m, il, qg, cache, pos, i) { out.push(x) } }
+    for i in 0..m.cfg.n_head { for x in rt_attend_head(m, il, qg, cache, pos, i, cells) { out.push(x) } }
     out
 }
 
+// The cache row of a token's visible cell `t`.
+priv fn rt_slot(cells: [u64], cell: u64, t: u64, window: u64) -> u64 { if cells.len() > 0 { cells[t] } else { ring_slot(cell, window) } }
+
 // Head `i` of rt_attend.
-priv fn rt_attend_head(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64, i: u64) -> Vec<f32> {
+priv fn rt_attend_head(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64, i: u64, cells: [u64]) -> Vec<f32> {
     let c = m.cfg
     let l = m.layers[il]
     let (hd, nkv) = (c.head_dim, c.n_head_kv)
@@ -719,23 +965,80 @@ priv fn rt_attend_head(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64,
     let window = cache.window
     // The visible cells: all rows so far, or a sliding layer's last n_swa.
     let first = if window > 0 && pos + 1 > c.n_swa { pos + 1 - c.n_swa } else { 0 }
-    let n = pos + 1 - first
+    let slots = if window > 0 { std.num.min(pos + 1, window) } else { pos + 1 }
+    let n = if cells.len() > 0 { cells.len() } else { pos + 1 - first }
     let scale = 1.0 / std.f32.sqrt(hd.to_f32())
     let raw = qg[i * qs..i * qs + hd]
     let q = if l.q_norm.len() > 0 { rt_norm(raw, l.q_norm, c.eps) } else { [x for x in raw] }
     if rt_uses_rope(c, il) { rt_rope(m, mut q, pos, rope_cs_slice(m.rope, pos) ?? Vec.new()) }
     let grp = i / (c.n_head / nkv)
     // By slot: a sliding layer has only as many slots as it shows cells.
-    let dots = kvbuf_group_dots(cache.k, nkv * hd, grp * hd, q, if window > 0 { std.num.min(pos + 1, window) } else { n })
+    let dots = kvbuf_group_dots(cache.k, nkv * hd, grp * hd, q, slots)
     let sc: Vec<f32> = Vec.filled(n, 0.0)
-    for t in 0..n { sc[t] = dots[ring_slot(first + t, window)] * scale }
+    for t in 0..n { sc[t] = dots[rt_slot(cells, first + t, t, window)] * scale }
     softmax_sink(mut sc, if i < l.sinks.len() { .Some(l.sinks[i]) } else { .None })
     let oh: Vec<f32> = Vec.filled(hd, 0.0)
     for t in 0..n {
-        kvbuf_axpy_slice(cache.v, (ring_slot(first + t, window) * nkv + grp) * hd, sc[t], mut oh)
+        kvbuf_axpy_slice(cache.v, (rt_slot(cells, first + t, t, window) * nkv + grp) * hd, sc[t], mut oh)
     }
     if c.q_gate { for j in 0..hd { oh[j] = oh[j] * sigmoid(qg[i * qs + hd + j]) } }
     oh
+}
+
+// QSA, Qwen4's sparse attention: the positions each token of the batch looks
+// at, or an empty list for all of them. Keys are pooled over QSA_POOL
+// positions. A token keeps the idx_top_k / QSA_POOL complete blocks that
+// score best against its query, and the incomplete block at the end; with no
+// more complete blocks than that, it looks at everything.
+priv fn rt_qsa(m: RtModel, il: u64, h: [f32], nt: u64, mut ik: Vec<f32>, pos: u64) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let out: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..nt { out.push(Vec.new()) }
+    if !rt_present(l.idx_k) { return out }
+    let raw = rt_mm(m.w, l.idx_k, h, nt)
+    // A finished block never changes, so the whole batch can be added first.
+    for t in 0..nt {
+        push_qsa_key(mut ik, rt_token(raw, nt, t), pos + t, |block: Vec<f32>, b: u64| -> Vec<f32> {
+            let k = rt_norm(block, l.idx_k_norm, c.eps)
+            rt_rope(m, mut k, b * QSA_POOL, rope_cs_slice(m.rope, b * QSA_POOL) ?? Vec.new())
+            k
+        })
+    }
+    let top = c.idx_top_k / QSA_POOL
+    if (pos + nt) / QSA_POOL <= top { return out }
+    let qs = rt_mm(m.w, l.idx_q, h, nt)
+    let keys = ik.view_of()
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 1, |t: u64, mut o: [Vec<u64>]| -> () {
+        if (pos + t + 1) / QSA_POOL > top { o[0] = rt_qsa_select(m, il, rt_token(qs, nt, t), keys, pos + t) }
+    })
+    out
+}
+
+priv fn rt_qsa_select(m: RtModel, il: u64, raw: [f32], ik: [f32], pos: u64) -> Vec<u64> {
+    let c = m.cfg
+    let d = c.idx_head_dim
+    let nb = (pos + 1) / QSA_POOL
+    let cs = rope_cs_slice(m.rope, pos) ?? Vec.new()
+    let score: Vec<f32> = Vec.filled(nb, 0.0)
+    for i in 0..c.idx_n_head {
+        let q = rt_norm(raw[i * d..i * d + d], m.layers[il].idx_q_norm, c.eps)
+        rt_rope(m, mut q, pos, cs)
+        for b in 0..nb {
+            let k = ik[b * d..b * d + d]
+            let s: f32 = 0.0
+            for j in 0..d { s = s + q[j] * k[j] }
+            score[b] = score[b] + std.f32.max(s, 0.0)
+        }
+    }
+    let scale = std.f32.sqrt(d.to_f32())
+    for b in 0..nb { score[b] = score[b] / scale }
+    let blocks = top_k(score, c.idx_top_k / QSA_POOL)
+    blocks.sort()
+    let cells: Vec<u64> = Vec.new()
+    for b in blocks { for i in 0..QSA_POOL { cells.push(b * QSA_POOL + i) } }
+    for p in nb * QSA_POOL..pos + 1 { cells.push(p) }
+    cells
 }
 
 // deltanet + deltanet_mix. The convolution and the recurrence take the tokens
@@ -750,6 +1053,8 @@ priv fn rt_deltanet(m: RtModel, il: u64, h: [f32], nt: u64, mut cache: RtCache) 
     let (nv, dv, dk) = (c.ssm_dt_rank, config_ssm_dv(c), c.ssm_d_state)
     let ys: Vec<Vec<f32>> = [rt_delta_conv(m, il, rt_token(qkv, nt, t), mut cache.conv) for t in 0..nt]
     let scale = 1.0 / std.f32.sqrt(dk.to_f32())
+    // Qwen4 gates with sigmoid(z), the others with silu(z).
+    let sig = c.arch == "qwen4exp"
     std.tasks.par_for_chunks_mut(mut cache.s.view_of_mut(), 1, |vh: u64, mut hs: [RtDeltaHead]| -> () {
         let nk = c.ssm_n_group
         let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk }
@@ -759,7 +1064,10 @@ priv fn rt_deltanet(m: RtModel, il: u64, h: [f32], nt: u64, mut cache: RtCache) 
             let decay = expf32(softplus(alpha[vh * nt + t] + l.dt_bias[vh]) * l.ssm_a[vh])
             let v = y[2 * nk * dk + vh * dv..2 * nk * dk + vh * dv + dv]
             let on = rt_norm(rt_delta_head(mut hs[0].s, v, y[(nk + kh) * dk..(nk + kh) * dk + dk], y[kh * dk..kh * dk + dk], decay, sigmoid(beta[vh * nt + t]), scale), l.ssm_norm, c.eps)
-            for j in 0..dv { o.push(on[j] * silu(z[(vh * dv + j) * nt + t])) }
+            for j in 0..dv {
+                let g = z[(vh * dv + j) * nt + t]
+                o.push(on[j] * (if sig { sigmoid(g) } else { silu(g) }))
+            }
         }
         hs[0].o = o
     })
@@ -822,7 +1130,7 @@ priv fn rt_delta_write(mut c: [f32], d: [f32], k: f32, q: f32, mut sum: [f32]) {
 }
 
 // SwiGLU over rows [from, from + nff) of gate and up and [dfrom, ..) of down.
-priv fn rt_swiglu(w: Weights, gate: RtMat, up: RtMat, down: RtMat, e: u64, nff: u64, n_embd: u64, h: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+priv fn rt_swiglu(w: RtFiles, gate: RtMat, up: RtMat, down: RtMat, e: u64, nff: u64, n_embd: u64, h: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let a = rt_mm_rows(w, gate, e * nff, nff, h, nt)
     let u = rt_mm_rows(w, up, e * nff, nff, h, nt)
     for i in 0..a.len() { a[i] = silu(a[i]) * u[i] }
@@ -858,8 +1166,20 @@ priv fn rt_ffn(m: RtModel, il: u64, h: [f32], nt: u64) -> Vec<f32> needs { std.t
         parts.push(move empty)
         routes.push(move r)
     }
+    if nt == 1 {
+        // One expert's products for one token are too small to share out, so
+        // the experts run side by side, as in the oracle.
+        let r = routes[0].view_of()
+        std.tasks.par_for_chunks_mut(mut parts[0].view_of_mut(), 1, |j: u64, mut o: [Vec<f32>]| -> () {
+            let e = r[j].0
+            let a = rt_mv_here(m.w, l.ff_gate, e * nff, nff, h)
+            let u = rt_mv_here(m.w, l.ff_up, e * nff, nff, h)
+            for i in 0..nff { a[i] = silu(a[i]) * u[i] }
+            o[0] = rt_mv_here(m.w, l.ff_down, e * ne, ne, a)
+        })
+    }
     // Each expert runs once, over the tokens that chose it.
-    for e in 0..m.cfg.n_expert {
+    for e in 0..(if nt == 1 { 0 } else { m.cfg.n_expert }) {
         let who: Vec<(u64, u64)> = Vec.new()
         for t in 0..nt { for j in 0..routes[t].len() { if routes[t][j].0 == e { who.push((t, j)) } } }
         if who.len() == 0 { continue }
@@ -890,8 +1210,130 @@ priv fn rt_ffn(m: RtModel, il: u64, h: [f32], nt: u64) -> Vec<f32> needs { std.t
 // The model.
 // ---------------------------------------------------------------------------
 
+// The oracle's hc_read: one vector from the residual streams `r` of each
+// token, and the weights for writing back (empty before the head).
+priv fn rt_hyper_read(m: RtModel, h: RtHyper, r: [f32], nt: u64) -> (Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    let (ne, hn) = (m.cfg.n_embd, m.cfg.hc_n)
+    let hc = hn.to_f32()
+    let xs: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..nt { xs.push(Vec.new()) }
+    std.tasks.par_for_chunks_mut(mut xs.view_of_mut(), 1, |t: u64, mut o: [Vec<f32>]| -> () { o[0] = rt_stream_norm(rt_token(r, nt, t), h.norm, ne, m.cfg.eps) })
+    let xn: Vec<f32> = Vec.filled(r.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut xn.view_of_mut(), RT_ROWS * nt, |ci: u64, mut o: [f32]| -> () {
+        for j in 0..o.len() { o[j] = xs[j % nt][ci * RT_ROWS + j / nt] }
+    })
+    let lo = rt_mm(m.w, h.down, xn, nt)
+    for i in 0..lo.len() { lo[i] = silu(lo[i] / hc) }
+    let up = rt_mm(m.w, h.up, lo, nt)
+    let mixed: Vec<f32> = Vec.filled(ne * nt, 0.0)
+    std.tasks.par_for_chunks_mut(mut mixed.view_of_mut(), 256 * nt, |ci: u64, mut o: [f32]| -> () {
+        for s in 0..hn {
+            let at = (s * ne + ci * 256) * nt
+            for j in 0..o.len() { o[j] = o[j] + xn[at + j] * sigmoid(up[at + j]) / hc }
+        }
+    })
+    (mixed, if rt_present(h.inject) { rt_mm(m.w, h.inject, xn, nt) } else { Vec.new() })
+}
+
+// The oracle's hc_write: add `out` to every stream with that stream's weight.
+priv fn rt_hyper_write(mut r: Vec<f32>, out: [f32], inj: [f32], nt: u64) {
+    let hn = inj.len() / nt
+    let w: Vec<f32> = [2.0 * sigmoid(j / hn.to_f32()) for j in inj]
+    for s in 0..hn {
+        let at = s * out.len()
+        for i in 0..out.len() / nt {
+            for t in 0..nt { r[at + i * nt + t] = r[at + i * nt + t] + out[i * nt + t] * w[s * nt + t] }
+        }
+    }
+}
+
+// RMSNorm of each stream of `x` on its own, with its own weights.
+priv fn rt_stream_norm(x: [f32], weight: [f32], ne: u64, eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for s in 0..x.len() / ne { for v in rt_norm(x[s * ne..s * ne + ne], weight[s * ne..s * ne + ne], eps) { out.push(v) } }
+    out
+}
+
+// The n-gram table rows of `token`: hashes of it with the one and the two
+// tokens before it. An end-of-text token, or the start of the text, hides
+// what came before. Moves `prev` on.
+pub fn rt_ple_rows(e: RtPle, mut prev: Vec<i64>, token: u64) -> Vec<u64> {
+    let ctx: Vec<i64> = [token.to_i64()]
+    let cut = false
+    for t in prev {
+        if t < 0 || t == e.eos { cut = true }
+        ctx.push(if cut { e.eos } else { t })
+    }
+    prev = [token.to_i64(), prev[0]]
+    let rows: Vec<u64> = Vec.new()
+    for n in 2..PLE_NGRAM + 1 {
+        let h = std.u64.wrapping_mul(ctx[0].to_u64(), e.mult[0])
+        for j in 1..n { h = h ^ std.u64.wrapping_mul(ctx[j].to_u64(), e.mult[j]) }
+        for i in (n - 2) * e.heads_per_ngram..(n - 1) * e.heads_per_ngram { rows.push(h % e.vocab[i] + e.off[i]) }
+    }
+    rows
+}
+
+// The oracle's ple_mix, for a batch: gate each token's n-gram value into
+// every stream, then add a causal convolution over the gated rows, whose
+// taps are PLE_NGRAM tokens apart. `emb` is the batch of table rows.
+priv fn rt_ple_mix(m: RtModel, e: RtPleLayer, mut r: Vec<f32>, emb: [f32], nt: u64, mut hist: Vec<f32>) needs { std.tasks.Tasks } {
+    let (ne, eps) = (m.cfg.n_embd, m.cfg.eps)
+    let d = r.len() / nt
+    let (keys, values) = (rt_mm(m.w, e.key, emb, nt), rt_mm(m.w, e.value, emb, nt))
+    for t in 0..nt {
+        let key = rt_stream_norm(rt_token(keys, nt, t), e.norm_key, ne, eps)
+        let query = rt_stream_norm(rt_token(r, nt, t), e.norm_query, ne, eps)
+        let gated: Vec<f32> = Vec.with_capacity(d)
+        for c in 0..d / ne {
+            let s: f32 = 0.0
+            for i in c * ne..c * ne + ne { s = s + key[i] * query[i] }
+            s = s / std.f32.sqrt(ne.to_f32())
+            let sign: f32 = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 }
+            let gate = sigmoid(sign * std.f32.sqrt(std.f32.max(std.f32.abs(s), 0.000001)))
+            for i in 0..ne { gated.push(values[i * nt + t] * gate) }
+        }
+        let norm = rt_stream_norm(gated, e.norm_conv, ne, eps)
+        for i in 0..d {
+            let acc = e.conv[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i]
+            for k in 0..PLE_KERNEL - 1 { acc = acc + e.conv[i * PLE_KERNEL + k] * hist[k * PLE_NGRAM * d + i] }
+            r[i * nt + t] = r[i * nt + t] + (gated[i] + silu(acc))
+        }
+        for i in 0..(PLE_HIST - 1) * d { hist[i] = hist[i + d] }
+        for i in 0..d { hist[(PLE_HIST - 1) * d + i] = norm[i] }
+    }
+}
+
+// rt_hidden for Qwen4 (the oracle's step_embed_hc and prefill_hc): the
+// residual is a stack of hc_n streams. Returns the stacks.
+priv fn rt_hidden_hyper(m: RtModel, mut st: RtState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nt = tokens.len()
+    let rows: Vec<f32> = Vec.with_capacity(nt * m.cfg.n_embd * m.cfg.hc_n)
+    let grams: Vec<f32> = Vec.new()
+    for t in tokens {
+        let id = std.num.min(t, m.embd.rows - 1)
+        let x = rt_row(m.w, m.embd, id)
+        for _ in 0..m.cfg.hc_n { for v in x { rows.push(v) } }
+        if m.ple is .Some(e) { for i in rt_ple_rows(e, mut st.ple_prev, id) { for v in rt_row(m.w, e.table, i) { grams.push(v) } } }
+    }
+    let r = rt_batch(rows, nt)
+    let emb: Vec<f32> = if m.ple is .Some(_) { rt_batch(grams, nt) } else { Vec.new() }
+    for il in 0..m.layers.len() {
+        let l = m.layers[il]
+        if rt_present(l.ple.key) { rt_ple_mix(m, l.ple, mut r, emb, nt, mut st.ple_hist) }
+        let (h, inj) = rt_hyper_read(m, l.hc_attn, r, nt)
+        let mix = if l.delta { rt_deltanet(m, il, h, nt, mut st.caches[il]) } else { rt_attention(m, il, h, nt, mut st.caches[il], st.pos) }
+        rt_hyper_write(mut r, mix, inj, nt)
+        let (g, gin) = rt_hyper_read(m, l.hc_ffn, r, nt)
+        rt_hyper_write(mut r, rt_ffn(m, il, g, nt), gin, nt)
+    }
+    st.pos = st.pos + nt
+    r
+}
+
 // Run `tokens` as one batch. Returns their hidden states (before output_norm).
 priv fn rt_hidden(m: RtModel, mut st: RtState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if m.cfg.hc_n > 0 { return rt_hidden_hyper(m, mut st, tokens) }
     let nt = tokens.len()
     let ne = m.cfg.n_embd
     let rows: Vec<f32> = Vec.with_capacity(nt * ne)
@@ -916,6 +1358,7 @@ priv fn rt_norms(x: [f32], nt: u64, weight: [f32], eps: f32) -> Vec<f32> {
 }
 
 pub fn rt_logits(m: RtModel, hidden: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if m.cfg.hc_n > 0 { return rt_mv(m.w, m.head, rt_hyper_read(m, m.hc_out, hidden, 1).0) }
     rt_mv(m.w, m.head, rt_norm(hidden, m.out_norm, m.cfg.eps))
 }
 

@@ -24,10 +24,10 @@ const count = (n) => new Intl.NumberFormat('en', { notation: 'compact', maximumF
 const path = (s) => s.split('/').map(encodeURIComponent).join('/');
 // Safetensors that are already compressed. llama.cpp converts only the original weights.
 const packed = (m) => Boolean(m.config?.quantization_config || m.config?.quantization) || /mlx|gptq|awq|exl\d|bnb|[-_](fp8|int[48]|[2-8]bit)\b/i.test(m.id);
-// Small models of the families that run, by their makers or a known converter. Built in, so the page opens ready.
+// The newest families first, then small ones, by their makers or a known converter. Built in, so the page opens ready.
 const START = {
-  gguf: [['Qwen/Qwen3-0.6B-GGUF', '640 MB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB'], ['Qwen/Qwen3-1.7B-GGUF', '1.8 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['Qwen/Qwen3-4B-GGUF', '2.5 GB'], ['Qwen/Qwen3-8B-GGUF', '5 GB']],
-  source: [['Qwen/Qwen3-0.6B', '1.5 GB'], ['Qwen/Qwen3.5-0.8B', '1.7 GB'], ['Qwen/Qwen3-1.7B', '4.1 GB'], ['Qwen/Qwen3-4B', '8.1 GB'], ['Qwen/Qwen3.5-4B', '9.3 GB'], ['Qwen/Qwen3-8B', '16.4 GB']],
+  gguf: [['unsloth/Qwen4-35B-A3B-GGUF', 'From 22 GB'], ['unsloth/Qwen3.8-27B-GGUF', 'From 6 GB'], ['openbmb/MiniCPM5-15B-A2.5B-GGUF', '9 GB'], ['unsloth/Qwen3.6-35B-A3B-GGUF', 'From 10 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB, quick to try']],
+  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['openbmb/MiniCPM5-15B-A2.5B', '30 GB'], ['Qwen/Qwen3.6-35B-A3B', '72 GB'], ['Qwen/Qwen3.5-4B', '9.3 GB'], ['Qwen/Qwen3.5-0.8B', '1.7 GB, quick to try']],
 };
 const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
 // Requests go to the engine's own page on Hugging Face, so the account people have there is enough.
@@ -63,13 +63,24 @@ function row(id, ok, note) {
   return el('li', {}, b);
 }
 
+// Models that these makers published after the list above was written, so it does not go stale.
+const SINCE = '2026-12-31', MAKERS = ['Qwen', 'openbmb'];
+async function newest() {
+  const lists = await Promise.all(MAKERS.map((a) => api(`/api/models?author=${a}&filter=safetensors&sort=createdAt&direction=-1&limit=20&${['config', 'gated', 'pipeline_tag', 'createdAt'].map((x) => `expand[]=${x}`).join('&')}`)));
+  return lists.flat().filter((m) => m.createdAt > SINCE && CONVERTS[classOf(m)] && !m.gated && !packed(m) && !SCORES.includes(m.pipeline_tag)).slice(0, 4);
+}
+
 const starters = () => START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`));
 
 async function search(q) {
   const my = ++turn, ready = kind() === 'gguf';
   closeDetail();
   $('listname').textContent = q ? 'Results' : 'Good places to start';
-  if (!q) { status(''); $('results').replaceChildren(...starters()); return; }
+  if (!q) {
+    status(''); $('results').replaceChildren(...starters());
+    if (!ready) newest().then((l) => { if (my === turn) $('results').prepend(...l.map((m) => row(m.id, true, (o) => `New. By ${o}`))); }, () => {});
+    return;
+  }
   $('results').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'skel' }, el('i'), el('i'))));
   status('Searching');
   const p = new URLSearchParams({ search: q, limit: '30', sort: 'downloads', direction: '-1' });
@@ -123,7 +134,7 @@ async function open(id, from) {
   if (m.gated && !family.ok) return show(...notYet(id, `EmeraldStrata does not run ${family.name} models yet.`, family.name));
   if (m.gated) return show(verdict('not', 'lock', 'Ask for access first', 'The owner wants people to accept terms before they download this model, so this page cannot read it.'),
     el('p', {}, 'Accept them on the model page and download the file. This tells you whether it runs:'), codeBlock('./emeraldstrata info FILE.gguf'), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open the model page', `${HUB}/${path(id)}`)));
-  const files = (m.siblings ?? []).filter((f) => f.rfilename.toLowerCase().endsWith('.gguf') && !/mmproj|imatrix/i.test(f.rfilename));
+  const files = (m.siblings ?? []).filter((f) => f.rfilename.toLowerCase().endsWith('.gguf') && !/mmproj|imatrix|(^|\/)(mtp|dflash)-/i.test(f.rfilename));
   if (files.length) return ggufView(show, m, files);
   if ((m.siblings ?? []).some((f) => f.rfilename.endsWith('.safetensors'))) return convertView(show, m);
   return show(verdict('not', 'no', 'Nothing to check', 'This page has no GGUF file and no safetensors weights.'));
@@ -143,11 +154,13 @@ function codeBlock(text) {
 }
 
 function ggufView(show, m, files) {
-  const part = /-(\d{5})-of-(\d{5})\.gguf$/i;
-  const usable = files.filter((f) => !part.test(f.rfilename) || part.exec(f.rfilename)[1] === '00001').sort((a, b) => (a.size ?? 0) - (b.size ?? 0));
+  // A model in several files is one choice, with the sizes added up.
+  const part = /-\d{5}-of-(\d{5}\.gguf)$/i, whole = (f) => f.rfilename.replace(part, '-$1'), sets = new Map();
+  for (const f of files) sets.set(whole(f), [...(sets.get(whole(f)) ?? []), f]);
+  const usable = [...sets.values()].map((l) => l.sort((a, b) => (a.rfilename < b.rfilename ? -1 : 1))).map((l) => ({ rfilename: l[0].rfilename, size: l.reduce((n, f) => n + (f.size ?? 0), 0), parts: l.map((f) => f.rfilename) })).sort((a, b) => a.size - b.size);
   const start = usable.find((f) => /q4_k_m/i.test(f.rfilename)) ?? usable[0];
   // The size goes first, so it stays visible when a phone cuts the name short.
-  const pick = el('select', { id: 'file' }, ...usable.map((f) => el('option', { value: f.rfilename, textContent: `${part.test(f.rfilename) ? 'In parts' : gb(f.size ?? 0)}, ${f.rfilename.split('/').at(-1)}` })));
+  const pick = el('select', { id: 'file' }, ...usable.map((f) => el('option', { value: f.rfilename, textContent: `${gb(f.size)}, ${f.rfilename.split('/').at(-1).replace(part, '.gguf')}` })));
   pick.value = start.rfilename;
   const top = el('div', { ariaLive: 'polite' }), rest = el('div', { className: 'said' });
   pick.onchange = () => guard(() => check(m.id, usable.find((f) => f.rfilename === pick.value), top, rest));
@@ -160,14 +173,15 @@ async function check(id, f, top, rest) {
   const my = ++turn;
   top.replaceChildren(waiting('Reading the file header'));
   rest.replaceChildren();
-  const url = `${HUB}/${path(id)}/resolve/main/${path(f.rfilename)}`;
+  const urls = f.parts.map((p) => `${HUB}/${path(id)}/resolve/main/${path(p)}`);
   let h;
-  try { h = await readHeader(url); } catch (e) { if (my === turn) top.replaceChildren(verdict('not', 'warn', 'Could not read it', said(e))); return; }
+  try { const all = await Promise.all(urls.map((u) => readHeader(u))); h = { ...all[0], tensors: all.flatMap((x) => x.tensors), total: all.reduce((n, x) => n + x.total, 0) }; } catch (e) { if (my === turn) top.replaceChildren(verdict('not', 'warn', 'Could not read it', said(e))); return; }
   if (my !== turn) return;
-  const j = judge(h);
+  const j = judge(h), want = Number(h.meta['split.count'] ?? 1);
+  if (want > f.parts.length) { j.ok = false; j.reasons.push(`This model is in ${want} files, and this page has ${f.parts.length} of them.`); }
   if (!j.ok) { const [v, ...more] = notYet(id, j.reasons.join(' '), j.arch); top.replaceChildren(v); rest.replaceChildren(...more); return; }
   const kinds = Object.entries(j.types).sort((a, b) => b[1] - a[1]).map(([t]) => t).filter((t) => t !== 'F32' || Object.keys(j.types).length === 1);
-  const name = f.rfilename.split('/').at(-1);
+  const names = f.parts.map((p) => p.split('/').at(-1)), name = names[0];
   top.replaceChildren(verdict('yes', 'yes', 'Yes, it runs', j.fast ? 'On your computer’s processor, with the fast path.' : `On your computer’s processor, but slowly: there is no fast path for ${j.slow.join(', ')} yet.`));
   const get = el('div', { className: 'said' });
   const os = el('fieldset', { className: 'seg os' }, el('legend', { className: 'sr', textContent: 'Your computer' }), ...[['macos-arm64', 'Mac'], ['linux-x86_64', 'Linux']].map(([v, t]) => {
@@ -181,7 +195,7 @@ async function check(id, f, top, rest) {
     el('h3', { textContent: 'Run it on your computer' }),
     el('ol', { className: 'steps' },
       el('li', {}, el('span', { textContent: 'Get EmeraldStrata' }), os, get),
-      el('li', {}, el('span', { textContent: 'Get the model' }), codeBlock(`curl -L -o ${quote(name)} ${quote(url)}`)),
+      el('li', {}, el('span', { textContent: urls.length > 1 ? `Get the model, all ${urls.length} files` : 'Get the model' }), codeBlock(urls.map((u, i) => `curl -L -o ${quote(names[i])} ${quote(u)}`).join('\n'))),
       el('li', {}, el('span', { textContent: 'Ask it something' }), codeBlock(`./emeraldstrata generate --model ${quote(name)} --chat${j.fast ? ' --fast-cpu' : ''} -n 400 --prompt "Why is the sky blue?"`))));
 }
 const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${s.replace(/'/g, "'\\''")}'`);
