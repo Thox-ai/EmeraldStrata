@@ -3,7 +3,7 @@
 // runtime_cpu.emerald in github.com/Thox-ai/EmeraldStrata.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
 
-export const VERSION = '0.1.3';
+export const VERSION = '0.1.4';
 
 // general.architecture values that run on the CPU.
 export const RUNS = {

@@ -18,8 +18,8 @@ import sys
 import tarfile
 import urllib.request
 
-ENGINE = "0.1.3"
-ENGINE_SHA = "8524cf5a87e69326ff64faf8b11029eb15517401725f4e53de8db99f9085dcc5"
+ENGINE = "0.1.4"
+ENGINE_SHA = "fb0e3f013df4c1eb687c4505202093e5e36b2b364009238b8d47fd4d2d725d2a"
 LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
 QUANTS = {"Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"}
