@@ -50,17 +50,19 @@ def fetch(url, archive, into):
 
 
 def llama(work, quantizer):
-    """The converter, its Python packages and, if needed, a built llama-quantize."""
+    """The converter, a Python of its own and, if needed, a built llama-quantize."""
     fetch(f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_COMMIT}.tar.gz", work / "llama.tar.gz", work)
     app = work / f"llama.cpp-{LLAMA_COMMIT}"
-    pip = [sys.executable, "-m", "pip", "install", "-q", "--root-user-action=ignore"]
-    run(*pip, "-r", app / "requirements" / "requirements-convert_hf_to_gguf.txt", "huggingface_hub", "cmake")
+    # Its packages pin an older huggingface_hub, which must not replace the one this script is using.
+    run(sys.executable, "-m", "venv", work / "venv")
+    python = work / "venv" / "bin" / "python"
+    run(python, "-m", "pip", "install", "-q", "-r", app / "requirements" / "requirements-convert_hf_to_gguf.txt", "cmake")
     if quantizer:
         jobs = os.cpu_count() or 2
-        run("cmake", "-S", app, "-B", app / "build", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
+        run(python.with_name("cmake"), "-S", app, "-B", app / "build", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
             "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_BUILD_UI=OFF", "-DBUILD_SHARED_LIBS=OFF", stdout=subprocess.DEVNULL)
-        run("cmake", "--build", app / "build", "--target", "llama-quantize", "-j", jobs, stdout=subprocess.DEVNULL)
-    return app
+        run(python.with_name("cmake"), "--build", app / "build", "--target", "llama-quantize", "-j", jobs, stdout=subprocess.DEVNULL)
+    return app, python
 
 
 def engine(work):
@@ -160,19 +162,19 @@ def main():
     free = shutil.disk_usage(work).free
     if need * 2.6 > free:
         stop(f"the model needs about {need * 2.6 / 1e9:.0f} GB of disk and this machine has {free / 1e9:.0f} GB")
-    if token and api.repo_exists(target):
-        stop(f"{target} already exists; choose another name")
+    if token and api.repo_exists(target) and set(api.list_repo_files(target)) - {".gitattributes"}:
+        stop(f"{target} already has files; choose another name")
 
     step("2/5 Downloading")
     here = snapshot_download(src, revision=info.sha, local_dir=work / "source", token=token,
                              allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model", "*.jinja"])
 
     step("3/5 Converting")
-    app = llama(work, quant != "Q8_0")
+    app, python = llama(work, quant != "Q8_0")
     name = re.sub(r"[^\w.-]", "-", src.split("/")[1])
     out = work / f"{name}-{quant}.gguf"
     full = out if quant == "Q8_0" else work / "full.gguf"
-    run(sys.executable, app / "convert_hf_to_gguf.py", here, "--outfile", full, "--outtype", "q8_0" if quant == "Q8_0" else "auto")
+    run(python, app / "convert_hf_to_gguf.py", here, "--outfile", full, "--outtype", "q8_0" if quant == "Q8_0" else "auto")
     shutil.rmtree(here)
     if full != out:
         run(app / "build" / "bin" / "llama-quantize", full, out, quant)
@@ -200,7 +202,7 @@ def main():
         print((work / "README.md").read_text())
         print("RESULT dry run: nothing was published", flush=True)
         return
-    api.create_repo(target, private=env.get("PRIVATE", "1") != "0")
+    api.create_repo(target, private=env.get("PRIVATE", "1") != "0", exist_ok=True)
     api.upload_file(path_or_fileobj=out, path_in_repo=out.name, repo_id=target, commit_message=f"{quant}, checked with EmeraldStrata {ENGINE}")
     for f in info.siblings:
         if f.rfilename.upper() in ("LICENSE", "LICENSE.TXT", "LICENSE.MD", "NOTICE"):
