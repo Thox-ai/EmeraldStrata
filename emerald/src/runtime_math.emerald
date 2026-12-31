@@ -1,6 +1,6 @@
 // EmeraldStrata — emerald/src/runtime_math.emerald
 //
-// expf, log1pf, sinf and cosf with the results the Rust oracle gets on Linux, so that
+// expf, log1pf, expm1f, tanhf, powf, sinf and cosf with the results the Rust oracle gets on Linux, so that
 // logits can be compared bit for bit. Rust's f32 methods call the
 // platform's C library; Blood's own are accurate but often round the last bit
 // differently, and one changed bit spreads through
@@ -10,7 +10,8 @@
 // (also glibc's since 2.27): reduce to 2^(k/32) * 2^r in f64, a cubic for
 // 2^r, round once. sinf32 and cosf32 are from the same library: reduce by
 // pi/2 in f64 (with 4/pi as an integer from 120 up), then a polynomial. Arm Optimized Routines is Copyright (c) 2017-2024 Arm
-// Limited, MIT licensed. log1pf32 follows FreeBSD msun / fdlibm s_log1pf,
+// Limited, MIT licensed; powf32 is from there too. log1pf32, expm1f32 and
+// tanhf32 follow FreeBSD msun / fdlibm s_log1pf, s_expm1f and s_tanhf,
 // Copyright (c) 1993 Sun Microsystems, Inc. See NOTICE.md.
 // This file: Copyright (c) 2026 THOX.ai LLC, distributed under the
 // RustingStrata License 1.0.
@@ -168,6 +169,118 @@ pub fn sinf32(x: f32) -> f32 { sincos32(x, false) }
 
 pub fn cosf32(x: f32) -> f32 { sincos32(x, true) }
 
+// e^x - 1.
+@overflow(wrap)
+pub fn expm1f32(a: f32) -> f32 {
+    let x = a
+    let bits = std.f32.to_bits(x)
+    let neg = bits >> 31 == 1
+    let hx = bits & 0x7fffffff
+    if x != x { return x }
+    if hx >= 0x4195b844 {
+        if hx == 0x7f800000 { return if neg { -1.0 } else { x } }
+        if neg { return -1.0 }
+        if x > std.f32.from_bits(0x42b17180) { return std.f32.INFINITY }
+    }
+    let ln2_hi = std.f32.from_bits(0x3f317180)
+    let ln2_lo = std.f32.from_bits(0x3717f7d1)
+    // x = k ln 2 + (reduced x) + c.
+    let k: i32 = 0
+    let c: f32 = 0.0
+    if hx > 0x3eb17218 {
+        let (hi, lo): (f32, f32) = (0.0, 0.0)
+        if hx < 0x3f851592 {
+            if neg { hi = x + ln2_hi; lo = -ln2_lo; k = -1 } else { hi = x - ln2_hi; lo = ln2_lo; k = 1 }
+        } else {
+            let half: f32 = if neg { -0.5 } else { 0.5 }
+            k = (std.f32.from_bits(0x3fb8aa3b) * x + half).to_i32()
+            hi = x - k.to_f32() * ln2_hi
+            lo = k.to_f32() * ln2_lo
+        }
+        x = hi - lo
+        c = (hi - x) - lo
+    } else if hx < 0x33000000 { return x }
+    let hfx = 0.5 * x
+    let hxs = x * hfx
+    let r1 = 1.0 + hxs * (std.f32.from_bits(0xbd088889) + hxs * (std.f32.from_bits(0x3ad00d01) + hxs * (std.f32.from_bits(0xb8a670cd)
+        + hxs * (std.f32.from_bits(0x36867e54) + hxs * std.f32.from_bits(0xb457edbb)))))
+    let t = 3.0 - r1 * hfx
+    let e = hxs * ((r1 - t) / (6.0 - x * t))
+    if k == 0 { return x - (x * e - hxs) }
+    e = (x * (e - c) - c) - hxs
+    if k == -1 { return 0.5 * (x - e) - 0.5 }
+    if k == 1 { return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) } }
+    let up = k.to_u32() << 23
+    if k <= -2 || k > 56 { return std.f32.from_bits(std.f32.to_bits(1.0 - (e - x)) + up) - 1.0 }
+    if k < 23 {
+        let s = std.f32.from_bits(0x3f800000 - (0x1000000 >> k.to_u32()))
+        return std.f32.from_bits(std.f32.to_bits(s - (e - x)) + up)
+    }
+    let s = std.f32.from_bits((127 - k).to_u32() << 23)
+    std.f32.from_bits(std.f32.to_bits((x - (e + s)) + 1.0) + up)
+}
+
+pub fn tanhf32(x: f32) -> f32 {
+    if x != x { return x }
+    let ax = std.f32.abs(x)
+    let z: f32 = 1.0
+    if ax < std.f32.from_bits(0x24000000) { return x }
+    if ax < 22.0 {
+        if ax >= 1.0 {
+            z = 1.0 - 2.0 / (expm1f32(2.0 * ax) + 2.0)
+        } else {
+            let t = expm1f32(-2.0 * ax)
+            z = -t / (t + 2.0)
+        }
+    }
+    if x < 0.0 { -z } else { z }
+}
+
+// 1/c and log2(c) for c near the middle of each sixteenth of [0.7, 1.4], and
+// the polynomials for log2(1 + r) and 2^r, as f64 bits.
+const POW32_INVC: [u64; 16] = [
+    0x3ff661ec79f8f3be, 0x3ff571ed4aaf883d, 0x3ff49539f0f010b0, 0x3ff3c995b0b80385,
+    0x3ff30d190c8864a5, 0x3ff25e227b0b8ea0, 0x3ff1bb4a4a1a343f, 0x3ff12358f08ae5ba,
+    0x3ff0953f419900a7, 0x3ff0000000000000, 0x3fee608cfd9a47ac, 0x3feca4b31f026aa0,
+    0x3feb2036576afce6, 0x3fe9c2d163a1aa2d, 0x3fe886e6037841ed, 0x3fe767dcf5534862,
+]
+const POW32_LOGC: [u64; 16] = [
+    0xbfdefec65b963019, 0xbfdb0b6832d4fca4, 0xbfd7418b0a1fb77b, 0xbfd39de91a6dcf7b,
+    0xbfd01d9bf3f2b631, 0xbfc97c1d1b3b7af0, 0xbfc2f9e393af3c9f, 0xbfb960cbbf788d5c,
+    0xbfaa6f9db6475fce, 0x0000000000000000, 0x3fb338ca9f24f53d, 0x3fc476a9543891ba,
+    0x3fce840b4ac4e4d2, 0x3fd40645f0c6651c, 0x3fd88e9c2c1b9ff8, 0x3fdce0a44eb17bcc,
+]
+const POW32_LOG2: [u64; 5] = [0x3fd27616c9496e0b, 0xbfd71969a075c67a, 0x3fdec70a6ca7badd, 0xbfe7154748bef6c8, 0x3ff71547652ab82b]
+const POW32_EXP2: [u64; 3] = [0x3fac6af84b912394, 0x3fcebfce50fac4f3, 0x3fe62e42ff0c52d6]
+
+// x^y for a positive normal x and a result in the normal range, which is all
+// that rope frequencies need. NaN outside of it.
+@overflow(wrap)
+pub fn powf32(x: f32, y: f32) -> f32 {
+    let ix = std.f32.to_bits(x)
+    if ix < 0x00800000 || ix >= 0x7f800000 { return std.f32.NAN }
+    let tmp = ix - 0x3f330000
+    let i = ((tmp >> 19) % 16).to_u64()
+    let top = tmp & 0xff800000
+    let k = top.to_i32() >> 23
+    let r = std.f32.from_bits(ix - top).to_f64() * std.f64.from_bits(POW32_INVC[i]) - 1.0
+    let r2 = r * r
+    let a = std.f64.from_bits(POW32_LOG2[0]) * r + std.f64.from_bits(POW32_LOG2[1])
+    let p = std.f64.from_bits(POW32_LOG2[2]) * r + std.f64.from_bits(POW32_LOG2[3])
+    let q = std.f64.from_bits(POW32_LOG2[4]) * r + (std.f64.from_bits(POW32_LOGC[i]) + k.to_f64())
+    let z = y.to_f64() * (a * (r2 * r2) + (p * r2 + q))
+    if z >= 127.0 || z <= -126.0 || z != z { return std.f32.NAN }
+    // Round z to a multiple of 1/32 by adding 1.5 * 2^52 / 32.
+    let shift: f64 = 211106232532992.0
+    let kd = z + shift
+    let ki = std.f64.to_bits(kd)
+    let e = z - (kd - shift)
+    let s = std.f64.from_bits(EXP32_TABLE[ki % 32] + (ki << 47))
+    let hi = std.f64.from_bits(POW32_EXP2[0]) * e + std.f64.from_bits(POW32_EXP2[1])
+    let lo = std.f64.from_bits(POW32_EXP2[2]) * e + 1.0
+    ((hi * (e * e) + lo) * s).to_f32()
+}
+
 test "expf32 returns glibc's bits" {
     let cases: [(u32, u32)] = [
         (0x00000000, 0x3f800000),
@@ -258,4 +371,27 @@ test "cosf32 returns glibc's bits" {
         (0x4f32d05e, 0xbe248bfc),
     ]
     for c in cases { assert std.f32.to_bits(cosf32(std.f32.from_bits(c.0))) == c.1 }
+}
+
+test "tanhf32 and expm1f32 return glibc's bits" {
+    // (x, tanh x, e^x - 1)
+    let cases: [(f32, u32, u32)] = [
+        (0.1, 0x3dcc1ebc, 0x3dd763da), (-0.4, 0xbec288ac, 0xbea8cbd0), (0.7, 0x3f1ab7d8, 0x3f81c2a6),
+        (-1.3, 0xbf5c99e3, 0xbf3a3b5b), (2.5, 0x3f7c92c1, 0x4132eb7f), (-9.0, 0xbf7fffff, 0xbf7ff7ea),
+        (21.0, 0x3f800000, 0x4e9d3710), (30.0, 0x3f800000, 0x551b8238), (0.000000001, 0x3089705f, 0x3089705f),
+    ]
+    for c in cases {
+        assert std.f32.to_bits(tanhf32(c.0)) == c.1
+        assert std.f32.to_bits(expm1f32(c.0)) == c.2
+    }
+}
+
+test "powf32 returns glibc's bits" {
+    let cases: [(f32, f32, u32)] = [
+        (10000.0, -0.03125, 0x3f3ff911), (1000000.0, -0.9375, 0x361f23e4), (160000.0, -0.5, 0x3b23d70a),
+        (10000.0, 0.0, 0x3f800000), (3.7, -0.71, 0x3eca3b05),
+    ]
+    for c in cases { assert std.f32.to_bits(powf32(c.0, c.1)) == c.2 }
+    let bad = powf32(-2.0, 0.5)
+    assert bad != bad
 }

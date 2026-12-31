@@ -8,7 +8,7 @@ There are three cases. Find yours with `emeraldstrata info MODEL.gguf`.
 | The family runs, but there is no GGUF file | [Convert it](#convert-a-model) |
 | `unsupported architecture`, or `does not run ... yet` | [Add the family](#add-a-model-family) to the engine. Converting cannot help |
 
-Families that run: Qwen4, Qwen3.5 to Qwen3.8 (text), Qwen3, Qwen3 MoE, Qwen3-Next, MiniCPM5 MoE and Recursive Flint. A model may come in several files: pass the one that ends in `-00001-of-` and the number of parts.
+Families that run: Gemma 4 (text), DeepSeek V4.1 (text), Qwen4, Qwen3.5 to Qwen3.8 (text), Qwen3, Qwen3 MoE, Qwen3-Next, MiniCPM5 MoE and Recursive Flint. A model may come in several files: pass the one that ends in `-00001-of-` and the number of parts.
 
 ## Convert a model
 
@@ -53,9 +53,9 @@ You need the Rust engine for reference, so set up both as in [Development](DEVEL
 
 1. Read the family's forward pass on the branch `rust-oracle-v1.9.1`: its part of `src/model.rs`, or its own folder.
 2. Add its settings to `config.emerald`, and its tensors to `rt_load_layer` with the shape each use needs. A wrong shape must fail at load, not in the forward pass.
-3. Write the forward pass in `runtime_cpu.emerald`, or in a file of its own if it shares little. Use `runtime_math` for `exp`, `log`, `sin` and `cos`.
+3. Write the forward pass in `runtime_cpu.emerald`, or in a file of its own if it shares little. `runtime_gemma4.emerald` is a complete example: it builds on `runtime_own.emerald`, which has the matrix products such families use, and joins the command through `any_load`. Use `runtime_math` for `exp`, `log`, `tanh`, `pow`, `sin` and `cos`.
 4. If its text splitter is new, add it to `pre_regexes` in `tokenizer.emerald`.
-5. Add a small synthetic case to `tools/synthetic.py`. Compare a real file too if a small one exists.
+5. Add a small synthetic case to `tools/synthetic.py`. If the Rust engine's `score` refuses the family, add it to `tools/reference` too. Compare a real file too if a small one exists.
 6. Only when it runs, remove its name from `OWN_ARCHS` or its case from `rt_refusal`.
 7. Update the tables in the README, user guide and validation report, and the lists in `hub/engine.js`.
 

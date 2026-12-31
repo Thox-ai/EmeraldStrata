@@ -1,0 +1,361 @@
+// EmeraldStrata — emerald/src/runtime_gemma4.emerald
+//
+// Gemma 4 on the CPU: the dense models, the E models (per-layer embeddings,
+// and later layers that read an earlier layer's keys and values) and the
+// mixture-of-experts models. Text only.
+//
+// Emerald port of the host path of upstream RustingStrata
+// src/gemma4/forward.rs (v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port: Copyright (c) 2026 THOX.ai LLC, distributed under the same
+// RustingStrata License 1.0 (see NOTICE.md).
+//
+// The configuration and chat format are in gemma4_mod, the small formulas in
+// gemma4_forward. A batch of vectors lies end to end, token after token.
+// Every result has the oracle's bits, whatever the batch.
+
+namespace emeraldstrata
+
+pub struct G4Layer {
+    pub attn_norm: Vec<f32>,
+    pub q: OwnMat,
+    // Absent in a layer that reads an earlier layer's keys and values.
+    pub k: OwnMat,
+    // Absent where the values are the keys before their norm.
+    pub v: OwnMat,
+    pub out: OwnMat,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: OwnMat,
+    pub up: OwnMat,
+    pub down: OwnMat,
+    pub post_ffw_norm: Vec<f32>,
+    // Experts; without them, empty.
+    pub post_dense_norm: Vec<f32>,
+    pub pre_moe_norm: Vec<f32>,
+    pub post_moe_norm: Vec<f32>,
+    pub router: OwnMat,
+    pub router_scale: Vec<f32>,
+    // Per expert, the gate's rows and then the up projection's.
+    pub gate_up: OwnMat,
+    pub down_exps: OwnMat,
+    pub down_scale: Vec<f32>,
+    // Per-layer embeddings; absent without them.
+    pub ple_gate: OwnMat,
+    pub ple_proj: OwnMat,
+    pub ple_norm: Vec<f32>,
+    pub out_scale: f32,
+}
+
+pub struct G4Model {
+    pub cfg: Gemma4Config,
+    pub w: RtFiles,
+    pub layers: Vec<G4Layer>,
+    pub embd: OwnMat,
+    pub out_norm: Vec<f32>,
+    // base^(-2i/n) for the sliding-window layers and the full ones, and what
+    // the full layers' angles are divided by.
+    pub freq_swa: Vec<f32>,
+    pub freq_full: Vec<f32>,
+    pub factors: Vec<f32>,
+    pub ple_embd: OwnMat,
+    pub ple_proj: OwnMat,
+    pub ple_norm: Vec<f32>,
+}
+
+// One layer's keys and values, [position - from][key head][value]. A layer
+// with a sliding window forgets what no later token sees.
+pub struct G4Cache { pub k: Vec<f32>, pub v: Vec<f32>, pub from: u64 }
+
+pub struct G4State { pub caches: Vec<G4Cache>, pub pos: u64 }
+
+priv fn g4_freqs(n: u64, base: f32) -> Vec<f32> { [powf32(base, -2.0 * i.to_f32() / n.to_f32()) for i in 0..n / 2] }
+
+pub fn g4_load(g: Gguf) -> G4Model fails { RuntimeError } {
+    let c = try { gemma4_config_from_gguf(g)? } catch { Gemma4Error.Msg { msg } => fail RuntimeError.Msg { msg: "gemma4: ${msg}" } }
+    let w = rt_files(g)
+    let layers: Vec<G4Layer> = Vec.new()
+    for il in 0..c.n_layer { layers.push(g4_load_layer(g, w, c, il)?) }
+    let (n, pl) = (c.n_embd, c.n_embd_pl)
+    let ple = pl > 0
+    let embd = own_mat(g, "token_embd.weight", n, c.n_vocab)?
+    let out_norm = own_vec(g, w, "output_norm.weight", n)?
+    let factors = own_vec(g, w, "rope_freqs.weight", c.hd_full / 2)?
+    let ple_embd = if ple { own_mat(g, "per_layer_token_embd.weight", pl * c.n_layer, c.n_vocab)? } else { own_none() }
+    let ple_proj = if ple { own_mat(g, "per_layer_model_proj.weight", n, pl * c.n_layer)? } else { own_none() }
+    let ple_norm: Vec<f32> = if ple { own_vec(g, w, "per_layer_proj_norm.weight", pl)? } else { Vec.new() }
+    let (freq_swa, freq_full) = (g4_freqs(c.hd_swa, c.base_swa), g4_freqs(c.hd_full, c.base_full))
+    G4Model { cfg: c, w: w, layers: layers, embd: embd, out_norm: out_norm, freq_swa: freq_swa, freq_full: freq_full,
+        factors: factors, ple_embd: ple_embd, ple_proj: ple_proj, ple_norm: ple_norm }
+}
+
+priv fn g4_load_layer(g: Gguf, w: RtFiles, c: Gemma4Config, il: u64) -> G4Layer fails { RuntimeError } {
+    let p = "blk.${il}."
+    let (n, hd, ff, ne) = (c.n_embd, gemma4_hd(c, il), c.n_ff[il], c.n_expert)
+    if hd == 0 || hd % 2 != 0 || c.n_head == 0 || c.n_kv[il] == 0 || c.n_head % c.n_kv[il] != 0 || c.n_kv[il] != c.n_kv[gemma4_kv_src(c, il)] {
+        fail .Msg { msg: "gemma4: layer ${il} has ${c.n_head} query and ${c.n_kv[il]} key heads of width ${hd}" }
+    }
+    if c.swa[il] != c.swa[gemma4_kv_src(c, il)] { fail .Msg { msg: "gemma4: layer ${il} would share the keys of a layer of the other kind" } }
+    if ne > 0 && (c.n_used == 0 || c.n_used > ne) { fail .Msg { msg: "gemma4: ${c.n_used} of ${ne} experts per token" } }
+    let own = il < c.kv_from
+    let (moe, ple) = (ne > 0, c.n_embd_pl > 0)
+    let kw = c.n_kv[il] * hd
+    let none: Vec<f32> = Vec.new()
+    G4Layer {
+        attn_norm: own_vec(g, w, "${p}attn_norm.weight", n)?,
+        q: own_mat(g, "${p}attn_q.weight", n, c.n_head * hd)?,
+        k: if own { own_mat(g, "${p}attn_k.weight", n, kw)? } else { own_none() },
+        v: if own && own_has(g, "${p}attn_v.weight") { own_mat(g, "${p}attn_v.weight", n, kw)? } else { own_none() },
+        out: own_mat(g, "${p}attn_output.weight", c.n_head * hd, n)?,
+        q_norm: own_vec(g, w, "${p}attn_q_norm.weight", hd)?,
+        k_norm: if own { own_vec(g, w, "${p}attn_k_norm.weight", hd)? } else { none.clone() },
+        post_attn_norm: own_vec(g, w, "${p}post_attention_norm.weight", n)?,
+        ffn_norm: own_vec(g, w, "${p}ffn_norm.weight", n)?,
+        gate: own_mat(g, "${p}ffn_gate.weight", n, ff)?,
+        up: own_mat(g, "${p}ffn_up.weight", n, ff)?,
+        down: own_mat(g, "${p}ffn_down.weight", ff, n)?,
+        post_ffw_norm: own_vec(g, w, "${p}post_ffw_norm.weight", n)?,
+        post_dense_norm: if moe { own_vec(g, w, "${p}post_ffw_norm_1.weight", n)? } else { none.clone() },
+        pre_moe_norm: if moe { own_vec(g, w, "${p}pre_ffw_norm_2.weight", n)? } else { none.clone() },
+        post_moe_norm: if moe { own_vec(g, w, "${p}post_ffw_norm_2.weight", n)? } else { none.clone() },
+        router: if moe { own_mat(g, "${p}ffn_gate_inp.weight", n, ne)? } else { own_none() },
+        router_scale: if moe { own_vec(g, w, "${p}ffn_gate_inp.scale", n)? } else { none.clone() },
+        gate_up: if moe { own_mat(g, "${p}ffn_gate_up_exps.weight", n, 2 * c.n_ff_exp * ne)? } else { own_none() },
+        down_exps: if moe { own_mat(g, "${p}ffn_down_exps.weight", c.n_ff_exp, n * ne)? } else { own_none() },
+        down_scale: if moe { own_vec(g, w, "${p}ffn_down_exps.scale", ne)? } else { none.clone() },
+        ple_gate: if ple { own_mat(g, "${p}inp_gate.weight", n, c.n_embd_pl)? } else { own_none() },
+        ple_proj: if ple { own_mat(g, "${p}proj.weight", c.n_embd_pl, n)? } else { own_none() },
+        ple_norm: if ple { own_vec(g, w, "${p}post_norm.weight", n)? } else { none.clone() },
+        out_scale: own_vec(g, w, "${p}layer_output_scale.weight", 1)?[0],
+    }
+}
+
+pub fn g4_state(m: G4Model) -> G4State {
+    let caches: Vec<G4Cache> = Vec.new()
+    for _ in 0..m.cfg.n_layer { caches.push(G4Cache { k: Vec.new(), v: Vec.new(), from: 0 }) }
+    G4State { caches: caches, pos: 0 }
+}
+
+// The norm of each head in `x`, and its rotation: rope[t] is for token t,
+// which has `per` values here. Without a weight and a rotation, the norm
+// alone.
+priv fn g4_heads(mut x: Vec<f32>, per: u64, hd: u64, weight: [f32], rope: Vec<Vec<(f32, f32)>>, eps: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x.view_of_mut(), per, |t: u64, mut o: [f32]| -> () {
+        for h in 0..per / hd {
+            let at = h * hd
+            let r = if weight.len() > 0 { ds_rms_norm_w(o[at..at + hd], weight, eps) } else { ds_rms_norm(o[at..at + hd], eps) }
+            if weight.len() > 0 { g4f_rope_by(mut r, rope[t]) }
+            for i in 0..hd { o[at + i] = r[i] }
+        }
+    })
+}
+
+// Attention of the `nt` normed vectors in `h`, at positions from `p0`.
+priv fn g4_attention(m: G4Model, mut st: G4State, il: u64, h: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let p0 = st.pos
+    let (nh, nkv, hd, swa) = (c.n_head, c.n_kv[il], gemma4_hd(c, il), c.swa[il])
+    let (qw, kw) = (nh * hd, nkv * hd)
+    let rope: Vec<Vec<(f32, f32)>> = Vec.new()
+    for t in 0..nt {
+        let r: Vec<(f32, f32)> = Vec.with_capacity(hd / 2)
+        for i in 0..hd / 2 {
+            let a = (p0 + t).to_f32() * (if swa { m.freq_swa[i] } else { m.freq_full[i] })
+            if !swa { a = a / m.factors[i] }
+            r.push((sinf32(a), cosf32(a)))
+        }
+        rope.push(move r)
+    }
+    let q = own_mm(m.w, l.q, h, nt)
+    g4_heads(mut q, qw, hd, l.q_norm, rope, c.eps)
+    let src = gemma4_kv_src(c, il)
+    if src == il {
+        let k = own_mm(m.w, l.k, h, nt)
+        let v = if own_present(l.v) { own_mm(m.w, l.v, h, nt) } else { k.clone() }
+        g4_heads(mut k, kw, hd, l.k_norm, rope, c.eps)
+        g4_heads(mut v, kw, hd, [], rope, c.eps)
+        for x in k { st.caches[il].k.push(x) }
+        for x in v { st.caches[il].v.push(x) }
+    }
+    let (ck, cv) = (st.caches[src].k.view_of(), st.caches[src].v.view_of())
+    let (rep, from) = (nh / nkv, st.caches[src].from)
+    let o: Vec<f32> = Vec.filled(nt * qw, 0.0)
+    // Each task: the query heads of one token that read the same key head.
+    std.tasks.par_for_chunks_mut(mut o.view_of_mut(), rep * hd, |gi: u64, mut og: [f32]| -> () {
+        let (pos, kh) = (p0 + gi / nkv, gi % nkv)
+        let lo = g4f_attn_lo(pos, swa, c.window)
+        for r in 0..rep { g4_attend(q[(gi * rep + r) * hd..(gi * rep + r + 1) * hd], ck, cv, lo - from, pos + 1 - from, kw, kh * hd, mut og[r * hd..r * hd + hd]) }
+    })
+    own_mm(m.w, l.out, o, nt)
+}
+
+// One query head over rows [lo, hi) of a cache with rows of `kw` values,
+// of which its key head's start at `at`.
+priv fn g4_attend(q: [f32], ck: [f32], cv: [f32], lo: u64, hi: u64, kw: u64, at: u64, mut o: [f32]) {
+    let hd = q.len()
+    let s: Vec<f32> = Vec.with_capacity(hi - lo)
+    let mx = std.f32.NEG_INFINITY
+    for p in lo..hi {
+        let v = fast_float_dot(q, ck[p * kw + at..p * kw + at + hd])
+        if v > mx { mx = v }
+        s.push(v)
+    }
+    let sum: f32 = 0.0
+    for i in 0..s.len() {
+        s[i] = expf32(s[i] - mx)
+        sum = sum + s[i]
+    }
+    for i in 0..s.len() {
+        let v = cv[(lo + i) * kw + at..(lo + i) * kw + at + hd]
+        let a = s[i] / sum
+        for j in 0..hd { o[j] = o[j] + a * v[j] }
+    }
+}
+
+// gelu(gate) * up.
+priv fn g4_act(gate: [f32], up: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let a: Vec<f32> = Vec.filled(gate.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut a.view_of_mut(), 1024, |ci: u64, mut o: [f32]| -> () {
+        let at = ci * 1024
+        for i in 0..o.len() { o[i] = g4f_gelu(gate[at + i]) * up[at + i] }
+    })
+    a
+}
+
+// The feed-forward of the `nt` vectors in `x` (attention output with its
+// residual), after the closing norm.
+priv fn g4_ffn(m: G4Model, il: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let h = own_norms(x, l.ffn_norm, c.eps)
+    let a = g4_act(own_mm(m.w, l.gate, h, nt), own_mm(m.w, l.up, h, nt))
+    let dense = own_mm(m.w, l.down, a, nt)
+    if c.n_expert == 0 { return own_norms(dense, l.post_ffw_norm, c.eps) }
+    let sum = own_norms(g4_experts(m, il, x, nt), l.post_moe_norm, c.eps)
+    let d = own_norms(dense, l.post_dense_norm, c.eps)
+    for i in 0..sum.len() { sum[i] = d[i] + sum[i] }
+    own_norms(sum, l.post_ffw_norm, c.eps)
+}
+
+// The weighted sum of each token's experts.
+priv fn g4_experts(m: G4Model, il: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let (n, nf) = (c.n_embd, c.n_ff_exp)
+    let rin: Vec<f32> = Vec.with_capacity(x.len())
+    for t in 0..nt { for v in g4f_router_input(x[t * n..t * n + n], l.router_scale, c.eps) { rin.push(v) } }
+    let scores = own_mm(m.w, l.router, rin, nt)
+    let h = own_norms(x, l.pre_moe_norm, c.eps)
+    let routes: Vec<Vec<(u64, f32)>> = [g4f_route(scores[t * c.n_expert..(t + 1) * c.n_expert], c.n_used) for t in 0..nt]
+    let parts = own_parts(routes)
+    if nt == 1 {
+        // One expert's products for one token are too small to share out, so
+        // the experts run side by side, as in the oracle.
+        let r = routes[0].view_of()
+        std.tasks.par_for_chunks_mut(mut parts[0].view_of_mut(), 1, |j: u64, mut o: [Vec<f32>]| -> () {
+            let gu = own_mv_here(m.w, l.gate_up, 2 * nf * r[j].0, 2 * nf, h)
+            let a: Vec<f32> = [g4f_gelu(gu[i]) * gu[nf + i] for i in 0..nf]
+            o[0] = own_mv_here(m.w, l.down_exps, n * r[j].0, n, a)
+        })
+    }
+    // Each expert runs once, over the tokens that chose it.
+    for e in 0..(if nt == 1 { 0 } else { c.n_expert }) {
+        let who = own_choosers(routes, e)
+        if who.len() == 0 { continue }
+        let nw = who.len()
+        let he = own_gather(h, n, who)
+        let gu = own_mm_rows(m.w, l.gate_up, 2 * nf * e, 2 * nf, he, nw)
+        let a: Vec<f32> = Vec.with_capacity(nw * nf)
+        for k in 0..nw { for i in 0..nf { a.push(g4f_gelu(gu[2 * nf * k + i]) * gu[2 * nf * k + nf + i]) } }
+        let o = own_mm_rows(m.w, l.down_exps, n * e, n, a, nw)
+        for k in 0..nw { parts[who[k].0][who[k].1] = o[k * n..k * n + n].to_vec() }
+    }
+    // Added in each token's own order of preference, as in the oracle.
+    let y: Vec<f32> = Vec.filled(nt * n, 0.0)
+    for t in 0..nt {
+        for j in 0..routes[t].len() {
+            let a = routes[t][j].1 * l.down_scale[routes[t][j].0]
+            for i in 0..n { y[t * n + i] = y[t * n + i] + a * parts[t][j][i] }
+        }
+    }
+    y
+}
+
+// The per-layer inputs of the E models: for each token, `n_layer` slices of
+// `n_embd_pl` values. Empty for the others.
+priv fn g4_ple_inputs(m: G4Model, tokens: [u64], x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let pl = c.n_embd_pl
+    if pl == 0 { return Vec.new() }
+    let per = pl * c.n_layer
+    let proj = own_mm(m.w, m.ple_proj, x, tokens.len())
+    let out: Vec<f32> = Vec.with_capacity(proj.len())
+    for t in 0..tokens.len() {
+        let e = own_row(m.w, m.ple_embd, tokens[t])
+        for il in 0..c.n_layer {
+            let at = il * pl
+            for v in g4f_ple_combine(proj[t * per + at..t * per + at + pl], e[at..at + pl], m.ple_norm, c.n_embd, c.eps) { out.push(v) }
+        }
+    }
+    out
+}
+
+// Layer `il`'s block that adds the tokens' per-layer inputs to `x`.
+priv fn g4_ple_add(m: G4Model, il: u64, mut x: Vec<f32>, inp: [f32], nt: u64) needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let pl = c.n_embd_pl
+    let g = own_mm(m.w, l.ple_gate, x, nt)
+    for t in 0..nt { for i in 0..pl { g[t * pl + i] = g4f_gelu(g[t * pl + i]) * inp[(t * c.n_layer + il) * pl + i] } }
+    own_add(mut x, own_norms(own_mm(m.w, l.ple_proj, g, nt), l.ple_norm, c.eps))
+}
+
+// Run `tokens` as one batch. Returns their hidden states before output_norm.
+priv fn g4_hidden(m: G4Model, mut st: G4State, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let nt = tokens.len()
+    let sc = g4f_embed_scale(c.n_embd)
+    let x: Vec<f32> = Vec.with_capacity(nt * c.n_embd)
+    for t in tokens { for v in own_row(m.w, m.embd, t) { x.push(v * sc) } }
+    let inp = g4_ple_inputs(m, tokens, x)
+    for il in 0..c.n_layer {
+        let l = m.layers[il]
+        let a = own_norms(g4_attention(m, mut st, il, own_norms(x, l.attn_norm, c.eps), nt), l.post_attn_norm, c.eps)
+        own_add(mut x, a)
+        let f = g4_ffn(m, il, x, nt)
+        own_add(mut x, f)
+        if inp.len() > 0 { g4_ple_add(m, il, mut x, inp, nt) }
+        for i in 0..x.len() { x[i] = x[i] * l.out_scale }
+    }
+    st.pos = st.pos + nt
+    for il in 0..c.kv_from {
+        let kw = c.n_kv[il] * gemma4_hd(c, il)
+        let held = st.pos - st.caches[il].from
+        if !c.swa[il] || held < 2 * c.window { continue }
+        let drop = held - c.window
+        st.caches[il].k = st.caches[il].k.slice(drop * kw, held * kw)
+        st.caches[il].v = st.caches[il].v.slice(drop * kw, held * kw)
+        st.caches[il].from = st.caches[il].from + drop
+    }
+    x
+}
+
+// Feed `tokens` and return the logits after the last one.
+pub fn g4_feed(m: G4Model, mut st: G4State, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = m.cfg.n_embd
+    let last: Vec<f32> = Vec.new()
+    let at: u64 = 0
+    while at < tokens.len() {
+        let nt = std.num.min(RT_BATCH, tokens.len() - at)
+        last = g4_hidden(m, mut st, tokens[at..at + nt])[(nt - 1) * n..nt * n].to_vec()
+        at = at + nt
+    }
+    if last.len() == 0 { return last }
+    let y = own_mm(m.w, m.embd, ds_rms_norm_w(last, m.out_norm, m.cfg.eps), 1)
+    g4f_softcap(mut y, m.cfg.softcap)
+    y
+}

@@ -8,6 +8,8 @@ It suits people who want to try the Emerald engine, or need logits they can comp
 
 | Architecture in the file | Models |
 |---|---|
+| `gemma4` | Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B, text only |
+| `deepseek41` | DeepSeek V4.1 Flash, text only. Its smallest file is 234 GB |
 | `qwen4exp` | Qwen4 and Qwen3.8-Flash-Next, text only |
 | `qwen3`, `qwen3moe` | Qwen3 |
 | `qwen3next` | Qwen3-Next |
@@ -21,7 +23,7 @@ Any GGUF quantization the Rust engine reads will load, from 1-bit to 32-bit. No 
 emeraldstrata info MODEL.gguf
 ```
 
-Its last line is `runs here     yes, on the CPU` or `no:` with the reason.
+Its last line starts with `runs here     yes, on the CPU` or `no:` with the reason.
 
 The model file is read from the drive as it is needed, not copied into memory first. The command itself takes little: 50 to 90 MB for the two small models we measured, more as the chat grows. The system keeps the file's data in spare memory, and it can drop that data when another program needs room.
 
@@ -57,8 +59,8 @@ Without `--chat` the model continues your text. With it, your text becomes one u
 | `--top-p P` | Choose among tokens making up probability P | the file's, else 1 |
 | `--min-p P` | Drop tokens less likely than P times the best | the file's, else 0 |
 | `--seed N` | Same seed, same text | 0 |
-| `--fast-cpu` | Integer arithmetic: replies come several times faster, and the text can differ a little | off |
-| `--kv f16` | Store the context in half the memory, slightly less precisely | `f32` |
+| `--fast-cpu` | Integer arithmetic: replies come several times faster, and the text can differ a little. Gemma 4 and DeepSeek always work this way | off |
+| `--kv f16` | Store the context in half the memory, slightly less precisely. No effect on Gemma 4 and DeepSeek | `f32` |
 
 The answer goes to standard output. The speed line goes to standard error, so `> answer.txt` saves only the answer.
 
@@ -96,6 +98,8 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 **"GGUF truncated ... re-download it"**: the download stopped early. Fetch the file again.
 
 **"this model is in 2 parts and 1 can be read here"**: some files of the model are missing. See [models in several files](#models-in-several-files).
+
+**"there is no ... kernel yet"**: Gemma 4 and DeepSeek files with one of 13 rarer weight types, such as NVFP4 or MXFP4, do not run. Choose another version of the model, such as `Q4_K_M`.
 
 **"unsupported tokenizer model" or "unsupported pre-tokenizer"**: neither this engine nor the Rust one reads the file's vocabulary format.
 

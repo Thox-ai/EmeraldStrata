@@ -124,6 +124,8 @@ Significant modifications made by THOX.ai (Tommy Xaypanya, CTO; Sadie Weaving, C
 
 7. First runnable engine (2026-12-30, Odette Lark, THOX.ai): new files `emerald/src/runtime_cpu.emerald` (loading and the CPU forward pass, from `src/model.rs`), `emerald/src/runtime_bpe.emerald` (the BPE engine behind `src/tokenizer.rs`), `emerald/src/runtime_math.emerald` (see Third-party components), `emerald/src/cli.emerald` (from `src/main.rs`), `emerald/src/runtime_tests.emerald`, `emerald/package.lock`, and `tools/gate.sh`, `tools/parity.py`, `tools/synthetic.py`. `ops.emerald` and `ops_reductions.emerald` changed to use the exact math functions, and `powi_f32` in `ops.emerald` corrected. README and guides rewritten.
 
+8. Gemma 4 and DeepSeek V4.1 (2026-12-31, Odette Lark, THOX.ai): new files `emerald/src/runtime_gemma4.emerald` (from `src/gemma4/forward.rs`), `emerald/src/runtime_deepseek.emerald` (from `src/deepseek/forward.rs`), `emerald/src/runtime_own.emerald` (from the host half of `src/deepseek/mat.rs`), `emerald/src/runtime_own_tests.emerald`, and `tools/reference/`, a small Rust program that calls the unmodified Rust engine. `gemma4_forward.emerald` and `deepseek_ops.emerald` changed to use the exact math functions and the original's order of operations.
+
 THOX.ai LLC's original contributions: Copyright (c) 2026 THOX.ai LLC. They are distributed under the RustingStrata License 1.0, as that license requires. The THOX, THOX.ai and Emerald names and marks, and the artwork in `docs/assets/`, remain the property of THOX.ai LLC.
 
 ## No endorsement
@@ -138,11 +140,11 @@ Third-party libraries, tools, models and assets remain subject to their own lice
 
 `emerald/src/runtime_math.emerald` contains ports of two libraries:
 
-- `expf`, `sinf` and `cosf` from **Arm Optimized Routines**, https://github.com/ARM-software/optimized-routines, Copyright (c) 1999-2024, Arm Limited. MIT license:
+- `expf`, `powf`, `sinf` and `cosf` from **Arm Optimized Routines**, https://github.com/ARM-software/optimized-routines, Copyright (c) 1999-2024, Arm Limited. MIT license:
 
   > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-- `log1pf` from **fdlibm**: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
+- `log1pf`, `expm1f` and `tanhf` from **fdlibm**: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
 
 The built program links **Blood**'s standard library and its `regex` package, https://github.com/anomalyco/blood, MIT license.
 

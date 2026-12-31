@@ -11,9 +11,9 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.5"
+pub const CLI_VERSION: str = "0.1.6"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.5: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.6: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:
@@ -145,8 +145,8 @@ priv fn cli_encode(t: BpeTokenizer, text: str, special: bool) -> Vec<u64> fails 
     try { bpe_encode_special(t, text, special)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
 }
 
-priv fn cli_load(g: Gguf, fast: bool) -> RtModel fails { CliFault } {
-    try { rt_load(g, fast)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+priv fn cli_load(g: Gguf, fast: bool) -> AnyModel fails { CliFault } {
+    try { any_load(g, fast)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
 }
 
 priv fn u64_list(xs: [u64]) -> str {
@@ -163,8 +163,63 @@ priv fn u64_list(xs: [u64]) -> str {
 // Commands.
 // ---------------------------------------------------------------------------
 
+// The size of a file and how many tensors it has of each type.
+priv fn cli_info_tensors(g: Gguf) -> str {
+    let s: str = ""
+    s.push("file bytes    ${gguf_mapped_len(g)}\n")
+    s.push("tensors       ${g.tensors.len()}\n")
+    let names: Vec<str> = Vec.new()
+    let counts: Map<str, u64> = Map.new()
+    for k in g.tensors.keys_view() {
+        let t = g.tensors.lookup(k) ?? continue
+        let ty = try { ggml_name(ggml_from_u32(t.ty.to_u64())?) } catch { QuantError.Msg { .. } => "type${t.ty}" }
+        if !counts.contains(ty) { names.push(ty.clone()) }
+        counts.insert(ty.clone(), (counts.lookup(ty) ?? 0) + 1)
+    }
+    names.sort()
+    for n in names { s.push("  ${n}  ${counts.lookup(n) ?? 0}\n") }
+    s
+}
+
+priv fn cli_info_gemma4(g: Gguf) -> str fails { CliFault } {
+    let c = try { gemma4_config_from_gguf(g)? } catch { Gemma4Error.Msg { msg } => fail CliFault.Failed { msg: "gemma4: ${msg}" } }
+    let slid: u64 = 0
+    for w in c.swa { if w { slid = slid + 1 } }
+    let s: str = "architecture  gemma4\nlayers        ${c.n_layer} (${slid} with a window of ${c.window} tokens"
+    if c.kv_from < c.n_layer { s.push(", ${c.n_layer - c.kv_from} sharing keys and values") }
+    s.push(")\nembedding     ${c.n_embd}")
+    if c.n_embd_pl > 0 { s.push(" and ${c.n_embd_pl} per layer") }
+    s.push("\nheads         ${c.n_head} query, ${c.n_kv[0]} key/value, ${c.hd_swa} or ${c.hd_full} wide\n")
+    if c.n_expert > 0 { s.push("experts       ${c.n_expert}, ${c.n_used} per token\n") }
+    s.push("vocabulary    ${c.n_vocab}\n")
+    s.push(cli_info_tensors(g))
+    s.push(cli_info_runs(g))
+    s
+}
+
+priv fn cli_info_deepseek(g: Gguf) -> str fails { CliFault } {
+    let c = try { ds_config_from_gguf(g)? } catch { DsError.Msg { msg } => fail CliFault.Failed { msg: "deepseek41: ${msg}" } }
+    let grams: u64 = if c.engram is .Some(e) { e.layers.len() } else { 0 }
+    let s: str = "architecture  deepseek41\nlayers        ${c.n_layer} (a window of ${c.window} tokens, ${grams} with n-gram embeddings)\n"
+    s.push("embedding     ${c.n_embd}, ${c.hc_n} residual streams\n")
+    s.push("heads         ${c.n_head} query, ${c.head_dim} wide\n")
+    s.push("experts       ${c.n_expert}, ${c.n_used} per token\n")
+    s.push("vocabulary    ${c.n_vocab}\n")
+    s.push(cli_info_tensors(g))
+    s.push(cli_info_runs(g))
+    s
+}
+
+// Whether a family with its own runtime loads this file.
+priv fn cli_info_runs(g: Gguf) -> str {
+    let why: str = try { let _ = any_load(g, false)?; "" } catch { RuntimeError.Msg { msg } => msg }
+    if why == "" { "runs here     yes, on the CPU, text only\n" } else { "runs here     no: ${why}\n" }
+}
+
 // The facts of a file, its tensor types, and whether this runtime runs it.
 pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
+    if any_arch(g) == GEMMA4_ARCH { return cli_info_gemma4(g)? }
+    if any_arch(g) == "deepseek41" { return cli_info_deepseek(g)? }
     if rt_foreign_arch(g) is .Some(why) { fail .Failed { msg: why } }
     let c = try { model_config_from_gguf(g)? } catch {
         ConfigError.Unsupported { msg } | ConfigError.Missing { msg } => fail CliFault.Failed { msg: msg },
@@ -179,18 +234,7 @@ pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
     s.push("heads         ${c.n_head} query, ${c.n_head_kv} key/value, ${c.head_dim} wide\n")
     if c.n_expert > 0 { s.push("experts       ${c.n_expert}, ${c.n_expert_used} per token\n") }
     s.push("vocabulary    ${c.n_vocab}\n")
-    s.push("file bytes    ${gguf_mapped_len(g)}\n")
-    s.push("tensors       ${g.tensors.len()}\n")
-    let names: Vec<str> = Vec.new()
-    let counts: Map<str, u64> = Map.new()
-    for k in g.tensors.keys_view() {
-        let t = g.tensors.lookup(k) ?? continue
-        let ty = try { ggml_name(ggml_from_u32(t.ty.to_u64())?) } catch { QuantError.Msg { .. } => "type${t.ty}" }
-        if !counts.contains(ty) { names.push(ty.clone()) }
-        counts.insert(ty.clone(), (counts.lookup(ty) ?? 0) + 1)
-    }
-    names.sort()
-    for n in names { s.push("  ${n}  ${counts.lookup(n) ?? 0}\n") }
+    s.push(cli_info_tensors(g))
     if rt_refusal(c) is .Some(why) { s.push("runs here     no: ${why}\n") } else { s.push("runs here     yes, on the CPU\n") }
     s
 }
@@ -242,13 +286,13 @@ priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     let cont: Vec<u64> = [id.to_u64() for id in input.continuation]
     for id in prompt { cli_check_id(m, id)? }
     for id in cont { cli_check_id(m, id)? }
-    let st = rt_state_new(m.cfg, kv)
-    let logits = rt_prefill(m, mut st, prompt)
+    let st = any_state(m, kv)
+    let logits = any_feed(m, mut st, prompt)
     let bytes: Vec<u8> = Vec.new()
     let am: Vec<u64> = Vec.new()
     let tops: str = "["
     for i in 0..cont.len() {
-        if i > 0 { logits = rt_step(m, mut st, cont[i - 1]) }
+        if i > 0 { logits = any_feed(m, mut st, [cont[i - 1]]) }
         if full.is_some() { bytes.push_bytes(score_write_logits_f32_le(logits)) }
         let (_, best, top) = try { score_record(score_sink_none(), logits)? } catch { ScoreError.Msg { msg } => fail CliFault.Failed { msg: msg } }
         am.push(best)
@@ -265,13 +309,24 @@ priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     std.sys.Stdio.write_out("{\"argmax\":${u64_list(am)},\"top5\":${tops}}\n")?
 }
 
-priv fn cli_check_id(m: RtModel, id: u64) fails { CliFault } {
-    if id >= rt_vocab(m) { fail .Failed { msg: "token id ${id} out of range (vocabulary has ${rt_vocab(m)} tokens)" } }
+priv fn cli_check_id(m: AnyModel, id: u64) fails { CliFault } {
+    if id >= any_vocab(m) { fail .Failed { msg: "token id ${id} out of range (vocabulary has ${any_vocab(m)} tokens)" } }
 }
 
 // One user turn in the model's own chat format. Templates the ported table
 // does not know are refused: a guess would change the reply silently.
 pub fn cli_chat_prompt(g: Gguf, user: str, think: bool) -> str fails { CliFault } {
+    if any_arch(g) == GEMMA4_ARCH {
+        // The oracle ends every prompt without thinking with an empty thought.
+        // The E models were not trained on that and think aloud after it;
+        // their template leaves it out, and so does this.
+        let p = gemma4_chat_prompt([("user", user.clone())], think)
+        let empty = "<|channel>thought\n<channel|>"
+        let own = rt_meta_str(g, "tokenizer.chat_template") ?? empty
+        if !think && p.ends_with(empty) && !own.contains(empty) && !own.contains("<|channel>thought\\n<channel|>") { return p[0..p.len() - empty.len()].clone() }
+        return p
+    }
+    if any_arch(g) == "deepseek41" { return chat_template_prompt(ChatTemplate.Ds, [chat_msg_new("user", user)], Vec.new(), think, false, true) }
     let src = rt_meta_str(g, "tokenizer.chat_template")
     if src is .None { fail .Failed { msg: "the file has no chat template; run without --chat" } }
     chat_template_prompt(chat_template_detect(src), [chat_msg_new("user", user)], Vec.new(), think, false, true)
@@ -310,11 +365,19 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     let t = cli_bpe(g)?
     let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"))? } else { text }
     let ids = cli_encode(t, prompt, false)?
+    let stop = t.tok.eos.clone()
+    if any_arch(g) == GEMMA4_ARCH {
+        // As the oracle does: <bos> in front, and the end of a turn ends the reply.
+        let with_bos: Vec<u64> = [2]
+        for i in ids { with_bos.push(i) }
+        ids = move with_bos
+        for i in cli_encode(t, "<turn|>", false)? { stop.push(i) }
+    }
     if ids.len() == 0 { fail .Failed { msg: "empty prompt" } }
     let m = cli_load(g, a.switches.contains("--fast-cpu"))?
-    let st = rt_state_new(m.cfg, kv)
+    let st = any_state(m, kv)
     let t0 = std.perf.now_ns()
-    let logits = rt_prefill(m, mut st, ids)
+    let logits = any_feed(m, mut st, ids)
     let t1 = std.perf.now_ns()
     let held: Vec<u8> = Vec.new()
     let made: u64 = 0
@@ -325,12 +388,12 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         }
         sampler = next_sampler
         made = made + 1
-        if t.tok.eos.contains(id) { break }
+        if stop.contains(id) { break }
         held.push_bytes(tokenizer_bytes_of(t.tok, id))
         let whole = utf8_whole(held)
         std.sys.Stdio.write_out(held.view_of()[0..whole])?
         held = held.slice(whole, held.len())
-        if made < n { logits = rt_step(m, mut st, id) }
+        if made < n { logits = any_feed(m, mut st, [id]) }
     }
     if held.len() > 0 { std.sys.Stdio.write_out(std.text.from_utf8_lossy(held))? }
     std.sys.Stdio.write_out("\n")?

@@ -228,7 +228,10 @@ pub fn ds_config_from_gguf(g: Gguf) -> DsConfig fails { DsError } {
         if g.meta.lookup(tm_key) is .Some(v) {
             if v.as_arr() is .Some(a) {
                 for x in a {
-                    if x.as_u64() is .Some(n) { token_map.push(n.to_i32()) } else { fail .Msg { msg: "token_map" } }
+                    // -1 for a token that is not in the table's vocabulary.
+                    if x.as_u64() is .Some(n) { token_map.push(n.to_i32()) }
+                    else if x is .I32(n) { token_map.push(n) }
+                    else { fail .Msg { msg: "token_map" } }
                 }
             } else { fail .Msg { msg: "engram.token_map" } }
         } else { fail .Msg { msg: tm_key } }

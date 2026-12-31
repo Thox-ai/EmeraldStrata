@@ -7,7 +7,7 @@
 
 [![License: RustingStrata 1.0](https://img.shields.io/badge/license-RustingStrata%201.0-05A451)](LICENSE.md)
 [![Last commit](https://img.shields.io/github/last-commit/Thox-ai/EmeraldStrata/main?color=05A451)](https://github.com/Thox-ai/EmeraldStrata/commits/main)
-[![Release: 0.1.5, CPU preview](https://img.shields.io/badge/release-0.1.5%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.5)
+[![Release: 0.1.6, CPU preview](https://img.shields.io/badge/release-0.1.6%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.6)
 [![THOX.ai](https://img.shields.io/badge/THOX.ai-05A451)](https://thox.ai)
 [![Tests: 722 passing](https://img.shields.io/badge/tests-722%20passing-05A451)](docs/VALIDATION.md)
 [![Parity: bit-identical on CPU](https://img.shields.io/badge/CPU%20parity-bit--identical-05A451)](docs/VALIDATION.md)
@@ -36,8 +36,8 @@ On Linux x86-64, or an Apple silicon Mac with `p=macos-arm64`:
 
 ```sh
 p=linux-x86_64
-curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.5/emeraldstrata-0.1.5-$p.tar.gz
-tar xzf emeraldstrata-0.1.5-$p.tar.gz && cd emeraldstrata-0.1.5-$p
+curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.6/emeraldstrata-0.1.6-$p.tar.gz
+tar xzf emeraldstrata-0.1.6-$p.tar.gz && cd emeraldstrata-0.1.6-$p
 curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
 ./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Name the planets in order from the Sun."
 ```
@@ -67,10 +67,10 @@ tools/gate.sh build
 
 | Part | State |
 |---|---|
-| Qwen4, Qwen3.5 to Qwen3.8 (dense and MoE), Qwen3, Qwen3-MoE, Qwen3-Next, MiniCPM5-MoE, Flint | **Run on the CPU**, bit-identical to Rust |
+| Gemma 4, DeepSeek V4.1, Qwen4, Qwen3.5 to Qwen3.8 (dense and MoE), Qwen3, Qwen3-MoE, Qwen3-Next, MiniCPM5-MoE, Flint | **Run on the CPU**, text only, bit-identical to Rust |
 | Tokenizers | Every one the Rust engine reads, for `tokenize`. Six kinds were compared on real vocabularies |
 | Quantized formats | All 38 decode. The parity runs cover 23 |
-| DeepSeek, Gemma 4, GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
+| GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
 | CUDA, Vulkan and HIP | Policy and tables are ported. No GPU code runs |
 | HTTP server, chat page, vision, tools | Request handling is ported and tested in parts. They do not run |
 | Speed | With `--fast-cpu`, five small models wrote 15 to 18 tokens a second on two cores, and read a prompt at 59 to 93. On an M4 Pro Mac, one of them wrote 57.6. The default, accurate mode wrote 3 to 5 |
@@ -99,7 +99,7 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 | `emerald/src/runtime_*.emerald` | The CPU engine: model, tokenizer, exact math, tests |
 | `emerald/src/` (other files) | The ported modules, each naming the Rust file it comes from |
 | `emerald/src/spv_data_*.emerald` | Generated shader tables, 52 MB of the tree |
-| `tools/` | `gate.sh` checks, tests and builds; `parity.py` compares engines; `gguf_header.py` cuts a model file down to its tokenizer; `package.sh` makes a release archive |
+| `tools/` | `gate.sh` checks, tests and builds; `parity.py` compares engines; `gguf_header.py` cuts a model file down to its tokenizer; `reference/` gives the Rust engine's logits for Gemma 4 and DeepSeek; `package.sh` makes a release archive |
 | `hub/` | A page for Hugging Face that checks whether a model runs, and converts one |
 | `docs/` | Guides, and the upstream Rust documentation for reference |
 
@@ -116,7 +116,7 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 
 ## Releases
 
-[0.1.5](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.5), 31 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
+[0.1.6](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.6), 31 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
 
 ## Agent handoff
 

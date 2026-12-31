@@ -3,17 +3,19 @@
 // runtime_cpu.emerald in github.com/Thox-ai/EmeraldStrata.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
 
-export const VERSION = '0.1.5';
+export const VERSION = '0.1.6';
 
 // general.architecture values that run on the CPU.
 export const RUNS = {
   qwen4exp: 'Qwen4', qwen35: 'Qwen3.5 to 3.8', qwen35moe: 'Qwen3.5 to 3.8 MoE', qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen3next: 'Qwen3-Next',
-  minicpm5_moe: 'MiniCPM5 MoE', flint: 'Recursive Flint',
+  minicpm5_moe: 'MiniCPM5 MoE', flint: 'Recursive Flint', gemma4: 'Gemma 4', deepseek41: 'DeepSeek V4.1',
 };
+// Of those, the ones that need an integer kernel for every large matrix.
+const OWN = new Set(['gemma4', 'deepseek41']);
 // Families the Rust original runs and this engine does not yet.
 export const PLANNED = {
-  mellum: 'Mellum 2.1', sensenova_loop: 'SenseNova-Loop', gemma4: 'Gemma 4', 'glm5-next': 'GLM-5.3-Flash',
-  deepseek41: 'DeepSeek V4.1', hy_v4_flash: 'Hy4', kolibri1: 'Kolibri', gigachat4: 'GigaChat 4', inkling2: 'Inkling 2', inkling2_loop: 'Inkling 2',
+  mellum: 'Mellum 2.1', sensenova_loop: 'SenseNova-Loop', 'glm5-next': 'GLM-5.3-Flash',
+  hy_v4_flash: 'Hy4', kolibri1: 'Kolibri', gigachat4: 'GigaChat 4', inkling2: 'Inkling 2', inkling2_loop: 'Inkling 2',
   raon1: 'Raon', nemochonk: 'NemoChonk', 'muse-glimmer': 'Muse Glimmer', nemotron_h_moe: 'Nemotron Cascade', kazet: 'SparkV1', spark11: 'SparkV1.1',
 };
 // Transformers classes that llama.cpp converts to an architecture above.
@@ -24,6 +26,8 @@ export const CONVERTS = {
   Qwen3ForCausalLM: 'qwen3', Qwen3MoeForCausalLM: 'qwen3moe', Qwen3NextForCausalLM: 'qwen3next',
   Qwen3_5ForConditionalGeneration: 'qwen35', Qwen3_5ForCausalLM: 'qwen35',
   Qwen3_5MoeForConditionalGeneration: 'qwen35moe', Qwen3_5MoeForCausalLM: 'qwen35moe',
+  Gemma4ForConditionalGeneration: 'gemma4', Gemma4ForCausalLM: 'gemma4', Gemma4UnifiedForConditionalGeneration: 'gemma4',
+  DeepseekV41ForCausalLM: 'deepseek41',
 };
 
 // Every text family that llama.cpp b13849 converts: conversion/__init__.py, without its audio, OCR and draft models.
@@ -79,6 +83,7 @@ export function judge(h) {
   if (tok !== 'gpt2' && tok !== 'gemma4') reasons.push(`Its tokenizer kind "${tok ?? 'none'}" is not supported.`);
   else if (tok === 'gpt2' && !PRE.has(pre)) reasons.push(`Its text splitter "${pre ?? 'none'}" is not supported.`);
   const slow = Object.keys(types).filter((t) => NO_FAST.has(t));
+  if (OWN.has(arch) && slow.length) reasons.push(`${a.name} files with ${slow.join(', ')} weights do not run yet. Choose another version of the model.`);
   return { ok: reasons.length === 0, fast: slow.length === 0, slow, types, reasons, name: a.name, arch };
 }
 

@@ -72,7 +72,7 @@ pub fn ds_rope_new(base: f32, freq_scale: f32, ext: f32, n_dims: u64, n_ctx_orig
 // (cos, sin) for pair index i (dim 2i,2i+1) at position pos. Net
 // mscale is 1 (attn factor cancels).
 pub fn ds_rope_cs(r: DsRope, pos: f32, i: u64) -> (f32, f32) {
-    let extrap = pos * std.f32.pow(r.base, -2.0 * i.to_f32() / r.n_dims.to_f32())
+    let extrap = pos * powf32(r.base, -2.0 * i.to_f32() / r.n_dims.to_f32())
     let interp = r.freq_scale * extrap
     let theta = if r.ext != 0.0 {
         let y = (i.to_f32() - r.corr[0]) / std.f32.max(r.corr[1] - r.corr[0], 0.001)
@@ -81,7 +81,7 @@ pub fn ds_rope_cs(r: DsRope, pos: f32, i: u64) -> (f32, f32) {
     } else {
         interp
     }
-    (std.f32.cos(theta), std.f32.sin(theta))
+    (cosf32(theta), sinf32(theta))
 }
 
 // A prompt uses the same angles for every head, both before and
@@ -133,14 +133,15 @@ pub struct DsHc {
 }
 
 priv fn ds_sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + std.f32.exp(-x))
+    1.0 / (1.0 + expf32(-x))
 }
 
 priv fn ds_hc_norm_cols(m: [f32; 16], hc_eps: f32) -> [f32; 16] {
     let out = m
     for d in 0..4 {
-        let t = hc_eps
+        let t = 0.0f32
         for s in 0..4 { t = t + m[d + 4 * s] }
+        t = t + hc_eps
         for s in 0..4 { out[d + 4 * s] = m[d + 4 * s] / t }
     }
     out
@@ -149,8 +150,9 @@ priv fn ds_hc_norm_cols(m: [f32; 16], hc_eps: f32) -> [f32; 16] {
 priv fn ds_hc_norm_rows(m: [f32; 16], hc_eps: f32) -> [f32; 16] {
     let out = m
     for s in 0..4 {
-        let t = hc_eps
+        let t = 0.0f32
         for d in 0..4 { t = t + m[d + 4 * s] }
+        t = t + hc_eps
         for d in 0..4 { out[d + 4 * s] = m[d + 4 * s] / t }
     }
     out
@@ -172,7 +174,7 @@ pub fn ds_hc_coeffs(mixes: [f32], scale: [f32], base: [f32], hc_eps: f32, iters:
         for d in 0..4 { mx = std.f32.max(mx, m[d + 4 * s]) }
         let sum = 0.0f32
         for d in 0..4 {
-            m[d + 4 * s] = std.f32.exp(m[d + 4 * s] - mx)
+            m[d + 4 * s] = expf32(m[d + 4 * s] - mx)
             sum = sum + m[d + 4 * s]
         }
         for d in 0..4 { m[d + 4 * s] = m[d + 4 * s] / sum + hc_eps }
@@ -217,7 +219,7 @@ pub fn ds_hc_post(f: [f32], residual: [f32], hc: DsHc) -> Vec<f32> {
 pub fn ds_route(logits: [f32], bias: [f32], n_used: u64, norm: bool, scale: f32) -> Vec<(u64, f32)> {
     let probs: Vec<f32> = Vec.new()
     for l in logits {
-        let sp = if l > 20.0 { l } else { std.f32.ln(1.0 + std.f32.exp(l)) }
+        let sp = if l > 20.0 { l } else { log1pf32(expf32(l)) }
         probs.push(std.f32.sqrt(sp))
     }
     let idx: Vec<u64> = Vec.new()
@@ -240,7 +242,7 @@ pub fn ds_route(logits: [f32], bias: [f32], n_used: u64, norm: bool, scale: f32)
 // ggml swiglu_clamp.
 pub fn ds_swiglu_clamp(gate: f32, up: f32, limit: f32) -> f32 {
     let g = std.f32.min(gate, limit)
-    g / (1.0 + std.f32.exp(-g)) * std.f32.clamp(up, -limit, limit)
+    g / (1.0 + expf32(-g)) * std.f32.clamp(up, -limit, limit)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,281 @@
+// EmeraldStrata — emerald/src/runtime_own.emerald
+//
+// What the model families with a forward pass of their own share: their
+// matrices and products, and one type for "a loaded model of any family"
+// that the command uses.
+//
+// Emerald port of the host half of upstream RustingStrata src/deepseek/mat.rs
+// (v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port: Copyright (c) 2026 THOX.ai LLC, distributed under the same
+// RustingStrata License 1.0 (see NOTICE.md).
+//
+// These families choose their products per matrix, not with --fast-cpu. A
+// routed-expert matrix, or one with 512 rows or more, multiplies as integers
+// (cpu_fast) when its type can. The others decode each row, and round the
+// input first the way llama.cpp's quantized products do.
+
+namespace emeraldstrata
+
+// `m` carries no scale: the oracle multiplies each product by it, once.
+pub struct OwnMat {
+    pub m: RtMat,
+    pub scale: f32,
+    pub expert: bool,
+}
+
+pub fn own_none() -> OwnMat { OwnMat { m: rt_none(), scale: 1.0, expert: false } }
+
+pub fn own_present(t: OwnMat) -> bool { rt_present(t.m) }
+
+pub fn own_has(g: Gguf, name: str) -> bool { g.tensors.contains(name) }
+
+// The matrix `name`: `cols` wide, with `rows` rows over all its experts.
+pub fn own_mat(g: Gguf, name: str, cols: u64, rows: u64) -> OwnMat fails { RuntimeError } { own_mat_groups(g, name, cols, rows, 1)? }
+
+// own_mat for a matrix whose rows are used in `groups` equal parts, each with
+// an input of its own.
+pub fn own_mat_groups(g: Gguf, name: str, cols: u64, rows: u64, groups: u64) -> OwnMat fails { RuntimeError } {
+    let t = g.tensors.lookup(name) ?? fail RuntimeError.Msg { msg: "missing tensor ${name}" }
+    let ty = try { ggml_from_u32(t.ty.to_u64())? } catch { QuantError.Msg { msg } => fail RuntimeError.Msg { msg: "tensor ${name}: ${msg}" } }
+    if t.dims.len() == 0 { fail .Msg { msg: "tensor ${name}: empty shape" } }
+    let n: u64 = 1
+    for d in t.dims[1..t.dims.len()] { n = n * d }
+    if t.dims[0] != cols || n != rows { fail .Msg { msg: "tensor ${name} is ${t.dims[0]} x ${n}, expected ${cols} x ${rows}" } }
+    let expert = name.contains("_exps")
+    let ints = (expert || rows / groups >= 512) && cols % ggml_block_elems(ty) == 0
+    if ints && rt_fast_missing(ty) { fail .Msg { msg: "tensor ${name}: there is no ${ggml_name(ty)} kernel yet" } }
+    let m = RtMat { ty: ty, cols: cols, rows: rows, scale: 1.0, file: t.file, at: gguf_part(g, t.file).1 + t.offset, own: Vec.new(), fast: ints && fast_has(ty), short: true }
+    OwnMat { m: m, scale: own_scale(g, name), expert: expert }
+}
+
+// The F32 scalar beside a weight (`<stem>.scale`), else 1. More than one
+// value there is not this matrix's scale; the family reads it itself.
+priv fn own_scale(g: Gguf, name: str) -> f32 {
+    if !name.ends_with(".weight") { return 1.0 }
+    let st = g.tensors.lookup("${name[0..name.len() - 7]}.scale") ?? return 1.0
+    let n: u64 = 1
+    for d in st.dims { n = n * d }
+    if st.ty != 0 || n != 1 { return 1.0 }
+    let (data, base) = gguf_part(g, st.file)
+    quant_f32_at(data, base + st.offset)
+}
+
+// A small tensor of `len` values, decoded.
+pub fn own_vec(g: Gguf, w: RtFiles, name: str, len: u64) -> Vec<f32> fails { RuntimeError } {
+    let t = g.tensors.lookup(name) ?? fail RuntimeError.Msg { msg: "missing tensor ${name}" }
+    let n: u64 = 1
+    for d in t.dims { n = n * d }
+    if n != len { fail .Msg { msg: "tensor ${name} has ${n} values, expected ${len}" } }
+    let cols = if t.dims.len() > 0 { t.dims[0] } else { 1 }
+    let m = own_mat(g, name, cols, len / cols)?
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for r in 0..m.m.rows { for v in own_row(w, m, r) { out.push(v) } }
+    out
+}
+
+pub fn own_row(w: RtFiles, t: OwnMat, r: u64) -> Vec<f32> {
+    let y = rt_row(w, t.m, r)
+    if t.scale != 1.0 { for i in 0..y.len() { y[i] = y[i] * t.scale } }
+    y
+}
+
+// Rows [from, from + n) of `t` times each of the `nt` vectors in `x`, which
+// lie end to end; so do the results.
+pub fn own_mm_rows(w: RtFiles, t: OwnMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = if nt == 1 { rt_mm_rows(w, t.m, from, n, own_input(t, x), 1) } else {
+        own_turn(rt_mm_rows(w, t.m, from, n, rt_batch(own_input(t, x), nt), nt), nt)
+    }
+    if t.scale != 1.0 { for i in 0..y.len() { y[i] = y[i] * t.scale } }
+    y
+}
+
+// own_mm_rows of one vector without tasks of its own, for work that is
+// already in one.
+pub fn own_mv_here(w: RtFiles, t: OwnMat, from: u64, n: u64, x: [f32]) -> Vec<f32> {
+    let y = rt_mv_here(w, t.m, from, n, own_input(t, x))
+    if t.scale != 1.0 { for i in 0..y.len() { y[i] = y[i] * t.scale } }
+    y
+}
+
+pub fn own_mm(w: RtFiles, t: OwnMat, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    own_mm_rows(w, t, 0, t.m.rows, x, nt)
+}
+
+// The vectors a product without integers multiplies: rounded to 8 bits and
+// back for the types that llama.cpp gives rounded inputs. The rounding takes
+// blocks of 32 or 256, which must not cross from one vector to the next.
+priv fn own_input(t: OwnMat, x: [f32]) -> Vec<f32> {
+    if t.m.fast { return [v for v in x] }
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() / t.m.cols {
+        for v in ds_q8_roundtrip(t.m.ty, t.expert, x[i * t.m.cols..(i + 1) * t.m.cols]) { out.push(v) }
+    }
+    out
+}
+
+// The inverse of rt_batch: from values side by side to vectors end to end.
+priv fn own_turn(b: [f32], nt: u64) -> Vec<f32> {
+    let d = b.len() / nt
+    let v: Vec<f32> = Vec.filled(b.len(), 0.0)
+    for i in 0..d { for t in 0..nt { v[t * d + i] = b[i * nt + t] } }
+    v
+}
+
+// The weighted RMSNorm of each vector in `x`.
+pub fn own_norms(x: [f32], weight: [f32], eps: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = weight.len()
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), n, |t: u64, mut o: [f32]| -> () {
+        let v = ds_rms_norm_w(x[t * n..t * n + n], weight, eps)
+        for i in 0..n { o[i] = v[i] }
+    })
+    out
+}
+
+pub fn own_add(mut x: Vec<f32>, y: [f32]) { for i in 0..x.len() { x[i] = x[i] + y[i] } }
+
+// The tokens that chose expert `e`, each with its place in that token's list.
+pub fn own_choosers(routes: Vec<Vec<(u64, f32)>>, e: u64) -> Vec<(u64, u64)> {
+    let who: Vec<(u64, u64)> = Vec.new()
+    for t in 0..routes.len() { for j in 0..routes[t].len() { if routes[t][j].0 == e { who.push((t, j)) } } }
+    who
+}
+
+// The vectors of those tokens, end to end.
+pub fn own_gather(x: [f32], n: u64, who: Vec<(u64, u64)>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(who.len() * n)
+    for k in who { for v in x[k.0 * n..k.0 * n + n] { out.push(v) } }
+    out
+}
+
+// Room for each token's experts' outputs.
+pub fn own_parts(routes: Vec<Vec<(u64, f32)>>) -> Vec<Vec<Vec<f32>>> {
+    let parts: Vec<Vec<Vec<f32>>> = Vec.new()
+    for r in routes {
+        let p: Vec<Vec<f32>> = Vec.new()
+        for _ in 0..r.len() { p.push(Vec.new()) }
+        parts.push(move p)
+    }
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// Attention rows.
+// ---------------------------------------------------------------------------
+
+// The rows that attention reads, `width` values each, from position `from`.
+// `g` holds them in groups of eight, as in kvbuf_group_write: value i of the
+// eight rows side by side, so that eight dot products run at once, each in
+// the order of i.
+pub struct OwnRows {
+    pub width: u64,
+    pub from: u64,
+    pub n: u64,
+    pub r: Vec<f32>,
+    pub g: Vec<f32>,
+}
+
+pub fn own_rows(width: u64) -> OwnRows { OwnRows { width: width, from: 0, n: 0, r: Vec.new(), g: Vec.new() } }
+
+pub fn own_rows_push(mut c: OwnRows, row: [f32]) {
+    let at = c.n / 8 * 8 * c.width
+    if c.n % 8 == 0 { for _ in 0..8 * c.width { c.g.push(0.0) } }
+    for i in 0..c.width {
+        c.g[at + 8 * i + c.n % 8] = row[i]
+        c.r.push(row[i])
+    }
+    c.n = c.n + 1
+}
+
+// Forget the rows that no later token of a sliding window sees, in groups of
+// eight, once they outnumber the ones to keep.
+pub fn own_rows_trim(mut c: OwnRows, keep: u64) {
+    if c.n < 2 * keep + 64 { return }
+    let drop = (c.n - keep) / 8 * 8
+    c.r = c.r.slice(drop * c.width, c.r.len())
+    c.g = c.g.slice(drop * c.width, c.g.len())
+    c.from = c.from + drop
+    c.n = c.n - drop
+}
+
+// The rows of positions [lo, hi) dot `q`, each sum in index order.
+pub fn own_rows_dots(c: OwnRows, q: [f32], lo: u64, hi: u64) -> Vec<f32> {
+    let (a, b) = (lo - c.from, hi - c.from)
+    let first = a / 8
+    let all: Vec<f32> = Vec.filled(((b + 7) / 8 - first) * 8, 0.0)
+    for j in 0..all.len() / 8 {
+        let d = c.g[(first + j) * 8 * c.width..(first + j + 1) * 8 * c.width]
+        let acc = std.simd.f32x8.splat(0.0)
+        for i in 0..q.len() { acc = acc + std.simd.f32x8.splat(q[i]) * std.simd.f32x8.load_slice(d, 8 * i) }
+        std.simd.f32x8.store_slice(acc, mut all, 8 * j)
+    }
+    all.slice(a - first * 8, b - first * 8)
+}
+
+// o = o + a * (the row of position `p`).
+@inline(always)
+pub fn own_rows_axpy(c: OwnRows, p: u64, a: f32, mut o: [f32]) {
+    let at = (p - c.from) * c.width
+    let v = c.r[at..at + c.width]
+    for j in 0..o.len() { o[j] = o[j] + a * v[j] }
+}
+
+// ---------------------------------------------------------------------------
+// A loaded model of any family.
+// ---------------------------------------------------------------------------
+
+pub enum AnyModel {
+    Main { m: RtModel },
+    Gemma4 { m: G4Model },
+    DeepSeek { m: DsModel },
+}
+
+// The state of a run. Only the member for the model's family is used.
+pub struct AnyState {
+    pub main: RtState,
+    pub gemma4: G4State,
+    pub deepseek: DsState,
+}
+
+pub fn any_arch(g: Gguf) -> str { rt_meta_str(g, "general.architecture") ?? "" }
+
+// `fast` is --fast-cpu, which the families of their own have no use for.
+pub fn any_load(g: Gguf, fast: bool) -> AnyModel fails { RuntimeError } {
+    match any_arch(g) {
+        "gemma4" => AnyModel.Gemma4 { m: g4_load(g)? },
+        "deepseek41" => AnyModel.DeepSeek { m: dsm_load(g)? },
+        _ => AnyModel.Main { m: rt_load(g, fast)? },
+    }
+}
+
+pub fn any_vocab(m: AnyModel) -> u64 {
+    match m {
+        .Main { m } => rt_vocab(m),
+        .Gemma4 { m } => m.cfg.n_vocab,
+        .DeepSeek { m } => m.cfg.n_vocab,
+    }
+}
+
+pub fn any_state(m: AnyModel, precision: CpuKvPrecision) -> AnyState {
+    let st = AnyState {
+        main: RtState { caches: Vec.new(), pos: 0, ple_hist: Vec.new(), ple_prev: Vec.new() },
+        gemma4: G4State { caches: Vec.new(), pos: 0 },
+        deepseek: DsState { caches: Vec.new(), toks: Vec.new() },
+    }
+    match m {
+        .Main { m } => { st.main = rt_state_new(m.cfg, precision) },
+        .Gemma4 { m } => { st.gemma4 = g4_state(m) },
+        .DeepSeek { m } => { st.deepseek = dsm_state(m) },
+    }
+    st
+}
+
+// Feed `tokens` and return the logits after the last one.
+pub fn any_feed(m: AnyModel, mut st: AnyState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    match m {
+        .Main { m } => rt_prefill(m, mut st.main, tokens),
+        .Gemma4 { m } => g4_feed(m, mut st.gemma4, tokens),
+        .DeepSeek { m } => dsm_feed(m, mut st.deepseek, tokens),
+    }
+}

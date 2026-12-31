@@ -2,6 +2,18 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-31: release 0.1.6, Gemma 4 and DeepSeek V4.1 (Odette Lark)
+
+Tommy Xaypanya said go on more model families.
+
+- **These two first.** Gemma 4 has sizes for every computer, and DeepSeek V4.1 is the hardest of the twelve, so what it needed is there for the rest.
+- **Families with their own forward pass share one small file, `runtime_own`.** It has their matrix products, attention rows and one type for "a loaded model of any family". The first engine file did not change shape.
+- **`--fast-cpu` has no effect on them.** The original picks integer or plain products for each matrix, and gives no choice. A second path would have nothing to be compared with.
+- **One difference from the original, on purpose.** For a reply without thinking, it ends every Gemma 4 prompt with an empty thought. The E2B and E4B models then think aloud in the reply. Their own template leaves the empty thought out, and so does this engine.
+- **One oddity kept.** For a single token the original computes DeepSeek's activation in another order than for a batch, and the last bit differs. This engine does the same, because equal bits are the test.
+- **Old attention rows are dropped** once a layer's sliding window has passed them. The original keeps them all.
+- **The real DeepSeek was compared here, not on rented hardware.** A prompt uses a small part of the 234 GB, so only the parts that were read were downloaded.
+
 ## 2026-12-31: release 0.1.5, Qwen4 (Odette Lark)
 
 Tommy Xaypanya asked for Qwen4 and other new models, in the engine and on the conversion page.

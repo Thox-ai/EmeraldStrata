@@ -1,0 +1,16 @@
+# The Rust engine's own logits for a family that its `score` command does not
+# take (gemma4, deepseek41). tools/parity.py --reference uses this program.
+# Copyright (c) 2026 THOX.ai LLC. Distributed under the RustingStrata License 1.0.
+# Uses RustingStrata by Vasyl Trefilov.
+[package]
+name = "reference"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+# RustingStrata v1.9.1, from the `oracle` branch of this repository.
+rusting_strata = { git = "https://github.com/Thox-ai/EmeraldStrata", rev = "ac53d84a03a0b4cc72eac992d3504fdc473b35a0" }
+
+[workspace]

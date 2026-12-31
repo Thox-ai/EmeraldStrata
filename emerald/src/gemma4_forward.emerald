@@ -65,7 +65,7 @@
 namespace emeraldstrata
 
 pub fn g4f_gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + std.f32.tanh(0.7978846 * x * (1.0 + 0.044715 * x * x)))
+    0.5 * x * (1.0 + tanhf32(0.7978846 * x * (1.0 + 0.044715 * x * x)))
 }
 
 // (sin, cos) of each pair's angle at `pos`: theta =
@@ -74,10 +74,9 @@ pub fn g4f_gelu(x: f32) -> f32 {
 pub fn g4f_rope_table(pos: u64, n_rot: u64, base: f32, factors: Option<Vec<f32>>) -> Vec<(f32, f32)> {
     let out: Vec<(f32, f32)> = Vec.new()
     for i in 0..n_rot / 2 {
-        let theta = pos.to_f32() * std.f32.pow(base, -2.0 * i.to_f32() / n_rot.to_f32())
+        let theta = pos.to_f32() * powf32(base, -2.0 * i.to_f32() / n_rot.to_f32())
         let th = if factors is .Some(f) { theta / f[i] } else { theta }
-        let (s, c) = std.f32.sin_cos(th)
-        out.push((s, c))
+        out.push((sinf32(th), cosf32(th)))
     }
     out
 }
@@ -103,7 +102,7 @@ pub fn g4f_route(logits: [f32], k: u64) -> Vec<(u64, f32)> {
     for l in logits { if l > mx { mx = l } }
     let p: Vec<f32> = Vec.new()
     let s = 0.0f32
-    for l in logits { let e = std.f32.exp(l - mx); p.push(e); s = s + e }
+    for l in logits { let e = expf32(l - mx); p.push(e); s = s + e }
     for i in 0..p.len() { p[i] = p[i] / s }
     // Selection in the oracle's sort order: descending
     // probability, ties to the lower index.
@@ -169,7 +168,7 @@ pub fn g4f_attn_core(q: [f32], ck: [f32], cv: [f32], p0: u64, nt: u64, nh: u64, 
                 let mx = std.f32.NEG_INFINITY
                 for i in 0..np { if sc[r * np + i] > mx { mx = sc[r * np + i] } }
                 let sum = 0.0f32
-                for i in 0..np { sc[r * np + i] = std.f32.exp(sc[r * np + i] - mx); sum = sum + sc[r * np + i] }
+                for i in 0..np { sc[r * np + i] = expf32(sc[r * np + i] - mx); sum = sum + sc[r * np + i] }
                 for i in 0..np { sc[r * np + i] = sc[r * np + i] / sum }
                 let ooff = t * nh * hd + (kvh * rep + r) * hd
                 for i in 0..np {
@@ -193,7 +192,7 @@ pub fn g4f_ple_combine(proj: [f32], emb: [f32], norm_w: [f32], n_embd: u64, eps:
     let sc: Vec<f32> = Vec.new()
     for v in proj { sc.push(v * ps) }
     let nr = ds_rms_norm_w(sc.view_of(), norm_w, eps)
-    let c = 1.0 / std.f32.sqrt(2.0)
+    let c = std.f32.from_bits(0x3f3504f3)  // the oracle's FRAC_1_SQRT_2
     let out: Vec<f32> = Vec.new()
     for j in 0..npl { out.push((nr[j] + emb[j] * es) * c) }
     out
@@ -220,7 +219,7 @@ pub fn g4f_router_input(x: [f32], router_scale: [f32], eps: f32) -> Vec<f32> {
     let t = ds_rms_norm(x, eps)
     let s = 1.0 / std.f32.sqrt(x.len().to_f32())
     let out: Vec<f32> = Vec.new()
-    for j in 0..t.len() { out.push(t[j] * s * router_scale[j]) }
+    for j in 0..t.len() { out.push(t[j] * (s * router_scale[j])) }
     out
 }
 
@@ -228,7 +227,7 @@ pub fn g4f_router_input(x: [f32], router_scale: [f32], eps: f32) -> Vec<f32> {
 // only when cap > 0.
 pub fn g4f_softcap(mut logits: Vec<f32>, cap: f32) {
     if cap > 0.0 {
-        for i in 0..logits.len() { logits[i] = cap * std.f32.tanh(logits[i] / cap) }
+        for i in 0..logits.len() { logits[i] = cap * tanhf32(logits[i] / cap) }
     }
 }
 
@@ -313,8 +312,8 @@ test "gemma4 forward attn core window" {
     let ck: Vec<f32> = [100.0, 100.0, 1.0, 2.0]
     let cv: Vec<f32> = [10.0, 20.0, 30.0, 40.0]
     let o = g4f_attn_core(q.view_of(), ck.view_of(), cv.view_of(), 3, 1, 1, 1, 1, true, 2)
-    let e1 = std.f32.exp(1.0)
-    let e2 = std.f32.exp(2.0)
+    let e1 = expf32(1.0)
+    let e2 = expf32(2.0)
     let want = (e1 * 30.0 + e2 * 40.0) / (e1 + e2)
     assert std.f32.abs(o[0] - want) < 0.00001
     // Full attention reads all four.

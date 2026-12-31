@@ -6,7 +6,7 @@ What is left, in order. Each item is done when its check passes. Line counts are
 |---|---|---|
 | 5 | Rest of the fast CPU path: the 13 packed types `--fast-cpu` refuses (TQ, PTQ, NVFP4, MXFP4, Q1_0, PQ2_0, Q8_1, Q8_K), and prompts for Q8_0 and Qwen3.5, where the original is still faster | Same bits as the oracle's `--fast-cpu`; prompts as fast as the oracle's |
 | 6 | Rest of `model.rs`: Hadamard files, SenseNova-Loop, Mellum, LoRA, MTP, control vectors (`cvec.rs`, 919) | `parity.py --synthetic` gains a passing case for each |
-| 7 | The twelve families with their own forward pass, on the CPU, starting with DeepSeek | The oracle's own fixtures match for each |
+| 7 | The ten families left with their own forward pass, on the CPU: GLM, Hy4, Kolibri, GigaChat 4, Inkling 2, Raon, NemoChonk, Muse Glimmer, Cascade, Spark | `parity.py` passes with `--reference` for each |
 | 8 | Server and chat page over `pkg/http`: `serve.rs`, `mcp.rs`, `sandbox.rs`, `crew.rs` (145), `hf.rs` (115) | The oracle's HTTP contract tests pass |
 | 9 | Vision input | Same embeddings as the oracle |
 | 10 | One GPU backend end to end: Vulkan or CUDA through `extern`, then `gpu_model.rs` and its parts (18,077 lines not started) | Same logits as the oracle on a named card |
@@ -15,4 +15,6 @@ Done on 30 December 2026: items 1 to 3 (header corrections, one command surface,
 
 Done on 31 December 2026, from item 6: Qwen4 (hyper-connections, n-gram embeddings, sparse attention) and models in several files.
 
-Items 5 and 6 need no special hardware. Item 10 needs a machine with a supported GPU, and it is most of the untouched code.
+From item 7, the same day: Gemma 4 and DeepSeek V4.1.
+
+Items 5 to 7 need no special hardware. Item 10 needs a machine with a supported GPU, and it is most of the untouched code.

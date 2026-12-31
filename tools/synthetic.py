@@ -305,6 +305,182 @@ def write_packed(outdir):
         yield f"packed {qt.name}", str(path), VOCAB
 
 
+def small_writer(path, arch, vocab=VOCAB, seed=0):
+    """A writer with a small tokenizer, and functions that add a random matrix and a random norm."""
+    rng = np.random.default_rng(seed)
+    w = gguf.GGUFWriter(str(path), arch)
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("qwen2")
+    w.add_token_list([f"t{i}" for i in range(vocab)])
+    w.add_token_types([1] * vocab)
+    w.add_token_merges(["t 0"])
+
+    def add(name, *shape, qt=None, std=0.06, mean=0.0):
+        a = rng.normal(mean, std, shape).astype(np.float32)
+        if qt is None:
+            w.add_tensor(name, a)
+        else:
+            w.add_tensor(name, gguf.quants.quantize(a, qt), raw_dtype=qt)
+
+    return w, rng, add, lambda name, n: add(name, n, std=0.1, mean=1.0)
+
+
+def finish(w):
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def write_gemma4(path, *, quant=Q.Q8_0, shared=0, pl=0, experts=0, window=16, raw_values=False, seed=200):
+    """A small gemma4 model: dense, with per-layer embeddings and shared keys and values, or with experts."""
+    layers, e, heads, kv, vocab = 6, 96, 4, 2, 600
+    swa = [True, True, False, True, True, False]
+    ff = [128, 128, 128, 192, 192, 192] if pl else [544] * layers
+    w, rng, add, norm = small_writer(path, "gemma4", vocab, seed)
+    for k, v in (("block_count", layers), ("embedding_length", e), ("attention.head_count", heads), ("attention.sliding_window", window),
+                 ("attention.key_length", 64), ("attention.key_length_swa", 32), ("context_length", 4096), ("attention.shared_kv_layers", shared),
+                 ("embedding_length_per_layer_input", pl), ("expert_count", experts), ("expert_used_count", 3 if experts else 0),
+                 ("expert_feed_forward_length", 64 if experts else 0)):
+        w.add_uint32(f"gemma4.{k}", v)
+    w.add_array("gemma4.attention.sliding_window_pattern", swa)
+    w.add_array("gemma4.attention.head_count_kv", [kv] * layers)
+    w.add_array("gemma4.feed_forward_length", ff)
+    for k, v in (("attention.layer_norm_rms_epsilon", 1e-6), ("rope.freq_base", 1e6), ("rope.freq_base_swa", 1e4), ("final_logit_softcapping", 30.0)):
+        w.add_float32(f"gemma4.{k}", v)
+    add("token_embd.weight", vocab, e, qt=quant)
+    norm("output_norm.weight", e)
+    w.add_tensor("rope_freqs.weight", np.repeat(np.array([1.0, 8.0], np.float32), 16))
+    if pl:
+        add("per_layer_token_embd.weight", vocab, pl * layers, qt=quant)
+        add("per_layer_model_proj.weight", pl * layers, e, qt=quant)
+        norm("per_layer_proj_norm.weight", pl)
+    for il in range(layers):
+        p, hd = f"blk.{il}.", 32 if swa[il] else 64
+        for n in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+            norm(f"{p}{n}.weight", e)
+        add(p + "attn_q.weight", heads * hd, e, qt=quant)
+        norm(p + "attn_q_norm.weight", hd)
+        if il < layers - shared:
+            add(p + "attn_k.weight", kv * hd, e, qt=quant)
+            norm(p + "attn_k_norm.weight", hd)
+            if swa[il] or not raw_values:
+                add(p + "attn_v.weight", kv * hd, e, qt=quant)
+        add(p + "attn_output.weight", e, heads * hd, qt=quant)
+        add(p + "ffn_gate.weight", ff[il], e, qt=quant)
+        add(p + "ffn_up.weight", ff[il], e, qt=quant)
+        add(p + "ffn_down.weight", e, ff[il], qt=quant)
+        w.add_tensor(p + "layer_output_scale.weight", np.array([0.9 + 0.02 * il], np.float32))
+        if pl:
+            add(p + "inp_gate.weight", pl, e, qt=quant)
+            add(p + "proj.weight", e, pl, qt=quant)
+            norm(p + "post_norm.weight", e)
+        if experts:
+            for n in ("post_ffw_norm_1", "pre_ffw_norm_2", "post_ffw_norm_2"):
+                norm(f"{p}{n}.weight", e)
+            add(p + "ffn_gate_inp.weight", experts, e, std=0.5)
+            add(p + "ffn_gate_inp.scale", e, std=0.1, mean=1.0)
+            add(p + "ffn_gate_up_exps.weight", experts, 128, e, qt=quant)
+            add(p + "ffn_down_exps.weight", experts, e, 64, qt=quant)
+            add(p + "ffn_down_exps.scale", experts, std=0.1, mean=1.0)
+    finish(w)
+    return str(path)
+
+
+def write_deepseek41(path, *, quant=Q.Q8_0, engram=True, clamp=2.0, shared=1, wide=False, seed=300):
+    """A small deepseek41 model with window-only, one-to-one and two-to-one compressed layers."""
+    a, layers, e, heads, hd, ql, og, ol = "deepseek41", 7, 64, 8, 64, 32, 4, 520 if wide else 32
+    ff, experts, vocab = 96, 12, 600
+    ratios, kv_layers, idx_layers, grams = [0, 0, 2, 2, 2, 1, 1], [2, 5], [2, 4, 5], [1, 4]
+    w, rng, add, norm = small_writer(path, a, vocab, seed)
+    for k, v in (("block_count", layers), ("embedding_length", e), ("attention.head_count", heads), ("attention.key_length", hd),
+                 ("rope.dimension_count", 32), ("attention.q_lora_rank", ql), ("attention.output_group_count", og), ("attention.output_lora_rank", ol),
+                 ("attention.sliding_window", 16), ("hyper_connection.count", 4), ("hyper_connection.sinkhorn_iterations", 20),
+                 ("expert_count", experts), ("expert_used_count", 3), ("expert_feed_forward_length", ff), ("expert_shared_count", shared),
+                 ("expert_gating_func", 4), ("rope.scaling.original_context_length", 65536),
+                 ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 16), ("attention.indexer.top_k", 512)):
+        w.add_uint32(f"{a}.{k}", v)
+    for k, v in (("attention.layer_norm_rms_epsilon", 1e-6), ("hyper_connection.epsilon", 1e-6), ("expert_weights_scale", 1.5), ("rope.freq_base", 1e4),
+                 ("attention.compress_rope_freq_base", 16e4), ("rope.scaling.factor", 16.0), ("rope.scaling.yarn_beta_fast", 32.0), ("rope.scaling.yarn_beta_slow", 1.0)):
+        w.add_float32(f"{a}.{k}", v)
+    w.add_bool(f"{a}.expert_weights_norm", True)
+    w.add_array(f"{a}.attention.compress_ratios", ratios)
+    w.add_array(f"{a}.attention.kv_source_layers", kv_layers)
+    w.add_array(f"{a}.attention.indexer.source_layers", idx_layers)
+    w.add_array(f"{a}.swiglu_clamp_exp", [0.0, clamp] * layers)
+    w.add_array(f"{a}.swiglu_clamp_shexp", [clamp, 0.0] * layers)
+    if engram:
+        sizes = [31, 37, 41, 43, 47, 53, 59, 61]
+        w.add_array(f"{a}.ple.layers", grams)
+        for k, v in (("ple.ngram_size", 3), ("ple.heads_per_ngram", 2), ("embedding_length_per_layer_input", 32), ("engram.pad_token_id", 1)):
+            w.add_uint32(f"{a}.{k}", v)
+        w.add_key_value(f"{a}.ple.layer_multipliers", [0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9, 0x27D4EB2F165667C5, 0x85EBCA77C2B2AE63, 7],
+                        gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT64)
+        w.add_array(f"{a}.ple.head_vocab_sizes", sizes)
+        w.add_array(f"{a}.ple.head_offsets", [sum(sizes[:i]) for i in range(8)])
+        w.add_key_value(f"{a}.engram.token_map", [-1 if i % 17 == 3 else i for i in range(vocab)], gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT32)
+        add("per_layer_token_embd.weight", sum(sizes), 32, qt=quant, std=0.5)
+    add("token_embd.weight", vocab, e, qt=quant)
+    add("output.weight", vocab, e, qt=quant)
+    norm("output_norm.weight", e)
+    src = -1
+    for il in range(layers):
+        p = f"blk.{il}."
+        norm(p + "attn_norm.weight", e)
+        norm(p + "ffn_norm.weight", e)
+        add(p + "attn_sinks.weight", heads, std=1.0)
+        add(p + "attn_q_a.weight", ql, e, qt=quant)
+        norm(p + "attn_q_a_norm.weight", ql)
+        add(p + "attn_q_b.weight", heads * hd, ql, qt=quant, std=0.3)
+        add(p + "attn_kv.weight", hd, e, qt=quant)
+        norm(p + "attn_kv_a_norm.weight", hd)
+        add(p + "attn_output_a.weight", ol * og, heads * hd // og, qt=quant)
+        add(p + "attn_output_b.weight", e, og * ol, qt=quant)
+        for s in ("attn", "ffn"):
+            add(p + f"hc_{s}_fn.weight", 24, 4 * e, qt=quant)
+            add(p + f"hc_{s}_base.weight", 24, std=0.5)
+            add(p + f"hc_{s}_scale.weight", 3, std=0.1, mean=1.0)
+        if il in kv_layers:
+            add(p + "attn_compressor_kv.weight", hd, e, qt=quant)
+            norm(p + "attn_compressor_norm.weight", hd)
+            if ratios[il] == 2:
+                add(p + "attn_compressor_gate.weight", hd, e, qt=quant)
+            add(p + "indexer.attn_k.weight", 16, hd)
+            norm(p + "indexer.k_norm.weight", 16)
+        if il in idx_layers:
+            add(p + "indexer.attn_q_b.weight", 32, ql)
+            add(p + "indexer.proj.weight", 2, e)
+        if engram and il in grams:
+            add(p + "engram_kv.weight", 5 * e, 128, qt=quant)
+            add(p + "engram_gate.weight", 4, e)
+        add(p + "ffn_gate_inp.weight", experts, e, std=0.5)
+        add(p + "exp_probs_b.bias", experts, std=0.1)
+        for n, r, c in (("gate", ff, e), ("up", ff, e), ("down", e, ff)):
+            add(p + f"ffn_{n}_exps.weight", experts, r, c, qt=quant)
+            add(p + f"ffn_{n}_shexp.weight", *((r * shared, c) if n != "down" else (r, c * shared)), qt=quant)
+    finish(w)
+    return str(path)
+
+
+# Families with a forward pass of their own.
+OWN = {
+    "gemma4 (Q8_0, dense)": (write_gemma4, dict()),
+    "gemma4 (Q4_0, per-layer embeddings, shared keys and values)": (write_gemma4, dict(quant=Q.Q4_0, shared=3, pl=32)),
+    "gemma4 (Q8_0, experts, values from keys)": (write_gemma4, dict(experts=10, raw_values=True)),
+    "gemma4 (BF16, experts, per-layer embeddings)": (write_gemma4, dict(quant=Q.BF16, experts=10, pl=32, shared=3)),
+    "deepseek41 (Q8_0)": (write_deepseek41, dict()),
+    "deepseek41 (Q4_1, no n-grams, wide output groups)": (write_deepseek41, dict(quant=Q.Q4_1, engram=False, wide=True)),
+    "deepseek41 (BF16, two shared experts, no limits)": (write_deepseek41, dict(quant=Q.BF16, shared=2, clamp=0.0)),
+    "deepseek41 (Q5_1)": (write_deepseek41, dict(quant=Q.Q5_1)),
+}
+
+
+def write_own(outdir):
+    """Yields (name, path, vocabulary size) for the families that have a forward pass of their own."""
+    for i, (name, (make, kw)) in enumerate(OWN.items()):
+        yield name, make(pathlib.Path(outdir, f"own-{i}.gguf"), seed=200 + i, **kw), 600
+
+
 def write_all(outdir):
     """Yields (name, path, vocabulary size) for each model, written to `outdir`."""
     cases = {
@@ -332,5 +508,5 @@ def write_all(outdir):
 if __name__ == "__main__":
     out = pathlib.Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    for n, p, _ in write_all(out):
+    for n, p, _ in [*write_all(out), *write_own(out)]:
         print(p, n)

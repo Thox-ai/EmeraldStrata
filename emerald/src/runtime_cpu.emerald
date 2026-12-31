@@ -68,6 +68,8 @@ pub struct RtMat {
     pub at: u64,
     pub own: Vec<u8>,
     pub fast: bool,
+    // `fast` rows may end in part of a 256 block (runtime_own).
+    pub short: bool,
 }
 
 pub struct RtLayer {
@@ -187,7 +189,7 @@ pub struct RtState {
 // ---------------------------------------------------------------------------
 
 priv fn rt_none() -> RtMat {
-    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, file: 0, at: 0, own: Vec.new(), fast: false }
+    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, file: 0, at: 0, own: Vec.new(), fast: false, short: false }
 }
 
 priv fn rt_no_ple() -> RtPleLayer { RtPleLayer { key: rt_none(), value: rt_none(), norm_key: Vec.new(), norm_query: Vec.new(), norm_conv: Vec.new(), conv: Vec.new() } }
@@ -316,6 +318,7 @@ pub fn rt_refusal(c: ModelConfig) -> Option<str> {
 // here only as tested parts, not as a runnable model.
 pub fn rt_foreign_arch(g: Gguf) -> Option<str> {
     let a = rt_meta_str(g, "general.architecture") ?? return .Some("the file names no general.architecture")
+    // gemma4 has its own runtime (runtime_gemma4), which any_load picks.
     for own in OWN_ARCHS { if own == a { return .Some("the Emerald runtime does not run '${a}' models yet") } }
     .None
 }
@@ -361,14 +364,14 @@ priv fn quant_f32_at(b: [u8], o: u64) -> f32 {
 // The tensor `name`, or absent.
 priv fn rt_opt(w: Weights, name: str) -> RtMat fails { RuntimeError } {
     if w.built.lookup(name) is .Some(t) {
-        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, file: 0, at: 0, own: t.data, fast: false }
+        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, file: 0, at: 0, own: t.data, fast: false, short: false }
     }
     let t = rt_find(w, name) ?? return rt_none()
     let ty = try { ggml_from_u32(t.ty.to_u64())? } catch { QuantError.Msg { msg } => fail RuntimeError.Msg { msg: "tensor ${t.name}: ${msg}" } }
     if t.dims.len() == 0 || t.dims[0] == 0 { fail .Msg { msg: "tensor ${t.name}: empty shape" } }
     let rows: u64 = 1
     for d in t.dims[1..t.dims.len()] { rows = rows * d }
-    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, file: t.file, at: gguf_part(w.g, t.file).1 + t.offset, own: Vec.new(), fast: false }
+    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, file: t.file, at: gguf_part(w.g, t.file).1 + t.offset, own: Vec.new(), fast: false, short: false }
 }
 
 priv fn rt_need(w: Weights, name: str) -> RtMat fails { RuntimeError } {
@@ -783,7 +786,7 @@ priv fn rt_fast_rows(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32], nt: u64)
     y
 }
 
-priv fn rt_whole(t: RtMat) -> bool { fast_has(t.ty) && t.cols % 256 == 0 }
+priv fn rt_whole(t: RtMat) -> bool { fast_has(t.ty) && (t.short || t.cols % 256 == 0) }
 
 // One task of rt_fast_rows: the rows from `row` on that fill `ys`.
 priv fn rt_fast_task(w: RtFiles, t: RtMat, row: u64, xs: Vec<Vec<f32>>, qs: Vec<FastX>, nt: u64, mut ys: [f32]) {

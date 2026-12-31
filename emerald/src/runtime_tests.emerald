@@ -432,7 +432,7 @@ test "only names that say so have further files" {
 
 test "n-gram rows: wrapped hash, end of text and start hide what came before" {
     let e = RtPle {
-        table: RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, file: 0, at: 0, own: Vec.new(), fast: false },
+        table: RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, file: 0, at: 0, own: Vec.new(), fast: false, short: false },
         mult: [0x9E3779B97F4A7C15, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9], off: [0, 97, 300, 500], vocab: [97, 101, 103, 107], eos: 5, heads_per_ngram: 2,
     }
     let prev: Vec<i64> = [-1, -1]

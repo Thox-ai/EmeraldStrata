@@ -1,0 +1,436 @@
+// EmeraldStrata — emerald/src/runtime_deepseek.emerald
+//
+// DeepSeek V4.1 on the CPU: four residual streams joined by
+// hyper-connections, latent attention over a sliding window and over
+// compressed rows, routed experts, and hashed n-gram embeddings (Engram).
+// Text only.
+//
+// Emerald port of the host path of upstream RustingStrata
+// src/deepseek/forward.rs (v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port: Copyright (c) 2026 THOX.ai LLC, distributed under the same
+// RustingStrata License 1.0 (see NOTICE.md).
+//
+// The configuration is in deepseek_mod, the small formulas in deepseek_ops.
+// As in the oracle, every compressed row before a token is read: the learned
+// index that would pick among more than `idx_top_k` of them is not used. A
+// batch of vectors lies end to end, token after token.
+
+namespace emeraldstrata
+
+// The matrix, scale and base of one sublayer's hyper-connection.
+pub struct DsHyper { pub f: OwnMat, pub scale: Vec<f32>, pub base: Vec<f32> }
+
+pub struct DsLayer {
+    pub attn_norm: Vec<f32>,
+    pub sinks: Vec<f32>,
+    pub q_a: OwnMat,
+    pub q_a_norm: Vec<f32>,
+    pub q_b: OwnMat,
+    pub kv: OwnMat,
+    pub kv_norm: Vec<f32>,
+    pub out_a: OwnMat,
+    pub out_b: OwnMat,
+    // The rows that layers with compressed attention read; absent in layers
+    // that do not make them. `comp_gate` only where two rows become one.
+    pub comp_kv: OwnMat,
+    pub comp_gate: OwnMat,
+    pub comp_norm: Vec<f32>,
+    pub rope: DsRope,
+    pub hc_attn: DsHyper,
+    pub hc_ffn: DsHyper,
+    pub ffn_norm: Vec<f32>,
+    pub router: OwnMat,
+    pub bias: Vec<f32>,
+    pub gate_exps: OwnMat,
+    pub up_exps: OwnMat,
+    pub down_exps: OwnMat,
+    pub gate_sh: OwnMat,
+    pub up_sh: OwnMat,
+    pub down_sh: OwnMat,
+    // Absent in most layers.
+    pub engram_kv: OwnMat,
+    pub engram_gate: Vec<f32>,
+}
+
+pub struct DsModel {
+    pub cfg: DsConfig,
+    pub w: RtFiles,
+    pub layers: Vec<DsLayer>,
+    pub embd: OwnMat,
+    pub out_norm: Vec<f32>,
+    pub head: OwnMat,
+    pub engram: OwnMat,
+}
+
+// One layer's rows (keys and values are the same), its compressed rows, and
+// what waits to be compressed with the next token.
+pub struct DsCache {
+    pub raw: OwnRows,
+    pub comp: OwnRows,
+    pub wait_v: Vec<Vec<f32>>,
+    pub wait_s: Vec<Vec<f32>>,
+}
+
+pub struct DsState { pub caches: Vec<DsCache>, pub toks: Vec<u64> }
+
+priv fn dsm_msg(e: DsError) -> str { match e { .Msg { msg } => msg.clone() } }
+
+pub fn dsm_load(g: Gguf) -> DsModel fails { RuntimeError } {
+    let c = try { ds_config_from_gguf(g)? } catch { e => fail RuntimeError.Msg { msg: "deepseek41: ${dsm_msg(e)}" } }
+    try { ds_validate(c, g)? } catch { e => fail RuntimeError.Msg { msg: "deepseek41: ${dsm_msg(e)}" } }
+    if c.n_used == 0 || c.n_used > c.n_expert { fail .Msg { msg: "deepseek41: ${c.n_used} of ${c.n_expert} experts per token" } }
+    let w = rt_files(g)
+    let layers: Vec<DsLayer> = Vec.new()
+    for il in 0..c.n_layer { layers.push(dsm_load_layer(g, w, c, il)?) }
+    let n = c.n_embd
+    let engram = if c.engram is .Some(e) {
+        let t = g.tensors.lookup("per_layer_token_embd.weight") ?? fail RuntimeError.Msg { msg: "missing tensor per_layer_token_embd.weight" }
+        own_mat(g, "per_layer_token_embd.weight", e.head_dim, t.dims[1])?
+    } else { own_none() }
+    let embd = own_mat(g, "token_embd.weight", n, c.n_vocab)?
+    let out_norm = own_vec(g, w, "output_norm.weight", n)?
+    let head = own_mat(g, "output.weight", n, c.n_vocab)?
+    DsModel { cfg: c, w: w, layers: layers, embd: embd, out_norm: out_norm, head: head, engram: engram }
+}
+
+priv fn dsm_hyper(g: Gguf, w: RtFiles, p: str, n: u64) -> DsHyper fails { RuntimeError } {
+    DsHyper { f: own_mat(g, "${p}_fn.weight", 4 * n, 24)?, scale: own_vec(g, w, "${p}_scale.weight", 3)?, base: own_vec(g, w, "${p}_base.weight", 24)? }
+}
+
+// How many tokens become one compressed row; 0 for window-only layers.
+priv fn dsm_ratio(c: DsConfig, il: u64) -> u64 { match c.attn[il] { .Window => 0, .Csa => 2, .Hca => 1 } }
+
+priv fn dsm_load_layer(g: Gguf, w: RtFiles, c: DsConfig, il: u64) -> DsLayer fails { RuntimeError } {
+    let p = "blk.${il}."
+    let (n, nh, hd, ql) = (c.n_embd, c.n_head, c.head_dim, c.q_lora)
+    let (ff, ne, og) = (c.n_ff_exp, c.n_expert, c.o_groups)
+    let source = c.kv_src[il] == il.to_i32()
+    let window = dsm_ratio(c, il) == 0
+    let has_engram = ds_engram_index(c, il).is_some()
+    let none: Vec<f32> = Vec.new()
+    DsLayer {
+        attn_norm: own_vec(g, w, "${p}attn_norm.weight", n)?,
+        sinks: own_vec(g, w, "${p}attn_sinks.weight", nh)?,
+        q_a: own_mat(g, "${p}attn_q_a.weight", n, ql)?,
+        q_a_norm: own_vec(g, w, "${p}attn_q_a_norm.weight", ql)?,
+        q_b: own_mat(g, "${p}attn_q_b.weight", ql, nh * hd)?,
+        kv: own_mat(g, "${p}attn_kv.weight", n, hd)?,
+        kv_norm: own_vec(g, w, "${p}attn_kv_a_norm.weight", hd)?,
+        out_a: own_mat_groups(g, "${p}attn_output_a.weight", nh * hd / og, c.o_lora * og, og)?,
+        out_b: own_mat(g, "${p}attn_output_b.weight", og * c.o_lora, n)?,
+        comp_kv: if source { own_mat(g, "${p}attn_compressor_kv.weight", n, hd)? } else { own_none() },
+        comp_gate: if source && dsm_ratio(c, il) == 2 { own_mat(g, "${p}attn_compressor_gate.weight", n, hd)? } else { own_none() },
+        comp_norm: if source { own_vec(g, w, "${p}attn_compressor_norm.weight", hd)? } else { none.clone() },
+        rope: if window { ds_rope_new(c.rope_base, 1.0, 0.0, c.n_rot, 0, c.yarn_beta_fast, c.yarn_beta_slow) }
+            else { ds_rope_new(c.compress_rope_base, 1.0 / c.yarn_factor, 1.0, c.n_rot, c.yarn_orig_ctx.to_u32(), c.yarn_beta_fast, c.yarn_beta_slow) },
+        hc_attn: dsm_hyper(g, w, "${p}hc_attn", n)?,
+        hc_ffn: dsm_hyper(g, w, "${p}hc_ffn", n)?,
+        ffn_norm: own_vec(g, w, "${p}ffn_norm.weight", n)?,
+        router: own_mat(g, "${p}ffn_gate_inp.weight", n, ne)?,
+        bias: own_vec(g, w, "${p}exp_probs_b.bias", ne)?,
+        gate_exps: own_mat(g, "${p}ffn_gate_exps.weight", n, ff * ne)?,
+        up_exps: own_mat(g, "${p}ffn_up_exps.weight", n, ff * ne)?,
+        down_exps: own_mat(g, "${p}ffn_down_exps.weight", ff, n * ne)?,
+        gate_sh: own_mat(g, "${p}ffn_gate_shexp.weight", n, ff * c.n_shared)?,
+        up_sh: own_mat(g, "${p}ffn_up_shexp.weight", n, ff * c.n_shared)?,
+        down_sh: own_mat(g, "${p}ffn_down_shexp.weight", ff * c.n_shared, n)?,
+        engram_kv: if has_engram { own_mat(g, "${p}engram_kv.weight", dsm_gram_width(c), 5 * n)? } else { own_none() },
+        engram_gate: if has_engram { own_vec(g, w, "${p}engram_gate.weight", 4 * n)? } else { none.clone() },
+    }
+}
+
+// The values of one token's rows of the n-gram table, side by side.
+priv fn dsm_gram_width(c: DsConfig) -> u64 {
+    if c.engram is .Some(e) { (e.ngram - 1) * e.heads_per_ngram * e.head_dim } else { 0 }
+}
+
+pub fn dsm_state(m: DsModel) -> DsState {
+    let hd = m.cfg.head_dim
+    let caches: Vec<DsCache> = Vec.new()
+    for _ in 0..m.cfg.n_layer { caches.push(DsCache { raw: own_rows(hd), comp: own_rows(hd), wait_v: Vec.new(), wait_s: Vec.new() }) }
+    DsState { caches: caches, toks: Vec.new() }
+}
+
+// ---------------------------------------------------------------------------
+// Engram.
+// ---------------------------------------------------------------------------
+
+// The rows of the n-gram table for the token at `pos`: hashes of it with one
+// token before it, with two, and so on. A token outside the table's
+// vocabulary, or the start of the text, hides what came before. `slot` is
+// the layer's place among those with an Engram block.
+pub fn dsm_gram_rows(e: DsEngramConfig, toks: [u64], slot: u64, pos: u64) -> Vec<u64> {
+    let ncol = (e.ngram - 1) * e.heads_per_ngram
+    let hash: u64 = 0
+    let cut = false
+    let rows: Vec<u64> = Vec.with_capacity(ncol)
+    for o in 0..e.ngram {
+        let id: i32 = if o > pos { -1 } else {
+            let t = toks[pos - o]
+            if t < e.token_map.len() { e.token_map[t] } else { -1 }
+        }
+        if id < 0 { cut = true }
+        let word = (if cut { e.token_map[e.pad_id] } else { id }).to_u64()
+        hash = hash ^ std.u64.wrapping_mul(word, e.multipliers[slot * e.ngram + o])
+        if o == 0 { continue }
+        for h in 0..e.heads_per_ngram {
+            let col = slot * ncol + (o - 1) * e.heads_per_ngram + h
+            rows.push(hash % e.primes[col] + e.offsets[col])
+        }
+    }
+    rows
+}
+
+// Add the gated n-gram values of the batch at `p0` to the streams.
+priv fn dsm_engram(m: DsModel, il: u64, e: DsEngramConfig, slot: u64, toks: [u64], p0: u64, mut x: Vec<f32>, nt: u64) needs { std.tasks.Tasks } {
+    let (n, eps) = (m.cfg.n_embd, m.cfg.eps)
+    let l = m.layers[il]
+    let grams: Vec<f32> = Vec.with_capacity(nt * dsm_gram_width(m.cfg))
+    for t in 0..nt { for r in dsm_gram_rows(e, toks, slot, p0 + t) { for v in own_row(m.w, m.engram, r) { grams.push(v) } } }
+    let kv = own_mm(m.w, l.engram_kv, grams, nt)
+    std.tasks.par_for_chunks_mut(mut x.view_of_mut(), 4 * n, |t: u64, mut o: [f32]| -> () {
+        let k = kv[t * 5 * n..(t + 1) * 5 * n]
+        for s in 0..4 {
+            let a = ds_rms_norm(o[s * n..s * n + n], eps)
+            let b = ds_rms_norm(k[s * n..s * n + n], eps)
+            let sum: f32 = 0.0
+            for j in 0..n { sum = sum + a[j] * b[j] * l.engram_gate[s * n + j] }
+            let d = sum / std.f32.sqrt(n.to_f32())
+            let r = std.f32.sqrt(std.f32.max(std.f32.abs(d), 0.000001))
+            let gate = 1.0 / (1.0 + expf32(if d < 0.0 { r } else { -r }))
+            for j in 0..n { o[s * n + j] = o[s * n + j] + k[4 * n + j] * gate }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Attention.
+// ---------------------------------------------------------------------------
+
+// Two waiting rows as one, weighted value by value by the softmax of their
+// scores.
+priv fn dsm_join(v: Vec<Vec<f32>>, s: Vec<Vec<f32>>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v[0].len())
+    for j in 0..v[0].len() {
+        let mx = std.f32.max(s[0][j], s[1][j])
+        let (a, b) = (expf32(s[0][j] - mx), expf32(s[1][j] - mx))
+        let z = a + b
+        out.push(a / z * v[0][j] + b / z * v[1][j])
+    }
+    out
+}
+
+// Attention of the `nt` normed vectors in `h`, at positions from `p0`.
+priv fn dsm_attention(m: DsModel, mut st: DsState, il: u64, h: [f32], p0: u64, nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let (nh, hd, og) = (c.n_head, c.head_dim, c.o_groups)
+    let ratio = dsm_ratio(c, il)
+    let angles = ds_rope_angles(l.rope, p0, nt)
+    let raw = own_norms(own_mm(m.w, l.kv, h, nt), l.kv_norm, c.eps)
+    for t in 0..nt {
+        own_rows_push(mut st.caches[il].raw, ds_rope_apply_angles(l.rope, raw[t * hd..t * hd + hd].to_vec(), angles, t, false))
+    }
+    if own_present(l.comp_kv) {
+        let v = own_mm(m.w, l.comp_kv, h, nt)
+        let s: Vec<f32> = if ratio == 2 { own_mm(m.w, l.comp_gate, h, nt) } else { Vec.new() }
+        for t in 0..nt {
+            let row = v[t * hd..t * hd + hd].to_vec()
+            if ratio == 2 {
+                st.caches[il].wait_v.push(move row)
+                st.caches[il].wait_s.push(s[t * hd..t * hd + hd].to_vec())
+                if st.caches[il].wait_v.len() < 2 { continue }
+                row = dsm_join(st.caches[il].wait_v, st.caches[il].wait_s)
+                st.caches[il].wait_v = Vec.new()
+                st.caches[il].wait_s = Vec.new()
+            }
+            let at = st.caches[il].comp.n * ratio
+            own_rows_push(mut st.caches[il].comp, ds_rope_apply(l.rope, ds_rms_norm_w(row, l.comp_norm, c.eps), at, false))
+        }
+    }
+    let q = own_mm(m.w, l.q_b, own_norms(own_mm(m.w, l.q_a, h, nt), l.q_a_norm, c.eps), nt)
+    let near = st.caches[il].raw
+    let far = st.caches[if ratio == 0 { il } else { c.kv_src[il].to_u64() }].comp
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let out: Vec<f32> = Vec.filled(nt * nh * hd, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), hd, |i: u64, mut o: [f32]| -> () {
+        let t = i / nh
+        let hi = p0 + t + 1
+        let lo = if hi > c.window { hi - c.window } else { 0 }
+        let nc = if ratio == 0 { 0 } else { std.num.min(hi / ratio, far.n) }
+        let qh = ds_rope_apply_angles(l.rope, q[i * hd..i * hd + hd].to_vec(), angles, t, false)
+        let s = own_rows_dots(near, qh, lo, hi)
+        if nc > 0 { for v in own_rows_dots(far, qh, 0, nc) { s.push(v) } }
+        let sink = l.sinks[i % nh]
+        let mx = sink
+        for j in 0..s.len() {
+            s[j] = s[j] * scale
+            if s[j] > mx { mx = s[j] }
+        }
+        let z = expf32(sink - mx)
+        for j in 0..s.len() {
+            s[j] = expf32(s[j] - mx)
+            z = z + s[j]
+        }
+        for j in 0..hi - lo { own_rows_axpy(near, lo + j, s[j] / z, mut o) }
+        for j in 0..nc { own_rows_axpy(far, j, s[hi - lo + j] / z, mut o) }
+        let back = ds_rope_apply_angles(l.rope, o.to_vec(), angles, t, true)
+        for j in 0..hd { o[j] = back[j] }
+    })
+    // The output projection's first matrix takes the heads in groups.
+    let (gw, r) = (nh * hd / og, c.o_lora)
+    let a: Vec<f32> = Vec.filled(nt * og * r, 0.0)
+    for g in 0..og {
+        let x: Vec<f32> = Vec.with_capacity(nt * gw)
+        for t in 0..nt { for v in out[(t * og + g) * gw..(t * og + g + 1) * gw] { x.push(v) } }
+        let y = own_mm_rows(m.w, l.out_a, g * r, r, x, nt)
+        for t in 0..nt { for j in 0..r { a[(t * og + g) * r + j] = y[t * r + j] } }
+    }
+    own_mm(m.w, l.out_b, a, nt)
+}
+
+// ---------------------------------------------------------------------------
+// Feed-forward.
+// ---------------------------------------------------------------------------
+
+// silu(gate) * up, with both limited where the layer has a limit. The oracle
+// has two forms of silu whose last bits differ: gate / (1 + e^-gate), and for
+// the routed experts of a token it runs alone, gate * (1 / (1 + e^-gate)).
+@inline(always)
+priv fn dsm_act1(x: f32, u: f32, limit: f32, alone: bool) -> f32 {
+    if limit > 0.000001 { ds_swiglu_clamp(x, u, limit) } else if alone { x * sigmoid(x) * u } else { x / (1.0 + expf32(-x)) * u }
+}
+
+priv fn dsm_act(gate: [f32], up: [f32], limit: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let a: Vec<f32> = Vec.filled(gate.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut a.view_of_mut(), 1024, |ci: u64, mut o: [f32]| -> () {
+        for i in 0..o.len() {
+            o[i] = dsm_act1(gate[ci * 1024 + i], up[ci * 1024 + i], limit, false)
+        }
+    })
+    a
+}
+
+// The routed experts and the shared one, for the `nt` normed vectors in `h`.
+priv fn dsm_ffn(m: DsModel, il: u64, h: [f32], nt: u64, alone: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let (n, ff, ne) = (c.n_embd, c.n_ff_exp, c.n_expert)
+    let scores = own_mm(m.w, l.router, h, nt)
+    let routes: Vec<Vec<(u64, f32)>> = [ds_route(scores[t * ne..t * ne + ne], l.bias, c.n_used, c.weights_norm, c.weights_scale) for t in 0..nt]
+    let parts = own_parts(routes)
+    if nt == 1 {
+        // One expert's products for one token are too small to share out, so
+        // the experts run side by side.
+        let r = routes[0].view_of()
+        let limit = c.clamp_exp[il]
+        std.tasks.par_for_chunks_mut(mut parts[0].view_of_mut(), 1, |j: u64, mut o: [Vec<f32>]| -> () {
+            let g = own_mv_here(m.w, l.gate_exps, ff * r[j].0, ff, h)
+            let u = own_mv_here(m.w, l.up_exps, ff * r[j].0, ff, h)
+            for i in 0..ff { g[i] = dsm_act1(g[i], u[i], limit, alone) }
+            o[0] = own_mv_here(m.w, l.down_exps, n * r[j].0, n, g)
+        })
+    }
+    for e in 0..(if nt == 1 { 0 } else { ne }) {
+        let who = own_choosers(routes, e)
+        if who.len() == 0 { continue }
+        let nw = who.len()
+        let he = own_gather(h, n, who)
+        let a = dsm_act(own_mm_rows(m.w, l.gate_exps, ff * e, ff, he, nw), own_mm_rows(m.w, l.up_exps, ff * e, ff, he, nw), c.clamp_exp[il])
+        let o = own_mm_rows(m.w, l.down_exps, n * e, n, a, nw)
+        for k in 0..nw { parts[who[k].0][who[k].1] = o[k * n..k * n + n].to_vec() }
+    }
+    // Added in each token's own order of preference, as in the oracle.
+    let y: Vec<f32> = Vec.filled(nt * n, 0.0)
+    for t in 0..nt {
+        for j in 0..routes[t].len() { for i in 0..n { y[t * n + i] = y[t * n + i] + routes[t][j].1 * parts[t][j][i] } }
+    }
+    let a = dsm_act(own_mm(m.w, l.gate_sh, h, nt), own_mm(m.w, l.up_sh, h, nt), c.clamp_shexp[il])
+    own_add(mut y, own_mm(m.w, l.down_sh, a, nt))
+    y
+}
+
+// ---------------------------------------------------------------------------
+// The model.
+// ---------------------------------------------------------------------------
+
+// Each token's coefficients for the sublayer `h`, from its streams.
+priv fn dsm_coeffs(m: DsModel, h: DsHyper, x: [f32], nt: u64) -> Vec<DsHc> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let w = 4 * c.n_embd
+    let xn: Vec<f32> = Vec.filled(x.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut xn.view_of_mut(), w, |t: u64, mut o: [f32]| -> () {
+        let v = ds_rms_norm(x[t * w..t * w + w], c.eps)
+        for i in 0..w { o[i] = v[i] }
+    })
+    let mix = own_mm(m.w, h.f, xn, nt)
+    [ds_hc_coeffs(mix[t * 24..t * 24 + 24], h.scale, h.base, c.hc_eps, c.hc_iters) for t in 0..nt]
+}
+
+// Each token's streams as one vector, normed.
+priv fn dsm_read(x: [f32], pre: Vec<[f32; 4]>, weight: [f32], eps: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = weight.len()
+    let out: Vec<f32> = Vec.filled(pre.len() * n, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), n, |t: u64, mut o: [f32]| -> () {
+        let v = ds_rms_norm_w(ds_hc_collapse(x[4 * n * t..4 * n * (t + 1)], pre[t], n), weight, eps)
+        for i in 0..n { o[i] = v[i] }
+    })
+    out
+}
+
+// Mix the streams and add the sublayer's outputs `f`.
+priv fn dsm_write(mut x: Vec<f32>, f: [f32], hc: Vec<DsHc>, n: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x.view_of_mut(), 4 * n, |t: u64, mut o: [f32]| -> () {
+        let v = ds_hc_post(f[t * n..t * n + n], o, hc[t])
+        for i in 0..4 * n { o[i] = v[i] }
+    })
+}
+
+// Run `tokens` as one batch. Returns the last one's vector for the output
+// head, normed.
+priv fn dsm_hidden(m: DsModel, mut st: DsState, tokens: [u64], alone: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let (n, nt, p0) = (c.n_embd, tokens.len(), st.toks.len())
+    let x: Vec<f32> = Vec.with_capacity(nt * 4 * n)
+    for t in tokens {
+        st.toks.push(t)
+        let e = own_row(m.w, m.embd, t)
+        for _ in 0..4 { for v in e { x.push(v) } }
+    }
+    let first: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let pre: Vec<[f32; 4]> = [first for _ in 0..nt]
+    for il in 0..c.n_layer {
+        let l = m.layers[il]
+        if c.engram is .Some(e) && ds_engram_index(c, il) is .Some(slot) { dsm_engram(m, il, e, slot, st.toks, p0, mut x, nt) }
+        let h = dsm_read(x, pre, l.attn_norm, c.eps)
+        let a = dsm_coeffs(m, l.hc_attn, x, nt)
+        dsm_write(mut x, dsm_attention(m, mut st, il, h, p0, nt), a, n)
+        let mid: Vec<[f32; 4]> = [k.pre for k in a]
+        let hf = dsm_read(x, mid, l.ffn_norm, c.eps)
+        let f = dsm_coeffs(m, l.hc_ffn, x, nt)
+        dsm_write(mut x, dsm_ffn(m, il, hf, nt, alone), f, n)
+        pre = [k.pre for k in f]
+    }
+    for il in 0..c.n_layer { own_rows_trim(mut st.caches[il].raw, c.window) }
+    dsm_read(x[(nt - 1) * 4 * n..nt * 4 * n], [pre[nt - 1]], m.out_norm, c.eps)
+}
+
+// The oracle's prompt batch, in tokens (see dsm_feed).
+const DSM_ORACLE_BATCH: u64 = 512
+
+// Feed `tokens` and return the logits after the last one. As in the oracle,
+// the last one runs alone, and so does one left over from its batches of 512
+// (see dsm_act). Those batches run in smaller ones here, with the same bits.
+pub fn dsm_feed(m: DsModel, mut st: DsState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if tokens.len() == 0 { return Vec.new() }
+    let head = tokens.len() - 1
+    let at: u64 = 0
+    while at < head {
+        let left = head - at
+        let _ = dsm_hidden(m, mut st, tokens[at..at + std.num.min(RT_BATCH, left)], left == 1 && at % DSM_ORACLE_BATCH == 0)
+        at = at + std.num.min(RT_BATCH, left)
+    }
+    own_mm(m.w, m.head, dsm_hidden(m, mut st, tokens[head..head + 1], true), 1)
+}

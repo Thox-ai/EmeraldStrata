@@ -14,7 +14,9 @@ bit of every logit over a prompt and a continuation. --synthetic also writes
 small random models (needs the `gguf` and `numpy` packages): architectures that
 have no small public file, and one model for each of 20 packed weight types. --tokens-only compares token ids alone, on the
 text set and on every Unicode character, so a file without weights will do (see
-tools/gguf_header.py). --fast-cpu gives that flag to both engines, whose fast
+tools/gguf_header.py). The oracle's `score` does not take gemma4 and deepseek41;
+--reference names the program that gives its logits for them, built with
+`cargo build --release` in tools/reference. --fast-cpu gives that flag to both engines, whose fast
 paths have bits of their own. Exit status: 0 all equal, 1 a difference.
 """
 import argparse
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 
+OWN = ("gemma4", "deepseek41")
 TEXTS = [
     "Hello world! It's 2026, and we're testing.",
     "naïve café, Ünïcödé, Ελληνικά, русский текст, עברית, العربية",
@@ -71,8 +74,11 @@ def compare_tokens(args, model):
 
 def score(binary, model, req, out, extra):
     run([binary, "score", "--model", model, "--input", req, "--full-logits", out, *extra])
-    data = pathlib.Path(out).read_bytes()
-    return data
+    return pathlib.Path(out).read_bytes()
+
+
+def architecture(emerald, model):
+    return next(line.split()[1] for line in run([emerald, "info", model]).splitlines() if line.startswith("architecture"))
 
 
 def compare(args, model, prompt, cont, texts=True):
@@ -86,12 +92,20 @@ def compare(args, model, prompt, cont, texts=True):
         notes.append(f"tokenizer {len(TEXTS) - len(bad)}/{len(TEXTS)}")
         for t in bad:
             print(f"  tokens differ: {t!r}\n    emerald {tokens(args.emerald, model, t)}\n    oracle  {tokens(args.oracle, model, t)}")
-    for kv in ("f32", "f16"):
+    own = architecture(args.emerald, model) in OWN
+    if own and not args.reference:
+        return False, "this family needs --reference (see tools/reference)"
+    # The families with a forward pass of their own keep f32 rows and choose their products by matrix.
+    for kv in ("f32",) if own else ("f32", "f16"):
         with tempfile.TemporaryDirectory() as d:
             req = pathlib.Path(d, "in.json")
             req.write_text(json.dumps({"prompt": prompt, "continuation": cont}))
             a = score(args.emerald, model, req, f"{d}/emerald.bin", ["--kv", kv, *fast])
-            b = score(args.oracle, model, req, f"{d}/oracle.bin", ["--kv", kv, *fast])
+            if own:
+                run([args.reference, model, req, f"{d}/oracle.bin"])
+                b = pathlib.Path(d, "oracle.bin").read_bytes()
+            else:
+                b = score(args.oracle, model, req, f"{d}/oracle.bin", ["--kv", kv, *fast])
         n = len(b) // 4
         if len(a) != len(b):
             return False, f"{kv}: {len(a)} bytes against {len(b)}"
@@ -114,6 +128,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--emerald", required=True)
     ap.add_argument("--oracle", required=True)
+    ap.add_argument("--reference", help="the program of tools/reference, for gemma4 and deepseek41")
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--tokens-only", action="store_true")
     ap.add_argument("--fast-cpu", action="store_true")
@@ -135,7 +150,8 @@ def main():
         sys.path.insert(0, str(pathlib.Path(__file__).parent))
         import synthetic
         with tempfile.TemporaryDirectory() as d:
-            for name, path, vocab in itertools.chain(synthetic.write_all(d), synthetic.write_packed(d)):
+            own = synthetic.write_own(d) if args.reference else []
+            for name, path, vocab in itertools.chain(synthetic.write_all(d), synthetic.write_packed(d), own):
                 prompt = [(7 * i * i + 3) % vocab for i in range(75)]
                 cont = [(11 * i + 5) % vocab for i in range(12)]
                 ok, note = compare(args, path, prompt, cont, texts=False)

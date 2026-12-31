@@ -1,0 +1,411 @@
+// EmeraldStrata — emerald/src/runtime_own_tests.emerald
+//
+// Tests of the families with a forward pass of their own. The expected
+// logits are the Rust oracle's (v1.9.1, by tools/reference) for the same
+// files, which these tests build in memory: every weight from a small LCG.
+// Copyright (c) 2026 THOX.ai LLC, distributed under the RustingStrata
+// License 1.0. Uses RustingStrata by Vasyl Trefilov.
+
+namespace emeraldstrata
+
+// The metadata of a file under construction.
+priv struct Family { arch: str, kv: Vec<u8>, n: u64 }
+
+priv fn family_new(arch: str) -> Family {
+    let m = Family { arch: arch.clone(), kv: Vec.new(), n: 0 }
+    let v: Vec<u8> = Vec.new()
+    push_gguf_str(mut v, arch)
+    m.n = push_gguf_kv(mut m.kv, 0, "general.architecture", 8, v)
+    m
+}
+
+priv fn family_kv(mut m: Family, key: str, ty: u32, v: [u8]) { m.n = push_gguf_kv(mut m.kv, m.n, "${m.arch}.${key}", ty, v) }
+
+// The start of an array of `n` values of type `ty`.
+priv fn family_array(ty: u32, n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_u32_le(ty)
+    b.push_u64_le(n)
+    b
+}
+
+priv fn family_u32(mut m: Family, key: str, x: u32) {
+    let b: Vec<u8> = Vec.new()
+    b.push_u32_le(x)
+    family_kv(mut m, key, 4, b)
+}
+
+priv fn family_f32(mut m: Family, key: str, x: f32) {
+    let b: Vec<u8> = Vec.new()
+    b.push_u32_le(std.f32.to_bits(x))
+    family_kv(mut m, key, 6, b)
+}
+
+priv fn family_bool(mut m: Family, key: str, x: bool) { family_kv(mut m, key, 7, [if x { 1 } else { 0 }]) }
+
+priv fn family_u32s(mut m: Family, key: str, xs: [u32]) {
+    let b = family_array(4, xs.len())
+    for x in xs { b.push_u32_le(x) }
+    family_kv(mut m, key, 9, b)
+}
+
+priv fn family_i32s(mut m: Family, key: str, xs: [i32]) {
+    let b = family_array(5, xs.len())
+    for x in xs { b.push_u32_le(if x < 0 { 4294967295 - (-(x + 1)).to_u32() } else { x.to_u32() }) }
+    family_kv(mut m, key, 9, b)
+}
+
+priv fn family_f32s(mut m: Family, key: str, xs: [f32]) {
+    let b = family_array(6, xs.len())
+    for x in xs { b.push_u32_le(std.f32.to_bits(x)) }
+    family_kv(mut m, key, 9, b)
+}
+
+priv fn family_bools(mut m: Family, key: str, xs: [bool]) {
+    let b = family_array(7, xs.len())
+    for x in xs { b.push(if x { 1 } else { 0 }) }
+    family_kv(mut m, key, 9, b)
+}
+
+priv fn family_u64s(mut m: Family, key: str, xs: [u64]) {
+    let b = family_array(10, xs.len())
+    for x in xs { b.push_u64_le(x) }
+    family_kv(mut m, key, 9, b)
+}
+
+// The file: F32 weights in [-0.5, 0.5), or around 1 for norms and scales.
+priv fn family_bytes(m: Family, tensors: [(str, [u64])]) -> Vec<u8> {
+    let infos: Vec<u8> = Vec.new()
+    let data: Vec<u8> = Vec.new()
+    let seed: u64 = 1
+    for t in tensors {
+        push_gguf_str(mut infos, t.0)
+        infos.push_u32_le(t.1.len().to_u32())
+        let n: u64 = 1
+        for d in t.1 {
+            infos.push_u64_le(d)
+            n = n * d
+        }
+        infos.push_u32_le(0)
+        infos.push_u64_le(data.len())
+        let mean: f64 = if t.0.contains("norm") || t.0.contains("scale") || t.0.contains("freqs") { 1.0 } else { 0.0 }
+        for _ in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            data.push_u32_le(std.f32.to_bits((((seed >> 16) % 256).to_f64() / 256.0 - 0.5 + mean).to_f32()))
+        }
+        while data.len() % 32 != 0 { data.push(0) }
+    }
+    let out: Vec<u8> = [71, 71, 85, 70]
+    out.push_u32_le(3)
+    out.push_u64_le(tensors.len())
+    out.push_u64_le(m.n)
+    out.push_bytes(m.kv)
+    out.push_bytes(infos)
+    while out.len() % 32 != 0 { out.push(0) }
+    out.push_bytes(data)
+    out
+}
+
+// Per-layer embeddings, and a last layer that reads the second one's keys.
+priv fn family_gemma_e() -> Vec<u8> {
+    let m = family_new("gemma4")
+    family_u32(mut m, "block_count", 3)
+    family_u32(mut m, "embedding_length", 8)
+    family_u32(mut m, "attention.head_count", 2)
+    family_u32(mut m, "attention.head_count_kv", 1)
+    family_u32(mut m, "feed_forward_length", 10)
+    family_u32(mut m, "attention.sliding_window", 4)
+    family_u32(mut m, "attention.key_length", 4)
+    family_u32(mut m, "attention.key_length_swa", 2)
+    family_u32(mut m, "attention.shared_kv_layers", 1)
+    family_u32(mut m, "embedding_length_per_layer_input", 4)
+    family_u32(mut m, "expert_count", 0)
+    family_u32(mut m, "expert_used_count", 0)
+    family_u32(mut m, "expert_feed_forward_length", 0)
+    family_u32(mut m, "context_length", 64)
+    family_bools(mut m, "attention.sliding_window_pattern", [true, false, false])
+    family_f32(mut m, "attention.layer_norm_rms_epsilon", 0.000001)
+    family_f32(mut m, "rope.freq_base", 1000000.0)
+    family_f32(mut m, "rope.freq_base_swa", 10000.0)
+    family_f32(mut m, "final_logit_softcapping", 30.0)
+    let tensors: [(str, [u64])] = [
+        ("token_embd.weight", [8, 12]), ("output_norm.weight", [8]), ("rope_freqs.weight", [2]), ("per_layer_token_embd.weight", [12, 12]),
+        ("per_layer_model_proj.weight", [8, 12]), ("per_layer_proj_norm.weight", [4]), ("blk.0.attn_norm.weight", [8]),
+        ("blk.0.post_attention_norm.weight", [8]), ("blk.0.ffn_norm.weight", [8]), ("blk.0.post_ffw_norm.weight", [8]),
+        ("blk.0.attn_q.weight", [8, 4]), ("blk.0.attn_q_norm.weight", [2]), ("blk.0.attn_k.weight", [8, 2]), ("blk.0.attn_k_norm.weight", [2]),
+        ("blk.0.attn_v.weight", [8, 2]), ("blk.0.attn_output.weight", [4, 8]), ("blk.0.ffn_gate.weight", [8, 10]), ("blk.0.ffn_up.weight", [8, 10]),
+        ("blk.0.ffn_down.weight", [10, 8]), ("blk.0.layer_output_scale.weight", [1]), ("blk.0.inp_gate.weight", [8, 4]),
+        ("blk.0.proj.weight", [4, 8]), ("blk.0.post_norm.weight", [8]), ("blk.1.attn_norm.weight", [8]), ("blk.1.post_attention_norm.weight", [8]),
+        ("blk.1.ffn_norm.weight", [8]), ("blk.1.post_ffw_norm.weight", [8]), ("blk.1.attn_q.weight", [8, 8]), ("blk.1.attn_q_norm.weight", [4]),
+        ("blk.1.attn_k.weight", [8, 4]), ("blk.1.attn_k_norm.weight", [4]), ("blk.1.attn_output.weight", [8, 8]), ("blk.1.ffn_gate.weight", [8, 10]),
+        ("blk.1.ffn_up.weight", [8, 10]), ("blk.1.ffn_down.weight", [10, 8]), ("blk.1.layer_output_scale.weight", [1]),
+        ("blk.1.inp_gate.weight", [8, 4]), ("blk.1.proj.weight", [4, 8]), ("blk.1.post_norm.weight", [8]), ("blk.2.attn_norm.weight", [8]),
+        ("blk.2.post_attention_norm.weight", [8]), ("blk.2.ffn_norm.weight", [8]), ("blk.2.post_ffw_norm.weight", [8]),
+        ("blk.2.attn_q.weight", [8, 8]), ("blk.2.attn_q_norm.weight", [4]), ("blk.2.attn_output.weight", [8, 8]), ("blk.2.ffn_gate.weight", [8, 10]),
+        ("blk.2.ffn_up.weight", [8, 10]), ("blk.2.ffn_down.weight", [10, 8]), ("blk.2.layer_output_scale.weight", [1]),
+        ("blk.2.inp_gate.weight", [8, 4]), ("blk.2.proj.weight", [4, 8]), ("blk.2.post_norm.weight", [8]),
+    ]
+    family_bytes(m, tensors)
+}
+
+// Experts, and a full-attention layer whose values are its keys.
+priv fn family_gemma_moe() -> Vec<u8> {
+    let m = family_new("gemma4")
+    family_u32(mut m, "block_count", 3)
+    family_u32(mut m, "embedding_length", 8)
+    family_u32(mut m, "attention.head_count", 2)
+    family_u32(mut m, "attention.head_count_kv", 1)
+    family_u32(mut m, "feed_forward_length", 10)
+    family_u32(mut m, "attention.sliding_window", 4)
+    family_u32(mut m, "attention.key_length", 4)
+    family_u32(mut m, "attention.key_length_swa", 2)
+    family_u32(mut m, "attention.shared_kv_layers", 0)
+    family_u32(mut m, "embedding_length_per_layer_input", 0)
+    family_u32(mut m, "expert_count", 3)
+    family_u32(mut m, "expert_used_count", 2)
+    family_u32(mut m, "expert_feed_forward_length", 6)
+    family_u32(mut m, "context_length", 64)
+    family_bools(mut m, "attention.sliding_window_pattern", [true, false, true])
+    family_f32(mut m, "attention.layer_norm_rms_epsilon", 0.000001)
+    family_f32(mut m, "rope.freq_base", 1000000.0)
+    family_f32(mut m, "rope.freq_base_swa", 10000.0)
+    family_f32(mut m, "final_logit_softcapping", 30.0)
+    let tensors: [(str, [u64])] = [
+        ("token_embd.weight", [8, 12]), ("output_norm.weight", [8]), ("rope_freqs.weight", [2]), ("blk.0.attn_norm.weight", [8]),
+        ("blk.0.post_attention_norm.weight", [8]), ("blk.0.ffn_norm.weight", [8]), ("blk.0.post_ffw_norm.weight", [8]),
+        ("blk.0.attn_q.weight", [8, 4]), ("blk.0.attn_q_norm.weight", [2]), ("blk.0.attn_k.weight", [8, 2]), ("blk.0.attn_k_norm.weight", [2]),
+        ("blk.0.attn_v.weight", [8, 2]), ("blk.0.attn_output.weight", [4, 8]), ("blk.0.ffn_gate.weight", [8, 10]), ("blk.0.ffn_up.weight", [8, 10]),
+        ("blk.0.ffn_down.weight", [10, 8]), ("blk.0.layer_output_scale.weight", [1]), ("blk.0.post_ffw_norm_1.weight", [8]),
+        ("blk.0.pre_ffw_norm_2.weight", [8]), ("blk.0.post_ffw_norm_2.weight", [8]), ("blk.0.ffn_gate_inp.weight", [8, 3]),
+        ("blk.0.ffn_gate_inp.scale", [8]), ("blk.0.ffn_gate_up_exps.weight", [8, 12, 3]), ("blk.0.ffn_down_exps.weight", [6, 8, 3]),
+        ("blk.0.ffn_down_exps.scale", [3]), ("blk.1.attn_norm.weight", [8]), ("blk.1.post_attention_norm.weight", [8]),
+        ("blk.1.ffn_norm.weight", [8]), ("blk.1.post_ffw_norm.weight", [8]), ("blk.1.attn_q.weight", [8, 8]), ("blk.1.attn_q_norm.weight", [4]),
+        ("blk.1.attn_k.weight", [8, 4]), ("blk.1.attn_k_norm.weight", [4]), ("blk.1.attn_output.weight", [8, 8]), ("blk.1.ffn_gate.weight", [8, 10]),
+        ("blk.1.ffn_up.weight", [8, 10]), ("blk.1.ffn_down.weight", [10, 8]), ("blk.1.layer_output_scale.weight", [1]),
+        ("blk.1.post_ffw_norm_1.weight", [8]), ("blk.1.pre_ffw_norm_2.weight", [8]), ("blk.1.post_ffw_norm_2.weight", [8]),
+        ("blk.1.ffn_gate_inp.weight", [8, 3]), ("blk.1.ffn_gate_inp.scale", [8]), ("blk.1.ffn_gate_up_exps.weight", [8, 12, 3]),
+        ("blk.1.ffn_down_exps.weight", [6, 8, 3]), ("blk.1.ffn_down_exps.scale", [3]), ("blk.2.attn_norm.weight", [8]),
+        ("blk.2.post_attention_norm.weight", [8]), ("blk.2.ffn_norm.weight", [8]), ("blk.2.post_ffw_norm.weight", [8]),
+        ("blk.2.attn_q.weight", [8, 4]), ("blk.2.attn_q_norm.weight", [2]), ("blk.2.attn_k.weight", [8, 2]), ("blk.2.attn_k_norm.weight", [2]),
+        ("blk.2.attn_v.weight", [8, 2]), ("blk.2.attn_output.weight", [4, 8]), ("blk.2.ffn_gate.weight", [8, 10]), ("blk.2.ffn_up.weight", [8, 10]),
+        ("blk.2.ffn_down.weight", [10, 8]), ("blk.2.layer_output_scale.weight", [1]), ("blk.2.post_ffw_norm_1.weight", [8]),
+        ("blk.2.pre_ffw_norm_2.weight", [8]), ("blk.2.post_ffw_norm_2.weight", [8]), ("blk.2.ffn_gate_inp.weight", [8, 3]),
+        ("blk.2.ffn_gate_inp.scale", [8]), ("blk.2.ffn_gate_up_exps.weight", [8, 12, 3]), ("blk.2.ffn_down_exps.weight", [6, 8, 3]),
+        ("blk.2.ffn_down_exps.scale", [3]),
+    ]
+    family_bytes(m, tensors)
+}
+
+// Every kind of attention layer, and one n-gram layer.
+priv fn family_deepseek() -> Vec<u8> {
+    let m = family_new("deepseek41")
+    family_u32(mut m, "block_count", 4)
+    family_u32(mut m, "embedding_length", 8)
+    family_u32(mut m, "attention.head_count", 2)
+    family_u32(mut m, "attention.key_length", 4)
+    family_u32(mut m, "rope.dimension_count", 4)
+    family_u32(mut m, "attention.q_lora_rank", 6)
+    family_u32(mut m, "attention.output_group_count", 2)
+    family_u32(mut m, "attention.output_lora_rank", 3)
+    family_u32(mut m, "attention.sliding_window", 3)
+    family_u32(mut m, "hyper_connection.count", 4)
+    family_u32(mut m, "hyper_connection.sinkhorn_iterations", 5)
+    family_u32(mut m, "expert_count", 3)
+    family_u32(mut m, "expert_used_count", 2)
+    family_u32(mut m, "expert_feed_forward_length", 6)
+    family_u32(mut m, "expert_shared_count", 1)
+    family_u32(mut m, "expert_gating_func", 4)
+    family_u32(mut m, "rope.scaling.original_context_length", 65536)
+    family_u32(mut m, "attention.indexer.head_count", 2)
+    family_u32(mut m, "attention.indexer.key_length", 2)
+    family_u32(mut m, "attention.indexer.top_k", 8)
+    family_bool(mut m, "expert_weights_norm", true)
+    family_f32(mut m, "attention.layer_norm_rms_epsilon", 0.000001)
+    family_f32(mut m, "hyper_connection.epsilon", 0.000001)
+    family_f32(mut m, "expert_weights_scale", 1.5)
+    family_f32(mut m, "rope.freq_base", 10000.0)
+    family_f32(mut m, "attention.compress_rope_freq_base", 160000.0)
+    family_f32(mut m, "rope.scaling.factor", 16.0)
+    family_f32(mut m, "rope.scaling.yarn_beta_fast", 32.0)
+    family_f32(mut m, "rope.scaling.yarn_beta_slow", 1.0)
+    family_u32s(mut m, "attention.compress_ratios", [0, 2, 2, 1])
+    family_u32s(mut m, "attention.kv_source_layers", [1, 3])
+    family_u32s(mut m, "attention.indexer.source_layers", [1, 3])
+    family_f32s(mut m, "swiglu_clamp_exp", [0.0, 0.5, 0.0, 0.5])
+    family_f32s(mut m, "swiglu_clamp_shexp", [0.5, 0.0, 0.5, 0.0])
+    family_u32s(mut m, "ple.layers", [2])
+    family_u32(mut m, "ple.ngram_size", 2)
+    family_u32(mut m, "ple.heads_per_ngram", 2)
+    family_u32(mut m, "embedding_length_per_layer_input", 4)
+    family_u32(mut m, "engram.pad_token_id", 1)
+    family_u64s(mut m, "ple.layer_multipliers", [0x9e3779b97f4a7c15, 0xc2b2ae3d27d4eb4f])
+    family_u32s(mut m, "ple.head_vocab_sizes", [5, 7])
+    family_u32s(mut m, "ple.head_offsets", [0, 5])
+    family_i32s(mut m, "engram.token_map", [0, 1, 2, -1, 4, 5, 6, 7, 8, 9, 10, 11])
+    let tensors: [(str, [u64])] = [
+        ("token_embd.weight", [8, 12]), ("output_norm.weight", [8]), ("output.weight", [8, 12]), ("per_layer_token_embd.weight", [4, 12]),
+        ("blk.0.attn_norm.weight", [8]), ("blk.0.ffn_norm.weight", [8]), ("blk.0.attn_sinks.weight", [2]), ("blk.0.attn_q_a.weight", [8, 6]),
+        ("blk.0.attn_q_a_norm.weight", [6]), ("blk.0.attn_q_b.weight", [6, 8]), ("blk.0.attn_kv.weight", [8, 4]),
+        ("blk.0.attn_kv_a_norm.weight", [4]), ("blk.0.attn_output_a.weight", [4, 6]), ("blk.0.attn_output_b.weight", [6, 8]),
+        ("blk.0.hc_attn_fn.weight", [32, 24]), ("blk.0.hc_attn_base.weight", [24]), ("blk.0.hc_attn_scale.weight", [3]),
+        ("blk.0.hc_ffn_fn.weight", [32, 24]), ("blk.0.hc_ffn_base.weight", [24]), ("blk.0.hc_ffn_scale.weight", [3]),
+        ("blk.0.ffn_gate_inp.weight", [8, 3]), ("blk.0.exp_probs_b.bias", [3]), ("blk.0.ffn_gate_exps.weight", [8, 6, 3]),
+        ("blk.0.ffn_gate_shexp.weight", [8, 6]), ("blk.0.ffn_up_exps.weight", [8, 6, 3]), ("blk.0.ffn_up_shexp.weight", [8, 6]),
+        ("blk.0.ffn_down_exps.weight", [6, 8, 3]), ("blk.0.ffn_down_shexp.weight", [6, 8]), ("blk.1.attn_norm.weight", [8]),
+        ("blk.1.ffn_norm.weight", [8]), ("blk.1.attn_sinks.weight", [2]), ("blk.1.attn_q_a.weight", [8, 6]), ("blk.1.attn_q_a_norm.weight", [6]),
+        ("blk.1.attn_q_b.weight", [6, 8]), ("blk.1.attn_kv.weight", [8, 4]), ("blk.1.attn_kv_a_norm.weight", [4]),
+        ("blk.1.attn_output_a.weight", [4, 6]), ("blk.1.attn_output_b.weight", [6, 8]), ("blk.1.hc_attn_fn.weight", [32, 24]),
+        ("blk.1.hc_attn_base.weight", [24]), ("blk.1.hc_attn_scale.weight", [3]), ("blk.1.hc_ffn_fn.weight", [32, 24]),
+        ("blk.1.hc_ffn_base.weight", [24]), ("blk.1.hc_ffn_scale.weight", [3]), ("blk.1.attn_compressor_kv.weight", [8, 4]),
+        ("blk.1.attn_compressor_norm.weight", [4]), ("blk.1.indexer.attn_k.weight", [4, 2]), ("blk.1.indexer.k_norm.weight", [2]),
+        ("blk.1.indexer.attn_q_b.weight", [6, 4]), ("blk.1.indexer.proj.weight", [8, 2]), ("blk.1.attn_compressor_gate.weight", [8, 4]),
+        ("blk.1.ffn_gate_inp.weight", [8, 3]), ("blk.1.exp_probs_b.bias", [3]), ("blk.1.ffn_gate_exps.weight", [8, 6, 3]),
+        ("blk.1.ffn_gate_shexp.weight", [8, 6]), ("blk.1.ffn_up_exps.weight", [8, 6, 3]), ("blk.1.ffn_up_shexp.weight", [8, 6]),
+        ("blk.1.ffn_down_exps.weight", [6, 8, 3]), ("blk.1.ffn_down_shexp.weight", [6, 8]), ("blk.2.attn_norm.weight", [8]),
+        ("blk.2.ffn_norm.weight", [8]), ("blk.2.attn_sinks.weight", [2]), ("blk.2.attn_q_a.weight", [8, 6]), ("blk.2.attn_q_a_norm.weight", [6]),
+        ("blk.2.attn_q_b.weight", [6, 8]), ("blk.2.attn_kv.weight", [8, 4]), ("blk.2.attn_kv_a_norm.weight", [4]),
+        ("blk.2.attn_output_a.weight", [4, 6]), ("blk.2.attn_output_b.weight", [6, 8]), ("blk.2.hc_attn_fn.weight", [32, 24]),
+        ("blk.2.hc_attn_base.weight", [24]), ("blk.2.hc_attn_scale.weight", [3]), ("blk.2.hc_ffn_fn.weight", [32, 24]),
+        ("blk.2.hc_ffn_base.weight", [24]), ("blk.2.hc_ffn_scale.weight", [3]), ("blk.2.engram_kv.weight", [8, 40]),
+        ("blk.2.engram_gate.weight", [8, 4]), ("blk.2.ffn_gate_inp.weight", [8, 3]), ("blk.2.exp_probs_b.bias", [3]),
+        ("blk.2.ffn_gate_exps.weight", [8, 6, 3]), ("blk.2.ffn_gate_shexp.weight", [8, 6]), ("blk.2.ffn_up_exps.weight", [8, 6, 3]),
+        ("blk.2.ffn_up_shexp.weight", [8, 6]), ("blk.2.ffn_down_exps.weight", [6, 8, 3]), ("blk.2.ffn_down_shexp.weight", [6, 8]),
+        ("blk.3.attn_norm.weight", [8]), ("blk.3.ffn_norm.weight", [8]), ("blk.3.attn_sinks.weight", [2]), ("blk.3.attn_q_a.weight", [8, 6]),
+        ("blk.3.attn_q_a_norm.weight", [6]), ("blk.3.attn_q_b.weight", [6, 8]), ("blk.3.attn_kv.weight", [8, 4]),
+        ("blk.3.attn_kv_a_norm.weight", [4]), ("blk.3.attn_output_a.weight", [4, 6]), ("blk.3.attn_output_b.weight", [6, 8]),
+        ("blk.3.hc_attn_fn.weight", [32, 24]), ("blk.3.hc_attn_base.weight", [24]), ("blk.3.hc_attn_scale.weight", [3]),
+        ("blk.3.hc_ffn_fn.weight", [32, 24]), ("blk.3.hc_ffn_base.weight", [24]), ("blk.3.hc_ffn_scale.weight", [3]),
+        ("blk.3.attn_compressor_kv.weight", [8, 4]), ("blk.3.attn_compressor_norm.weight", [4]), ("blk.3.indexer.attn_k.weight", [4, 2]),
+        ("blk.3.indexer.k_norm.weight", [2]), ("blk.3.indexer.attn_q_b.weight", [6, 4]), ("blk.3.indexer.proj.weight", [8, 2]),
+        ("blk.3.ffn_gate_inp.weight", [8, 3]), ("blk.3.exp_probs_b.bias", [3]), ("blk.3.ffn_gate_exps.weight", [8, 6, 3]),
+        ("blk.3.ffn_gate_shexp.weight", [8, 6]), ("blk.3.ffn_up_exps.weight", [8, 6, 3]), ("blk.3.ffn_up_shexp.weight", [8, 6]),
+        ("blk.3.ffn_down_exps.weight", [6, 8, 3]), ("blk.3.ffn_down_shexp.weight", [6, 8]),
+    ]
+    family_bytes(m, tensors)
+}
+
+// The logits of `file` after a prompt and after two more tokens, longer than
+// its attention window, against the oracle's bits.
+priv fn family_check(move file: Vec<u8>, first: [u32], last: [u32]) needs { std.tasks.Tasks } fails { RuntimeError } {
+    let g = try { gguf_parse(file)? } catch { _ => fail RuntimeError.Msg { msg: "parse" } }
+    let m = any_load(g, false)?
+    assert any_vocab(m) == 12
+    let st = any_state(m, .F32)
+    let a = any_feed(m, mut st, [1, 5, 3, 2, 9, 4, 4])
+    let _ = any_feed(m, mut st, [7])
+    let b = any_feed(m, mut st, [0])
+    assert [std.f32.to_bits(x) for x in a] == [x for x in first]
+    assert [std.f32.to_bits(x) for x in b] == [x for x in last]
+    assert any_feed(m, mut st, []).len() == 0
+}
+
+test "gemma4 with per-layer embeddings has the oracle's bits" {
+    let first: [u32; 12] = [
+        0x3f5796cd, 0xbf604261, 0xbfd26225, 0xbe16bc00, 0x3ff31e62, 0xbf47681f,
+        0x3fb3d057, 0xbcee7e7b, 0x3f69540e, 0x3f1797b0, 0x3f70706f, 0xbd9db49d,
+    ]
+    let last: [u32; 12] = [
+        0xbf7825e3, 0x3f8d209c, 0xbf54ee72, 0x3d9d477a, 0xbea8f3c5, 0xbf155437,
+        0xbf6fd611, 0x3f8ea5d7, 0xbfa18d7c, 0x3f2bf820, 0xbf658416, 0xbf87b28e,
+    ]
+    provide { std.tasks.PoolTasks } { family_check(family_gemma_e(), first, last)? }
+}
+
+test "gemma4 with experts has the oracle's bits" {
+    let first: [u32; 12] = [
+        0x3f971618, 0xbcb7f46e, 0xbfa993c5, 0xbead9860, 0x3f3c8d80, 0xbf467a99,
+        0x3f882bc5, 0xbeacfdef, 0x3f888f58, 0x3e4cd7e3, 0x3fa73425, 0x3d13e0c5,
+    ]
+    let last: [u32; 12] = [
+        0x3fea4433, 0xbcc8ab5e, 0xbf789542, 0xbf182b8c, 0x3f8b206b, 0xbf09bd79,
+        0x3f38389a, 0xbf98493b, 0x3fa5046f, 0xbef5c533, 0x3f93aff7, 0x3f249c37,
+    ]
+    provide { std.tasks.PoolTasks } { family_check(family_gemma_moe(), first, last)? }
+}
+
+test "deepseek41 has the oracle's bits" {
+    let first: [u32; 12] = [
+        0x3f0b8a4f, 0xbefa3f10, 0x3f5e79c1, 0xbf66af67, 0xbf36003b, 0x3f09c8c4,
+        0x3db10344, 0xbec07f72, 0xbf3da9c8, 0x3e30d270, 0xbf093d9e, 0x3ecd8937,
+    ]
+    let last: [u32; 12] = [
+        0x3f878efa, 0x3db52410, 0x3f1e80b8, 0xbf896f42, 0xbf6b25bc, 0x3fb966f7,
+        0x3eed734d, 0xbedf3c06, 0x3e9711a2, 0xbf494b66, 0xbeaf269a, 0xbe418c7c,
+    ]
+    provide { std.tasks.PoolTasks } { family_check(family_deepseek(), first, last)? }
+}
+
+test "a long run forgets old rows and answers like a fresh one" {
+    // Both runs see the same tokens; one takes them a few at a time, so that
+    // its sliding windows are cut at other places.
+    provide { std.tasks.PoolTasks } {
+        for file in [family_gemma_e(), family_deepseek()] {
+            let m = any_load(gguf_parse(file)?, false)?
+            let toks: Vec<u64> = [(i * 5 + 1) % 12 for i in 0u64..300]
+            let (s1, s2) = (any_state(m, .F32), any_state(m, .F32))
+            let a = any_feed(m, mut s1, toks)
+            let b: Vec<f32> = Vec.new()
+            for i in 0u64..50 { b = any_feed(m, mut s2, toks[6 * i..6 * i + 6]) }
+            for i in 0..12 { assert std.f32.abs(a[i] - b[i]) < 0.0001 }
+        }
+    }
+}
+
+test "rows in groups of eight: sums, cuts and positions" {
+    let c = own_rows(3)
+    for i in 0u64..100 { own_rows_push(mut c, [i.to_f32(), 1.0, 2.0]) }
+    assert own_rows_dots(c, [1.0, 10.0, 100.0], 5, 23) == [i.to_f32() + 210.0 for i in 5u64..23]
+    own_rows_trim(mut c, 10)
+    assert c.from == 88 && c.n == 12
+    assert own_rows_dots(c, [1.0, 10.0, 100.0], 90, 100) == [i.to_f32() + 210.0 for i in 90u64..100]
+    own_rows_push(mut c, [7.0, 0.0, 0.0])
+    assert own_rows_dots(c, [2.0, 0.0, 0.0], 99, 101) == [198.0, 14.0]
+    let o: [f32; 3] = [1.0, 1.0, 1.0]
+    own_rows_axpy(c, 100, 2.0, mut o)
+    assert o == [15.0, 1.0, 1.0]
+}
+
+test "n-gram rows of deepseek41: a hidden token hides the ones before it" {
+    let e = DsEngramConfig { layers: [2], ngram: 2, heads_per_ngram: 2, head_dim: 4, multipliers: [3, 5], offsets: [0, 100], primes: [97, 89], pad_id: 1, token_map: [10, 11, -1, 13] }
+    // 13 * 3 ^ 10 * 5, and 13 * 3 ^ 11 * 5 where the token before is hidden.
+    assert dsm_gram_rows(e, [0, 3], 0, 1) == [21, 121]
+    assert dsm_gram_rows(e, [2, 3], 0, 1) == [16, 116]
+    assert dsm_gram_rows(e, [3], 0, 0) == [16, 116]
+    assert dsm_gram_rows(e, [0, 9], 0, 1) == [22, 122]
+}
+
+// The message of a failed load, or "" when it loads.
+priv fn any_error(move bytes: Vec<u8>) -> str {
+    try {
+        let _ = any_load(gguf_parse(bytes)?, false)?
+        ""
+    } catch {
+        RuntimeError.Msg { msg } => msg,
+        GgufError.Msg { msg } => msg,
+        GgufError.Truncated => "truncated",
+    }
+}
+
+test "families of their own: what does not load, and why" {
+    assert any_error(tiny_gguf("gemma4", "")).starts_with("gemma4: ")
+    assert any_error(tiny_gguf("deepseek41", "")).starts_with("deepseek41: ")
+}
+
+test "info names the facts of the families of their own" {
+    let s = cli_info_text(gguf_parse(family_gemma_moe())?)?
+    assert s.contains("architecture  gemma4\nlayers        3 (2 with a window of 4 tokens)\n")
+    assert s.contains("experts       3, 2 per token\n")
+    assert s.contains("runs here     yes, on the CPU, text only\n")
+    s = cli_info_text(gguf_parse(family_gemma_e())?)?
+    assert s.contains("1 sharing keys and values") && s.contains("embedding     8 and 4 per layer\n")
+    s = cli_info_text(gguf_parse(family_deepseek())?)?
+    assert s.contains("layers        4 (a window of 3 tokens, 1 with n-gram embeddings)\n")
+    assert s.contains("runs here     yes, on the CPU, text only\n")
+}
+
+test "chat: the empty thought of gemma4, and deepseek41 without a template" {
+    let g = gguf_parse(family_gemma_moe())?
+    assert cli_chat_prompt(g, "Hi", false)?.ends_with("<|turn>model\n<|channel>thought\n<channel|>")
+    let d = cli_chat_prompt(gguf_parse(family_deepseek())?, "Hi", false)?
+    assert d.contains("Hi") && d.starts_with("<｜begin▁of▁sentence｜>")
+}

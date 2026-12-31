@@ -52,6 +52,15 @@ python3 tools/parity.py --emerald ./emeraldstrata \
     --oracle ../oracle/target/release/rustingstrata --synthetic MODEL.gguf
 ```
 
+The Rust `score` command does not take Gemma 4 and DeepSeek. For those, build the small program that asks the Rust engine directly, and name it. `--synthetic` then covers them too:
+
+```sh
+(cd tools/reference && cargo build --release)
+python3 tools/parity.py --emerald ./emeraldstrata \
+    --oracle ../oracle/target/release/rustingstrata \
+    --reference tools/reference/target/release/reference --synthetic MODEL.gguf
+```
+
 For a tokenizer alone, a model's metadata is enough, and only that much is downloaded:
 
 ```sh
