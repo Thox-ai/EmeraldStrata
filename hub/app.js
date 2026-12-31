@@ -22,6 +22,13 @@ const status = (t) => { $('status').textContent = t; };
 const gb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`);
 const count = (n) => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n ?? 0);
 const path = (s) => s.split('/').map(encodeURIComponent).join('/');
+// Safetensors that are already compressed. llama.cpp converts only the original weights.
+const packed = (m) => Boolean(m.config?.quantization_config || m.config?.quantization) || /mlx|gptq|awq|exl\d|bnb|[-_](fp8|int[48]|[2-8]bit)\b/i.test(m.id);
+// Small models of the families that run, by their makers or a known converter. Built in, so the page opens ready.
+const START = {
+  gguf: [['Qwen/Qwen3-0.6B-GGUF', '640 MB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB'], ['Qwen/Qwen3-1.7B-GGUF', '1.8 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['Qwen/Qwen3-4B-GGUF', '2.5 GB'], ['Qwen/Qwen3-8B-GGUF', '5 GB']],
+  source: [['Qwen/Qwen3-0.6B', '1.5 GB'], ['Qwen/Qwen3.5-0.8B', '1.7 GB'], ['Qwen/Qwen3-1.7B', '4.1 GB'], ['Qwen/Qwen3-4B', '8.1 GB'], ['Qwen/Qwen3.5-4B', '9.3 GB'], ['Qwen/Qwen3-8B', '16.4 GB']],
+};
 const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
 const request = (id, arch) => `${REPO}/issues/new?${new URLSearchParams({ template: 'model-request.yml', title: `Model request: ${id}`, model: `${HUB}/${id}`, architecture: arch ?? '' })}`;
 let turn = 0; // The newest request wins; older answers are dropped.
@@ -47,36 +54,38 @@ function closeDetail() {
   for (const b of document.querySelectorAll('.model[aria-current]')) b.removeAttribute('aria-current');
 }
 
-// With no words, show popular models that run, so the page is useful at once.
+function row(id, ok, note) {
+  const [owner, name] = id.split('/');
+  const b = el('button', { type: 'button', className: 'model' }, icon(ok ? 'yes' : 'no', ok ? 'ok' : 'no'),
+    el('span', {}, el('b', { textContent: name ?? owner }), el('small', { textContent: note(owner) })), icon('next'));
+  b.onclick = () => { b.setAttribute('aria-current', 'true'); guard(() => open(id, b)); };
+  return el('li', {}, b);
+}
+
 async function search(q) {
   const my = ++turn, ready = kind() === 'gguf';
   closeDetail();
-  $('listname').textContent = q ? 'Results' : ready ? 'Popular models that run' : 'Popular models to convert';
+  $('listname').textContent = q ? 'Results' : 'Good places to start';
+  if (!q) { status(''); $('results').replaceChildren(...START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`))); return; }
   $('results').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'skel' }, el('i'), el('i'))));
-  status(q ? 'Searching' : 'Loading');
-  const p = new URLSearchParams({ search: q || 'qwen3', limit: '30', sort: 'downloads', direction: '-1' });
+  status('Searching');
+  const p = new URLSearchParams({ search: q, limit: '30', sort: 'downloads', direction: '-1' });
   p.append('filter', ready ? 'gguf' : 'safetensors');
   for (const x of ['downloads', 'gated', 'pipeline_tag', ready ? 'gguf' : 'config']) p.append('expand[]', x);
   let list;
   try { list = await api(`/api/models?${p}`); } catch (e) { if (my === turn) $('results').replaceChildren(); throw e; }
   if (my !== turn) return;
-  let judged = list.map((m) => {
+  const judged = list.map((m) => {
     const c = classOf(m), arch = ready ? m.gguf?.architecture : CONVERTS[c], a = archVerdict(arch);
     const scores = SCORES.includes(m.pipeline_tag) || /embed|rerank/i.test(m.id);
-    const ok = a.ok && !scores && (ready || !m.gated);
-    const why = ok ? a.name : scores ? 'Scores text, does not write it' : a.ok ? 'Asks for permission first' : arch || c ? `${arch ? a.name : c} does not run yet` : 'Family not listed';
+    const small = !ready && packed(m), ok = a.ok && !scores && !small && (ready || !m.gated);
+    const why = ok ? a.name : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok ? 'Asks for permission first' : arch || c ? `${arch ? a.name : c} does not run yet` : 'Family not listed';
     return { m, ok, why };
   });
-  judged = q ? judged.sort((a, b) => b.ok - a.ok) : judged.filter((x) => x.ok).slice(0, 8);
+  judged.sort((a, b) => b.ok - a.ok);
   const good = judged.filter((x) => x.ok).length;
-  status(!q ? '' : !list.length ? 'No models match. Try fewer words.' : `${good} of ${list.length} ${ready ? 'look ready to run' : 'can be converted'}`);
-  $('results').replaceChildren(...judged.map(({ m, ok, why }) => {
-    const [owner, name] = m.id.split('/');
-    const b = el('button', { type: 'button', className: 'model' }, icon(ok ? 'yes' : 'no', ok ? 'ok' : 'no'),
-      el('span', {}, el('b', { textContent: name ?? owner }), el('small', { textContent: `${why}. By ${owner}, ${count(m.downloads)} downloads` })), icon('next'));
-    b.onclick = () => { b.setAttribute('aria-current', 'true'); guard(() => open(m.id, b)); };
-    return el('li', {}, b);
-  }));
+  status(!list.length ? 'No models match. Try fewer words.' : `${good} of ${list.length} ${ready ? 'look ready to run' : 'can be converted'}`);
+  $('results').replaceChildren(...judged.map(({ m, ok, why }) => row(m.id, ok, (o) => `${why}. By ${o}, ${count(m.downloads)} downloads`)));
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +171,7 @@ async function check(id, f, top, rest) {
   }));
   const fill = (v) => { const n = `emeraldstrata-${VERSION}-${v}`; get.replaceChildren(codeBlock(`curl -LO ${REPO}/releases/download/v${VERSION}/${n}.tar.gz\ntar xzf ${n}.tar.gz\ncd ${n}`), el('p', { className: 'hint', textContent: v === 'macos-arm64' ? 'For Apple silicon with macOS 15 or later.' : 'For x86-64 with AVX2 and glibc 2.34 or later.' })); };
   fill(mac() ? 'macos-arm64' : 'linux-x86_64');
-  rest.replaceChildren(facts([['Family', j.name], ['Download', gb(h.total)], ['Memory for good speed', `${gb(h.total)} free`], ['Weights', kinds.join(', ')]]),
+  rest.replaceChildren(facts([['Family', j.name], ['Download', gb(h.total)], ['Free memory', `${gb(h.total)} for full speed`], ['Weight formats', kinds.length > 3 ? `${kinds.slice(0, 3).join(', ')} and ${kinds.length - 3} more` : kinds.join(', ')]]),
     el('h3', { textContent: 'Run it on your computer' }),
     el('ol', { className: 'steps' },
       el('li', {}, el('span', { textContent: 'Get EmeraldStrata' }), os, get),
@@ -183,13 +192,14 @@ function convertView(show, m) {
   const bytes = (m.siblings ?? []).filter((f) => f.rfilename.endsWith('.safetensors')).reduce((s, f) => s + (f.size ?? 0), 0);
   const license = m.cardData?.license, big = bytes * 2.6 > 45e9, flavor = big ? 'cpu-xl' : 'cpu-upgrade';
   const stop = SCORES.includes(m.pipeline_tag) ? 'It scores or indexes text instead of writing it, and EmeraldStrata only writes text.'
+    : packed(m) ? 'These weights are already compressed. Pick the original model instead.'
     : !license ? 'The model page names no license, so a copy cannot be published.' : bytes * 2.6 > 950e9 ? 'The model is too large for this converter.' : '';
   if (stop) return show(verdict('not', 'no', 'Can’t convert it here', stop));
   const others = `${HUB}/models?${new URLSearchParams({ other: `base_model:quantized:${m.id}` })}`;
   const intro = [verdict('yes', 'convert', 'Yes, after converting', `${RUNS[arch]} runs. This page has only the original weights.`),
     el('p', { className: 'hint' }, 'Someone may have done it already. ', link(others, 'See converted copies'), '.')];
   const s = session(), price = big ? '$1.00' : '$0.03';
-  const terms = facts([['Original', gb(bytes)], ['Runs on', 'Your Hugging Face account'], ['Price', `${price} an hour, last we checked`], ['License', license]]);
+  const terms = facts([['Original', gb(bytes)], ['Runs on', 'Your Hugging Face account'], ['Price', `About ${price} an hour`], ['License', license]]);
   if (!s) {
     const go = button('primary', 'login', 'Sign in to convert'), note = el('p', { role: 'status', className: 'hint' });
     go.disabled = !canSignIn();
@@ -322,7 +332,8 @@ $('search').onsubmit = (e) => {
   e.preventDefault();
   const q = $('q').value.trim().replace(/^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\//, '').replace(/\/(tree|blob|resolve)\/.*$/, '').replace(/[?#].*$/, '').replace(/\/$/, '');
   $('q').blur();
-  guard(() => search(q));
+  // A full name or a link opens that model at once.
+  guard(async () => { await search(q); if (/^[\w.-]+\/[\w.-]+$/.test(q)) await open(q); });
 };
 for (const r of document.querySelectorAll('input[name=kind]')) r.onchange = () => $('search').requestSubmit();
 for (const i of document.querySelectorAll('[data-i]')) i.replaceWith(icon(i.dataset.i));

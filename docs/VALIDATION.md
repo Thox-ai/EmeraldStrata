@@ -73,6 +73,8 @@ Built from commit `f76617cf`, which carries the tag `v0.1.4`.
 
 On Hugging Face's own machines, the job then converted Qwen3-0.6B to Q4_K_M, ran it in EmeraldStrata 0.1.4 and published it to a private page, in three and a half minutes on `cpu-upgrade`. That was commit `ad8a78bd`. An earlier run stopped at publishing, because the converter's packages replaced the upload library; they now have a Python of their own. The job was started through the Hugging Face API, not from the page, so signing in on the page was not tried.
 
+The page was rebuilt the same night, after Tommy Xaypanya opened it on an iPhone and saw it without its styles. A private Space cannot load a second file inside Hugging Face's frame when the browser blocks third-party cookies, so the page is now one file. It was tested in Chrome inside a frame on another address, with every other file refused, in light and dark, at 393 and 1280 px. Search, checking, the move of sign-in to its own tab, and the conversion screens (finished, failed, no credit) were run, the last three with the job service simulated. It was not run in Safari here.
+
 ### The 0.1.3 release files
 
 Built from commit `ec230799`, which carries the tag `v0.1.3`.

@@ -399,3 +399,7 @@ Policy: THOX-REPO-001 v1.0
 ## Repository Standard compliance (2026-12-29 pass)
 
 Partial compliance, reported as partial. Present: description, topics, README per Section 3 order, NOTICE, USER_GUIDE, QUICKSTART, previews folder (policy only, no images — nothing has shipped), DEVELOPMENT, HANDOFF. Exceptions: (1) license file is `LICENSE.md` (RustingStrata License 1.0) rather than a THOX-standard `LICENSE` — required by the upstream license, which mandates same-license distribution; (2) previews contain no screenshots because no product has shipped; (3) no formal release, because no version has shipped; (4) founder report email and SharePoint archive are handled by Sadie outside this lane.
+
+## The model check page
+
+`hub/` is the source of the Space `Thox-ai/EmeraldStrata-Model-Check` (private). Edit the sources, run `python3 hub/build.py COMMIT` with a pushed commit that holds `hub/fonts` and `hub/job`, and upload `hub/dist/index.html` as `index.html`. Keep it one file and under 64 KB; `hub/build.py` says why. After changing `hub/job/convert.py`, push first, then build, because the page checks the script's checksum.
