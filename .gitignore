@@ -14,3 +14,4 @@ __pycache__/
 /emeraldstrata
 *.gguf
 /dist/
+/site/dist/

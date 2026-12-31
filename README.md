@@ -15,7 +15,7 @@
 [![Upstream: RustingStrata 1.9.1](https://img.shields.io/badge/upstream-RustingStrata%201.9.1-3F3F46)](https://github.com/RustingStudio/RustingStrata)
 [![Status: rewrite in progress](https://img.shields.io/badge/status-rewrite%20in%20progress-B45309)](#status)
 
-[Quick start](#quick-start) · [Status](#status) · [User guide](docs/USER_GUIDE.md) · [Validation](docs/VALIDATION.md) · [Development](docs/DEVELOPMENT.md)
+[Website](https://thox-ai.github.io/EmeraldStrata/) · [Quick start](#quick-start) · [Status](#status) · [User guide](docs/USER_GUIDE.md) · [Validation](docs/VALIDATION.md) · [Development](docs/DEVELOPMENT.md)
 
 </div>
 
@@ -101,6 +101,7 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 | `emerald/src/spv_data_*.emerald` | Generated shader tables, 52 MB of the tree |
 | `tools/` | `gate.sh` checks, tests and builds; `parity.py` compares engines; `gguf_header.py` cuts a model file down to its tokenizer; `package.sh` makes a release archive |
 | `hub/` | A page for Hugging Face that checks whether a model runs, and converts one |
+| `site/` | The [landing page](https://thox-ai.github.io/EmeraldStrata/); `site/build.py` builds and publishes it |
 | `docs/` | Guides, and the upstream Rust documentation for reference |
 
 ## Documentation

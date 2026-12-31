@@ -2,6 +2,15 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-31: a landing page on GitHub Pages (Odette Lark)
+
+Tommy Xaypanya asked for a landing page using GitHub.
+
+- **Source in `site/`, published to `gh-pages`.** Serving `docs/` instead would have published the upstream Rust guides as if they were ours. There is no Actions workflow of our own.
+- **The build reads the version and the comparison figures from the repository.** It stops if a figure is missing or a difference is not 0, so the page cannot claim more than the validation report.
+- **It says what does not run.** The missing model families, GPUs and server are on the page, with a link to the Rust engine.
+- **No analytics, and no files from other sites.**
+
 ## 2026-12-30: release 0.1.4, faster prompts, and a path for models (Odette Lark)
 
 Tommy Xaypanya said go on prompt speed, and asked how the community can bring its own models.
