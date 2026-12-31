@@ -60,12 +60,12 @@ Most of these files hold only the metadata of the published model, cut out by `t
 
 ### The 0.1.2 release files
 
-Built from commit `20675176`, whose engine is the one the tag `v0.1.2` carries. Later commits changed only documents.
+Built from commit `3ff3d57e`, which carries the tag `v0.1.2`.
 
 | Archive | SHA-256 | Checked |
 |---|---|---|
-| `emeraldstrata-0.1.2-linux-x86_64.tar.gz` | `d28ab61cb64c5f637d07f6fb22cfce00efb474ada09685fe8e47e96a005f3422` | `parity.py` with `--fast-cpu` on all 32 models, and in the default mode on the 27 synthetic ones: no bit differs. A build of the same engine passed the default mode on the five real models |
-| `emeraldstrata-0.1.2-macos-arm64.tar.gz` | `859cdc15d260493aa93d5ca1e2808d515f5bc1f5c770ea58821a740e9e576e9a` | 716 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's in both modes |
+| `emeraldstrata-0.1.2-linux-x86_64.tar.gz` | `87d965fab0db903eec46b3fe73b14456b8dc1aa55ae8e0e9d34e0421e0be06bb` | `parity.py` with `--fast-cpu` on all 32 models, and in the default mode on the 27 synthetic ones: no bit differs. A build of the same engine passed the default mode on the five real models. The published copy was downloaded again: its checksum matches, and it answers a prompt |
+| `emeraldstrata-0.1.2-macos-arm64.tar.gz` | `630286ae14ea28e61a00feb3be4e379dc6a0d5bf2b4bf6b1615d76538f1ea403` | 716 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's in both modes |
 
 ### The 0.1.1 release files
 
