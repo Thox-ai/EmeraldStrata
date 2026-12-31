@@ -1,21 +1,27 @@
-"""Fold the page into one file, dist/index.html.
+"""Build the page in two steps, because the second one names the commit that holds the first.
 
-Run: python3 hub/build.py COMMIT   (a pushed commit that holds hub/fonts and hub/job)
+    python3 hub/build.py assets COMMIT   dist/page.css and dist/page.js; COMMIT is pushed and holds hub/job
+    git commit and push
+    python3 hub/build.py page COMMIT     dist/index.html; COMMIT is pushed and holds the two files above
 
 Hugging Face shows a Space in a frame. While the Space is private, a browser that
-blocks third-party cookies (every iPhone) cannot load a second file from it, so the
-styles and the script have to be inside the page. The three fonts come from
-this public repository through jsDelivr, and the conversion script from GitHub.
-esbuild, through npx, shortens the script so that the page fits in one upload.
+blocks third-party cookies (every iPhone) cannot load a second file from it. So the
+Space holds index.html alone, and the style, script and fonts come from this public
+repository through jsDelivr. The page names one commit and the SHA-384 of the style and
+the script, so a browser refuses a file that was changed. The conversion script comes
+from GitHub and is checked by its SHA-256. esbuild, through npx, shortens the script.
 """
+import base64
 import hashlib
+import json
 import pathlib
 import re
 import subprocess
 import sys
 
 HUB = pathlib.Path(__file__).resolve().parent
-LIMIT = 64 * 1024
+DIST = HUB / "dist"
+CDN = "https://cdn.jsdelivr.net/gh/Thox-ai/EmeraldStrata"
 ESBUILD = "esbuild@0.28.2"
 
 
@@ -25,31 +31,38 @@ def module(name, exports, needs=""):
     return f"const {{ {', '.join(exports)} }} = (() => {{\n{code}\nreturn {{ {', '.join(exports)} }};\n}})();\n"
 
 
-def main():
-    ref = sys.argv[1]
-    if not re.fullmatch(r"[0-9a-f]{40}", ref):
-        sys.exit("give the full commit id")
-    style = (HUB / "style.css").read_text().replace("{assets}", f"https://cdn.jsdelivr.net/gh/Thox-ai/EmeraldStrata@{ref}/hub/fonts")
+def assets(ref):
+    style = (HUB / "style.css").read_text().replace("{assets}", "../fonts")
     style = re.sub(r"\s*\n\s*", "\n", re.sub(r"/\*.*?\*/", "", style, flags=re.S)).strip()
     job = (HUB / "job" / "convert.py").read_bytes()
     app = re.sub(r"^import .*?;\n", "", (HUB / "app.js").read_text(), flags=re.M)
     app = app.replace("{job}", f"https://raw.githubusercontent.com/Thox-ai/EmeraldStrata/{ref}/hub/job/convert.py").replace("{jobsha}", hashlib.sha256(job).hexdigest())
-    script = module("engine", ["archVerdict", "CONVERTS", "familyName", "judge", "PLANNED", "readHeader", "RUNS", "runsIn", "VERSION"]) \
+    logo = f"document.querySelector('.brand').innerHTML = {json.dumps((HUB / 'logo.svg').read_text().strip())};\n"
+    script = logo + module("engine", ["archVerdict", "CONVERTS", "familyName", "judge", "PLANNED", "readHeader", "RUNS", "runsIn", "VERSION"]) \
         + module("oauth", ["canSignIn", "finishSignIn", "inFrame", "ownTab", "session", "signIn", "signOut", "wanted", "wantsSignIn"]) + app
-    script = "\n".join(x.strip() for x in script.split("\n") if x.strip() and not re.match(r"\s*//", x))
-    script = subprocess.run(["npx", "--yes", ESBUILD, "--minify", "--charset=utf8", "--target=es2022", "--format=esm"], input=script, capture_output=True, text=True, check=True).stdout.strip()
-    if "</script" in script:
-        sys.exit("the script would end the page early")
-    page = (HUB / "index.html").read_text().replace("<!--{logo}-->", (HUB / "logo.svg").read_text().strip()).replace("/*{style}*/", style).replace("/*{script}*/", script)
-    if "{assets}" in page or "{job" in page:
+    script = subprocess.run(["npx", "--yes", ESBUILD, "--minify", "--target=es2022", "--format=esm"], input=script, capture_output=True, text=True, check=True).stdout
+    if "{assets}" in style or "{job" in script:
         sys.exit("a placeholder was left")
-    out = HUB / "dist" / "index.html"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(page)
-    size = len(page.encode())
-    print(f"{out} {size} bytes, sha256 {hashlib.sha256(page.encode()).hexdigest()}")
-    if size > LIMIT:
-        sys.exit(f"over the {LIMIT}-byte limit for one upload")
+    DIST.mkdir(exist_ok=True)
+    (DIST / "page.css").write_text(style + "\n")
+    (DIST / "page.js").write_text(script)
+
+
+def page(ref):
+    text = (HUB / "index.html").read_text()
+    for name in ("page.css", "page.js"):
+        digest = base64.b64encode(hashlib.sha384((DIST / name).read_bytes()).digest()).decode()
+        text = text.replace("{%s}" % name, f'"{CDN}@{ref}/hub/dist/{name}" integrity="sha384-{digest}" crossorigin="anonymous"')
+    if "{page" in text:
+        sys.exit("a placeholder was left")
+    (DIST / "index.html").write_text(text)
+    print(f"index.html {len(text.encode())} bytes, sha256 {hashlib.sha256(text.encode()).hexdigest()}")
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("assets", "page") or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[2]):
+        sys.exit(__doc__)
+    {"assets": assets, "page": page}[sys.argv[1]](sys.argv[2])
 
 
 if __name__ == "__main__":

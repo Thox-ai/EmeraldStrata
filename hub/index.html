@@ -5,19 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Will it run in EmeraldStrata?</title>
 <meta name="description" content="Find a Hugging Face model, see whether EmeraldStrata runs it, or convert one on your own account.">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://huggingface.co https://cdnjs.cloudflare.com/ajax/libs/iframe-resizer/; style-src 'unsafe-inline'; font-src https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://huggingface.co https://cdn.jsdelivr.net/gh/Thox-ai/ https://cdnjs.cloudflare.com/ajax/libs/iframe-resizer/; style-src 'unsafe-inline' https://cdn.jsdelivr.net/gh/Thox-ai/; font-src https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
 <script>
 // The theme comes from Hugging Face when it says, otherwise from the device.
 (() => { const t = new URLSearchParams(location.search).get('__theme'), m = matchMedia('(prefers-color-scheme: light)');
   const set = () => { document.documentElement.dataset.theme = t === 'light' || t === 'dark' ? t : m.matches ? 'light' : 'dark'; };
   set(); m.addEventListener('change', set); })();
 </script>
-<style>/*{style}*/</style>
+<link rel="stylesheet" href={page.css}>
 </head>
 <body>
 <a class="skip" href="#q">Skip to search</a>
 <header class="bar">
-  <a class="brand" href="https://www.thox.ai" target="_blank" rel="noopener" aria-label="THOX.ai"><!--{logo}--></a>
+  <a class="brand" href="https://www.thox.ai" target="_blank" rel="noopener" aria-label="THOX.ai"></a>
   <nav>
     <a class="btn ghost" href="https://github.com/Thox-ai/EmeraldStrata/releases" target="_blank" rel="noopener"><i class="ic" data-i="download"></i>Get EmeraldStrata</a>
     <button id="account" class="btn secondary" type="button"></button>
@@ -52,7 +52,7 @@
     </div>
     <div>
       <h2>Missing your model?</h2>
-      <p>Llama, Mistral and Gemma don’t run yet. Converting a file can’t change that, because each family needs its own code in the engine. Our guide shows how to add one.</p>
+      <p>Llama, Mistral and Gemma don’t run in EmeraldStrata yet. You can convert many of them for llama.cpp here, but EmeraldStrata needs its own code for each family. Our guide shows how to add one.</p>
       <p class="acts"><a class="btn secondary" href="https://github.com/Thox-ai/EmeraldStrata/blob/main/docs/ADD_A_MODEL.md" target="_blank" rel="noopener"><i class="ic" data-i="book-open"></i>Read the guide</a></p>
     </div>
   </section>
@@ -61,6 +61,6 @@
   <p>This page has no server. It reads model files straight from Hugging Face. If you sign in, that stays in your browser and in the job you start.</p>
   <p>EmeraldStrata is an early, CPU-only preview by <a href="https://www.thox.ai" target="_blank" rel="noopener">THOX.ai</a>. Uses RustingStrata by Vasyl Trefilov. <a href="https://github.com/Thox-ai/EmeraldStrata" target="_blank" rel="noopener">Source</a></p>
 </footer>
-<script type="module">/*{script}*/</script>
+<script type="module" src={page.js}></script>
 </body>
 </html>

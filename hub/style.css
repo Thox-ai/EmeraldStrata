@@ -32,7 +32,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 
 .bar, main, footer { max-width: 1120px; margin: 0 auto; padding-inline: max(20px, env(safe-area-inset-left)); }
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 14px; }
-.brand { color: var(--fg); display: block; border-radius: 6px; }
+.brand { color: var(--fg); display: block; height: 38px; border-radius: 6px; }
 .brand svg { display: block; height: 38px; width: auto; }
 nav { display: flex; gap: 8px; min-width: 0; }
 

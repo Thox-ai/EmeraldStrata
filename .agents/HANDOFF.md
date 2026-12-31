@@ -404,4 +404,4 @@ Partial compliance, reported as partial. Present: description, topics, README pe
 
 ## The model check page
 
-`hub/` is the source of the Space `Thox-ai/EmeraldStrata-Model-Check` (private). Edit the sources, run `python3 hub/build.py COMMIT` with a pushed commit that holds `hub/fonts` and `hub/job`, and upload `hub/dist/index.html` as `index.html`. Keep it one file and under 64 KB; `hub/build.py` says why. After changing `hub/job/convert.py`, push first, then build, because the page checks the script's checksum.
+`hub/` is the source of the Space `Thox-ai/EmeraldStrata-Model-Check` (private). Edit the sources and push. Then build in two steps, as `hub/build.py` explains: `assets` with the pushed commit, push the result, and `page` with that commit. Upload only `hub/dist/index.html`, as `index.html`; it loads the rest from this repository at the pinned commit.
