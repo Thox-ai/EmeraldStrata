@@ -58,6 +58,19 @@ The seven small architecture models have rows too short for the integer kernels,
 
 Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
 
+### The 0.1.4 release files
+
+Built from commit `f76617cf`, which carries the tag `v0.1.4`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.4-linux-x86_64.tar.gz` | `fb0e3f013df4c1eb687c4505202093e5e36b2b364009238b8d47fd4d2d725d2a` | `parity.py` on all 32 models, in both modes: no bit differs |
+| `emeraldstrata-0.1.4-macos-arm64.tar.gz` | `014f40e3db41c896048d31b225c186288ddd691d9ac76806ade131027f78dd9a` | 719 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's in both modes |
+
+### The model check and the conversion job
+
+`hub/engine.js` gave the same answer as the engine's `info` on 12 files: six that run and six that do not. The page was used in Chrome against live Hugging Face pages, with the job service simulated. The conversion job ran here in full for Qwen3-0.6B in Q8_0, without publishing. For Q4_K_M, the quantizing step and the engine's check ran, on a file made from Q8_0. A job on Hugging Face's own machines, signing in, and publishing were not tried.
+
 ### The 0.1.3 release files
 
 Built from commit `ec230799`, which carries the tag `v0.1.3`.
