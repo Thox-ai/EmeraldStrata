@@ -12,7 +12,7 @@ Tommy Xaypanya said go on more model families.
 - **One difference from the original, on purpose.** For a reply without thinking, it ends every Gemma 4 prompt with an empty thought. The E2B and E4B models then think aloud in the reply. Their own template leaves the empty thought out, and so does this engine.
 - **One oddity kept.** For a single token the original computes DeepSeek's activation in another order than for a batch, and the last bit differs. This engine does the same, because equal bits are the test.
 - **Old attention rows are dropped** once a layer's sliding window has passed them. The original keeps them all.
-- **The real DeepSeek was compared here, not on rented hardware.** A prompt uses a small part of the 234 GB, so only the parts that were read were downloaded.
+- **The real DeepSeek was compared here, not on rented hardware.** A prompt uses a small part of the 233 GB, so only the parts that were read were downloaded.
 
 ## 2026-12-31: release 0.1.5, Qwen4 (Odette Lark)
 

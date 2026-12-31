@@ -9,7 +9,7 @@
 [![Last commit](https://img.shields.io/github/last-commit/Thox-ai/EmeraldStrata/main?color=05A451)](https://github.com/Thox-ai/EmeraldStrata/commits/main)
 [![Release: 0.1.6, CPU preview](https://img.shields.io/badge/release-0.1.6%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.6)
 [![THOX.ai](https://img.shields.io/badge/THOX.ai-05A451)](https://thox.ai)
-[![Tests: 722 passing](https://img.shields.io/badge/tests-722%20passing-05A451)](docs/VALIDATION.md)
+[![Tests: 733 passing](https://img.shields.io/badge/tests-733%20passing-05A451)](docs/VALIDATION.md)
 [![Parity: bit-identical on CPU](https://img.shields.io/badge/CPU%20parity-bit--identical-05A451)](docs/VALIDATION.md)
 [![Emerald, Blood engine 0.0.26](https://img.shields.io/badge/Emerald-Blood%20engine%200.0.26-3F3F46)](https://github.com/ttracx/emerald)
 [![Upstream: RustingStrata 1.9.1](https://img.shields.io/badge/upstream-RustingStrata%201.9.1-3F3F46)](https://github.com/RustingStudio/RustingStrata)
@@ -73,7 +73,7 @@ tools/gate.sh build
 | GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
 | CUDA, Vulkan and HIP | Policy and tables are ported. No GPU code runs |
 | HTTP server, chat page, vision, tools | Request handling is ported and tested in parts. They do not run |
-| Speed | With `--fast-cpu`, five small models wrote 15 to 18 tokens a second on two cores, and read a prompt at 59 to 93. On an M4 Pro Mac, one of them wrote 57.6. The default, accurate mode wrote 3 to 5 |
+| Speed | With `--fast-cpu`, five small models wrote 15 to 18 tokens a second on two cores, and read a prompt at 59 to 93. On an M4 Pro Mac, one of them wrote 57.6. The default, accurate mode wrote 3 to 5. Gemma 4 E2B wrote 4.0 on the two cores, against 5.4 in Rust |
 
 If you need those today, use the Rust engine. It is kept unchanged on the [`rust-oracle-v1.9.1`](https://github.com/Thox-ai/EmeraldStrata/tree/rust-oracle-v1.9.1) branch. The order of the remaining work is in the [queue](docs/QUEUE.md).
 

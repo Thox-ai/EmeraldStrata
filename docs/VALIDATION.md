@@ -4,18 +4,18 @@ What was checked, how, and what was not. Everything here was run on 30 and 31 De
 
 | Check | Result |
 |---|---|
-| Tests in the language, Linux x86-64 | 722 of 722 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 722 of 722 pass |
-| Token ids against the Rust engine | 96 of 96 texts equal, on six models |
+| Tests in the language, Linux x86-64 | 733 of 733 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | 733 of 733 pass |
+| Token ids against the Rust engine | 160 of 160 texts equal, on ten models |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
-| Logits against the Rust engine, default mode | 13,321,728 compared, all bits equal |
+| Logits against the Rust engine, default mode | 19,929,344 compared, all bits equal |
 | Logits against the Rust engine, both with `--fast-cpu` | 13,321,728 compared, all bits equal |
 | Generated text against the Rust engine | Equal on 2 prompts of 40 tokens each, on two models |
-| Apple silicon against Linux | The `score` output file has the same SHA-256 on both (Qwen3-0.6B Q8_0, 303,872 logits), and a 40-token text is equal |
+| Apple silicon against Linux | The `score` output has the same SHA-256 on both, for Qwen3-0.6B Q8_0 (303,872 logits) and Gemma 4 E2B Q4_K_M (524,288) |
 
 ## Logits and tokens
 
-`tools/parity.py` gives both engines the same file and token ids, and compares every bit of every logit, once with a 32-bit KV cache and once with a 16-bit one. Rust ran its default CPU path. The whole table was then repeated with `--fast-cpu` given to both engines, and no bit differed there either. Each real model saw a prompt of about 80 tokens and six scored positions; each synthetic one saw 75 and 12. For 0.1.0 the prompts were 12 to 18 tokens.
+`tools/parity.py` gives both engines the same file and token ids, and compares every bit of every logit, once with a 32-bit KV cache and once with a 16-bit one. Rust ran its default CPU path. The whole table was then repeated with `--fast-cpu` given to both engines, and no bit differed there either. Each real model saw a prompt of about 80 tokens and six scored positions; each synthetic one saw 75 and 12. DeepSeek V4.1 Flash saw 6 and 2. For 0.1.0 the prompts were 12 to 18 tokens.
 
 | Model | Formats in the file | Tokens | Logits compared | Bits that differ |
 |---|---|---|---|---|
@@ -25,6 +25,11 @@ What was checked, how, and what was not. Everything here was run on 30 and 31 De
 | Qwen3-0.6B UD-IQ1_S | F32, IQ1_M, IQ1_S, IQ2_S, IQ2_XXS, IQ3_S, IQ3_XXS, Q2_K, Q5_K | 16 of 16 | 1,823,232 | 0 |
 | Qwen3.5-0.8B Q4_K_M (18 of 24 layers DeltaNet) | F32, Q4_K, Q5_K, Q6_K, Q8_0 | 16 of 16 | 2,979,840 | 0 |
 | Qwen4-35B-A3B UD-IQ1_S, 21.9 GB in two files (30 of 40 layers DeltaNet, 256 experts) | F32, F16, BF16, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ4_NL, Q4_K, Q5_K, Q8_0 | 16 of 16 | 2,979,840 | 0 |
+| Gemma 4 E2B Q4_K_M (per-layer embeddings, shared keys and values) | F32, BF16, Q4_K, Q5_K, Q6_K | 16 of 16 | 1,572,864 | 0 |
+| Gemma 4 26B-A4B UD-IQ2_XXS (mixture of experts) | F32, IQ2_S, IQ2_XXS, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0 | 16 of 16 | 1,572,864 | 0 |
+| Gemma 4 unified 0.8B tiny Q8_0 | F32, Q8_0 | 16 of 16 | 1,572,864 | 0 |
+| Gemma 4 unified 0.8B tiny Q2_K | F32, Q2_K, Q3_K, Q6_K | 16 of 16 | 1,572,864 | 0 |
+| DeepSeek V4.1 Flash UD-IQ1_S, 233 GB in five files | F32, BF16, IQ1_S, IQ2_XXS, IQ4_NL, Q5_K, Q6_K, Q8_0 | 2 of 2 | 258,560 | 0 |
 | Synthetic `qwen3`, tied head | F32, BF16 | | 2,304 | 0 |
 | Synthetic `qwen3moe` | F32, Q4_0 | | 2,304 | 0 |
 | Synthetic `minicpm5_moe` | F32, Q8_0 | | 2,304 | 0 |
@@ -36,6 +41,14 @@ What was checked, how, and what was not. Everything here was run on 30 and 31 De
 | Synthetic `qwen4exp`, two streams, no sparse attention | F32, Q4_0 | | 2,304 | 0 |
 | Synthetic `qwen4exp`, in several files | F32, Q8_0 | | 2,304 | 0 |
 | 20 synthetic `qwen3`, one per packed type | Q8_0, Q2_K to Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, IQ1 to IQ4 | | 46,080 | 0 |
+| 4 synthetic `gemma4`: per-layer embeddings, shared keys and values, values used as they are, experts | F32, Q8_0, Q4_0, BF16 | | 28,800 | 0 |
+| 4 synthetic `deepseek41` | F32, Q8_0, Q4_1, BF16, Q5_1 | | 28,800 | 0 |
+
+Gemma 4 and DeepSeek V4.1 keep a 32-bit KV cache and choose their arithmetic by matrix, so they have one mode and one count. The Rust `score` command does not take them, so `tools/reference` asks the Rust engine for the same numbers through its library, on its CPU path.
+
+The real DeepSeek V4.1 Flash is larger than this machine's disk. Both engines read it through a view that fetched each part from Hugging Face when it was first used. Its prompt was "The capital of Japan is", and both rank " Tokyo" first. That is one short text.
+
+The synthetic Gemma 4 and DeepSeek models were also compared with prompts of 1 to 700 tokens and in Q5_0 and F16, and the tiny Gemma 4 after 1,200 tokens. No bit differed. These runs are not in the totals.
 
 The synthetic models are small and random. They show that the arithmetic agrees, including expert routing, and say nothing about the quality of a real model of that kind.
 
@@ -61,6 +74,17 @@ Seven of the small architecture models have rows too short for the integer kerne
 | Qwen3 | GPT-2 with a split pattern | 8,908,168 | 0 |
 
 Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
+
+### The 0.1.6 release files
+
+Built from commit `7ed797f6`, which carries the tag `v0.1.6`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.6-linux-x86_64.tar.gz` | `1e6f3cd0c13fb54bf85dbd6d5bd3dcd6503a0cfc52c448b2cd6007af2f08a3f5` | `parity.py` on all 49 models, in both modes for the families that have two: no bit differs. The published copy was downloaded again: its checksum matches, and it answers a prompt |
+| `emeraldstrata-0.1.6-macos-arm64.tar.gz` | `474e9e9bcff9e51c4f548567093927a56c7e79684855b9af694ede9fe7916893` | 733 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's for Qwen3-0.6B in both modes, and for Gemma 4 E2B |
+
+The engine refuses a Gemma 4 file in MXFP4 and names the format. That was checked on a small made-up file.
 
 ### The 0.1.5 release files
 
@@ -206,6 +230,8 @@ On a Mac with an M4 Pro, 0.1.2 with `--fast-cpu` read an 8-token prompt at 136.2
 
 For 0.1.5: Qwen4-35B-A3B UD-IQ1_S on the same two cores, `--fast-cpu`, a 48-token prompt and 48 tokens. The file is larger than that machine's 15 GB of memory, and part of it was cached. 0.1.5 read the prompt at 7.3 tokens a second and wrote 3.0. Before experts ran side by side it wrote 2.7. Rust read it at 11.4 and wrote 4.4.
 
+For 0.1.6: Gemma 4 on the same two cores, a 31-token prompt and then 20 tokens one at a time, one run each. E2B Q4_K_M wrote 4.0 tokens a second here and 5.4 in Rust. 26B-A4B UD-IQ2_XXS wrote 2.6 here and 4.5 in Rust. DeepSeek V4.1 Flash was not timed.
+
 The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
 
 ## Memory
@@ -247,6 +273,11 @@ A file emptied while a command was using it stopped the command with a bus error
 | Qwen3.5-0.8B-Q4_K_M | `unsloth/Qwen3.5-0.8B-GGUF`, `6ab46149` | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
 | Qwen4-35B-A3B-UD-IQ1_S, part 1 | `unsloth/Qwen4-35B-A3B-GGUF` | `defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053` |
 | Same, part 2 | same | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| Gemma 4 E2B Q4_K_M | `unsloth/gemma-4-E2B-it-GGUF` | `740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8` |
+| Gemma 4 26B-A4B UD-IQ2_XXS | `unsloth/gemma-4-26B-A4B-it-GGUF` | `52f98e6fc6df62438dff8f57ac049f60b4c36acf93786b6aeeedc129acc02343` |
+| Gemma 4 unified 0.8B tiny, Q8_0 | `mradermacher/gemma-4-unified-0.8B-tiny-GGUF` | `509c45bdca183ea73ae1c1f248cce7f4e33d1b07e04fb1873f4ebb9321d12c78` |
+| Same, Q2_K | same | `929f391b3fc9c2194c628666b165cfb6175dd678e91f4311caf9551141daa0f7` |
+| DeepSeek V4.1 Flash UD-IQ1_S | `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` | Not computed; it was read in parts |
 | Gemma 4 E2B, metadata only | `unsloth/gemma-4-E2B-it-GGUF`, `0314792d`, `MTP/mtp-gemma-4-E2B-it-BF16.gguf` | `e36741883d402517b5a98ea7936d1901319d360b38c178889007d3237086319f` |
 | Raon-1 nano, metadata only | `KRAFTON/Raon-1-nano-gguf`, `680b8f82`, `raon-1-nano-F16.gguf` | `d2e62d33482b493de8e7141e7ac48a8abfcd7eca16c323fd9b196984873e073f` |
 | Mellum 2.1 12B-A2.5B, metadata only | `JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF`, `a7b59537`, `Mellum2.1-12B-A2.5B-Instruct-BF16.gguf` | `cda232b9be94d2e71229003df335381afc1cf1fa18ac990da9b2d891d24e8dcf` |
@@ -258,7 +289,8 @@ To repeat it, follow [Compare with the Rust engine](DEVELOPMENT.md#compare-with-
 ## Limits
 
 - **No GPU code runs**, so nothing here is evidence about CUDA, Vulkan or HIP.
-- **One real mixture-of-experts model was run**, Qwen4 35B, in one quantization. Qwen3.8-Flash-Next shares its code and was not run. The other expert families were compared on synthetic models only.
+- **Gemma 4 E4B, 12B and 31B were not run**, and DeepSeek V4.1 Flash on one short text only.
+- **Three real mixture-of-experts models were run**, Qwen4 35B, Gemma 4 26B and DeepSeek V4.1 Flash, each in one quantization. Qwen3.8-Flash-Next shares its code and was not run. The other expert families were compared on synthetic models only.
 - **Long contexts were compared once each.** 1,500 tokens on Qwen3-0.6B Q4_K_M and 400 on Qwen3.5-0.8B Q4_K_M, both with a 32-bit cache. Nothing longer was tried.
 - **Sampling with a temperature was not compared.** The parity runs are on logits and greedy text.
 - **Six tokenizer kinds were compared on real vocabularies**: Qwen, Gemma 4, Raon, Mellum 2 and both Sparks. The other split patterns load, but no file that uses them was checked.
