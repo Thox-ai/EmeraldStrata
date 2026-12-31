@@ -2,49 +2,65 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>EmeraldStrata Model Check</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Will it run in EmeraldStrata?</title>
 <meta name="description" content="Find a Hugging Face model, see whether EmeraldStrata runs it, or convert one on your own account.">
-<meta name="color-scheme" content="light dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://huggingface.co https://cdnjs.cloudflare.com/ajax/libs/iframe-resizer/; style-src 'self'; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co; base-uri 'none'; form-action 'none'">
-<link rel="stylesheet" href="style.css">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://huggingface.co https://cdnjs.cloudflare.com/ajax/libs/iframe-resizer/; style-src 'unsafe-inline'; font-src https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<script>
+// The theme comes from Hugging Face when it says, otherwise from the device.
+(() => { const t = new URLSearchParams(location.search).get('__theme'), m = matchMedia('(prefers-color-scheme: light)');
+  const set = () => { document.documentElement.dataset.theme = t === 'light' || t === 'dark' ? t : m.matches ? 'light' : 'dark'; };
+  set(); m.addEventListener('change', set); })();
+</script>
+<style>/*{style}*/</style>
 </head>
 <body>
-<header>
-  <a class="brand" href="https://www.thox.ai" target="_blank" rel="noopener" aria-label="THOX.ai"><b>THOX</b>.ai</a>
+<a class="skip" href="#q">Skip to search</a>
+<header class="bar">
+  <a class="brand" href="https://www.thox.ai" target="_blank" rel="noopener" aria-label="THOX.ai"><!--{logo}--></a>
   <nav>
-    <a href="https://github.com/Thox-ai/EmeraldStrata" target="_blank" rel="noopener">Source</a>
-    <a href="https://github.com/Thox-ai/EmeraldStrata/releases" target="_blank" rel="noopener">Get EmeraldStrata</a>
-    <button id="account" class="quiet" type="button" hidden></button>
+    <button id="account" class="btn ghost" type="button" hidden></button>
+    <a class="btn secondary" href="https://github.com/Thox-ai/EmeraldStrata/releases/latest" target="_blank" rel="noopener"><i class="ic" data-i="download"></i>Get EmeraldStrata</a>
   </nav>
 </header>
-<main>
-  <h1>Will it run in EmeraldStrata?</h1>
-  <p class="lead">EmeraldStrata runs standard GGUF models on your own computer. Find a model to check it. Most need no conversion.</p>
-  <form id="search" role="search">
-    <label for="q">Model name</label>
-    <div class="row"><input id="q" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="qwen3 4b, or owner/model"><button type="submit">Search</button></div>
-    <fieldset>
-      <legend>Show</legend>
-      <label><input type="radio" name="kind" value="gguf" checked> Ready to run (GGUF)</label>
-      <label><input type="radio" name="kind" value="source"> Original weights, to convert</label>
-    </fieldset>
-  </form>
-  <p id="status" role="status"></p>
-  <section id="detail" tabindex="-1" hidden></section>
-  <ul id="results"></ul>
-
-  <section class="help">
-    <h2>Which models run</h2>
-    <p>Qwen3, Qwen3 MoE, Qwen3-Next, Qwen3.5 (text), MiniCPM5 MoE and Recursive Flint, on the CPU. Llama, Mistral and Gemma do not run yet. Converting a file cannot change that: each family needs its own code in the engine.</p>
-    <h2>Help add a model family</h2>
-    <p>The <a href="https://github.com/Thox-ai/EmeraldStrata/blob/main/docs/ADD_A_MODEL.md" target="_blank" rel="noopener">contributor guide</a> walks through it, from the config to the check against a reference. To ask for one, <a href="https://github.com/Thox-ai/EmeraldStrata/issues/new?template=model-request.yml" target="_blank" rel="noopener">open a model request</a>.</p>
+<main id="main">
+  <section class="intro">
+    <h1>Will it run in EmeraldStrata?</h1>
+    <p>Find a Hugging Face model and check it before you download it.</p>
+    <form id="search" role="search">
+      <label class="sr" for="q">Model name</label>
+      <div class="find"><i class="ic" data-i="search"></i><input id="q" name="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" placeholder="Model name or link"><button class="btn primary" type="submit">Search</button></div>
+      <fieldset class="seg"><legend class="sr">What to look for</legend>
+        <label><input type="radio" name="kind" value="gguf" checked><span>Ready to run</span></label>
+        <label><input type="radio" name="kind" value="source"><span>Needs converting</span></label>
+      </fieldset>
+    </form>
+  </section>
+  <div id="work" class="work">
+    <section id="list" aria-labelledby="listname">
+      <div class="listhead"><h2 id="listname">Popular models that run</h2><p id="status" role="status"></p></div>
+      <ul id="results"></ul>
+    </section>
+    <section id="detail" tabindex="-1" aria-live="off"></section>
+  </div>
+  <section class="more">
+    <div>
+      <h2>What runs today</h2>
+      <p>These families run on the CPU, whatever the size of the model.</p>
+      <ul class="fam" id="runs"></ul>
+      <details><summary>Not yet</summary><p>The original engine runs these, and we are bringing them over.</p><ul class="fam off" id="planned"></ul></details>
+    </div>
+    <div>
+      <h2>Missing your model?</h2>
+      <p>Llama, Mistral and Gemma don’t run yet. Converting a file can’t change that, because each family needs its own code in the engine. Our guide shows how to add one.</p>
+      <p class="acts"><a class="btn secondary" href="https://github.com/Thox-ai/EmeraldStrata/blob/main/docs/ADD_A_MODEL.md" target="_blank" rel="noopener"><i class="ic" data-i="book-open"></i>Read the guide</a></p>
+    </div>
   </section>
 </main>
 <footer>
-  <p>This page has no server. It reads model files straight from Hugging Face, and a sign-in stays in this browser and in the job you start.</p>
-  <p>Uses RustingStrata by Vasyl Trefilov.</p>
+  <p>This page has no server. It reads model files straight from Hugging Face. If you sign in, that stays in your browser and in the job you start.</p>
+  <p>EmeraldStrata is an early, CPU-only preview by <a href="https://www.thox.ai" target="_blank" rel="noopener">THOX.ai</a>. Uses RustingStrata by Vasyl Trefilov. <a href="https://github.com/Thox-ai/EmeraldStrata" target="_blank" rel="noopener">Source</a></p>
 </footer>
-<script type="module" src="app.js"></script>
+<script type="module">/*{script}*/</script>
 </body>
 </html>

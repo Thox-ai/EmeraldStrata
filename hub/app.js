@@ -1,26 +1,35 @@
 // The page: search, check, convert.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
-import { archVerdict, CONVERTS, judge, readHeader, RUNS } from './engine.js';
-import { canSignIn, finishSignIn, session, signIn, signOut } from './oauth.js';
+import { archVerdict, CONVERTS, judge, PLANNED, readHeader, RUNS, VERSION } from './engine.js';
+import { canSignIn, finishSignIn, inFrame, ownTab, session, signIn, signOut, wanted } from './oauth.js';
 
-const HUB = 'https://huggingface.co';
+const HUB = 'https://huggingface.co', REPO = 'https://github.com/Thox-ai/EmeraldStrata';
+const JOB = { url: '{job}', sha: '{jobsha}' }; // The conversion script, pinned to a commit and checked before use.
 const $ = (id) => document.getElementById(id);
+const ICONS = { search: 0xe155, check: 0xe070, yes: 0xe226, no: 0xe083, next: 0xe073, back: 0xe04c, copy: 0xe0a2, download: 0xe0b6, out: 0xe0bd, login: 0xe111, logout: 0xe112, convert: 0xe149, ask: 0xe411, wait: 0xe10e, lock: 0xe10f, warn: 0xe193, 'book-open': 0xe063, todo: 0xe07a };
+
 // Text only: nothing from Hugging Face is ever parsed as HTML.
 const el = (tag, props = {}, ...kids) => {
   const e = Object.assign(document.createElement(tag), props);
   e.append(...kids.filter((k) => k !== null && k !== undefined));
   return e;
 };
-const link = (href, text) => el('a', { href, target: '_blank', rel: 'noopener', textContent: text });
+const icon = (name, more = '') => { const i = el('i', { className: `ic ${more}`.trim(), textContent: String.fromCharCode(ICONS[name]) }); i.setAttribute('aria-hidden', 'true'); return i; };
+const link = (href, ...kids) => el('a', { href, target: '_blank', rel: 'noopener' }, ...kids);
+const button = (kind, name, text) => el('button', { type: 'button', className: `btn ${kind}` }, name ? icon(name) : null, el('span', { textContent: text }));
+const linkButton = (kind, name, text, href) => { const a = link(href, icon(name), text); a.className = `btn ${kind}`; return a; };
 const status = (t) => { $('status').textContent = t; };
 const gb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`);
+const count = (n) => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n ?? 0);
 const path = (s) => s.split('/').map(encodeURIComponent).join('/');
+const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
+const request = (id, arch) => `${REPO}/issues/new?${new URLSearchParams({ template: 'model-request.yml', title: `Model request: ${id}`, model: `${HUB}/${id}`, architecture: arch ?? '' })}`;
 let turn = 0; // The newest request wins; older answers are dropped.
 
 async function api(url) {
   const r = await fetch(HUB + url);
   if (r.status === 429) throw new Error('Hugging Face is limiting requests from your network. Wait a minute and try again.');
-  if (r.status === 401 || r.status === 404) throw new Error('No such public model.');
+  if (r.status === 401 || r.status === 404) throw new Error('There is no public model with that name.');
   if (!r.ok) throw new Error(`Hugging Face answered ${r.status}. Try again.`);
   return r.json();
 }
@@ -32,28 +41,40 @@ async function api(url) {
 const kind = () => document.querySelector('input[name=kind]:checked').value;
 const classOf = (m) => (m.config?.architectures ?? [])[0];
 
+function closeDetail() {
+  $('work').classList.remove('open');
+  $('detail').replaceChildren();
+  for (const b of document.querySelectorAll('.model[aria-current]')) b.removeAttribute('aria-current');
+}
+
+// With no words, show popular models that run, so the page is useful at once.
 async function search(q) {
-  const my = ++turn;
-  $('detail').hidden = true;
-  $('results').replaceChildren();
-  status('Searching...');
-  const p = new URLSearchParams({ search: q, limit: '30', sort: 'downloads', direction: '-1' });
-  const wanted = kind();
-  p.append('filter', wanted === 'gguf' ? 'gguf' : 'safetensors');
-  for (const x of ['downloads', 'gated', wanted === 'gguf' ? 'gguf' : 'config', ...(wanted === 'gguf' ? [] : ['safetensors'])]) p.append('expand[]', x);
-  const list = await api(`/api/models?${p}`);
+  const my = ++turn, ready = kind() === 'gguf';
+  closeDetail();
+  $('listname').textContent = q ? 'Results' : ready ? 'Popular models that run' : 'Popular models to convert';
+  $('results').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'skel' }, el('i'), el('i'))));
+  status(q ? 'Searching' : 'Loading');
+  const p = new URLSearchParams({ search: q || 'qwen3', limit: '30', sort: 'downloads', direction: '-1' });
+  p.append('filter', ready ? 'gguf' : 'safetensors');
+  for (const x of ['downloads', 'gated', 'pipeline_tag', ready ? 'gguf' : 'config']) p.append('expand[]', x);
+  let list;
+  try { list = await api(`/api/models?${p}`); } catch (e) { if (my === turn) $('results').replaceChildren(); throw e; }
   if (my !== turn) return;
-  status(list.length ? `${list.length === 30 ? 'The 30 most downloaded matches' : `${list.length} match${list.length === 1 ? '' : 'es'}`}. Choose one to check it.` : 'No models match. Try fewer words.');
-  const judged = list.map((m) => {
-    if (wanted === 'gguf') { const a = archVerdict(m.gguf?.architecture); return { m, ok: a.ok, name: m.gguf?.architecture ? a.name : 'family not listed' }; }
-    const c = classOf(m); return { m, ok: Boolean(CONVERTS[c]), name: CONVERTS[c] ? RUNS[CONVERTS[c]] : c ?? 'family not listed' };
+  let judged = list.map((m) => {
+    const c = classOf(m), arch = ready ? m.gguf?.architecture : CONVERTS[c], a = archVerdict(arch);
+    const scores = SCORES.includes(m.pipeline_tag) || /embed|rerank/i.test(m.id);
+    const ok = a.ok && !scores && (ready || !m.gated);
+    const why = ok ? a.name : scores ? 'Scores text, does not write it' : a.ok ? 'Asks for permission first' : arch || c ? `${arch ? a.name : c} does not run yet` : 'Family not listed';
+    return { m, ok, why };
   });
-  judged.sort((a, b) => b.ok - a.ok);
-  $('results').replaceChildren(...judged.map(({ m, ok, name }) => {
-    const b = el('button', { type: 'button' }, el('b', { textContent: m.id }),
-      el('small', { textContent: `${name} · ${m.downloads.toLocaleString('en')} downloads` }),
-      el('span', { className: ok ? 'yes' : 'no', textContent: ok ? (wanted === 'gguf' ? 'Family runs' : 'Can convert') : 'Does not run yet' }));
-    b.onclick = () => guard(() => open(m.id));
+  judged = q ? judged.sort((a, b) => b.ok - a.ok) : judged.filter((x) => x.ok).slice(0, 8);
+  const good = judged.filter((x) => x.ok).length;
+  status(!q ? '' : !list.length ? 'No models match. Try fewer words.' : `${good} of ${list.length} ${ready ? 'look ready to run' : 'can be converted'}`);
+  $('results').replaceChildren(...judged.map(({ m, ok, why }) => {
+    const [owner, name] = m.id.split('/');
+    const b = el('button', { type: 'button', className: 'model' }, icon(ok ? 'yes' : 'no', ok ? 'ok' : 'no'),
+      el('span', {}, el('b', { textContent: name ?? owner }), el('small', { textContent: `${why}. By ${owner}, ${count(m.downloads)} downloads` })), icon('next'));
+    b.onclick = () => { b.setAttribute('aria-current', 'true'); guard(() => open(m.id, b)); };
     return el('li', {}, b);
   }));
 }
@@ -62,69 +83,91 @@ async function search(q) {
 // One model.
 // ---------------------------------------------------------------------------
 
-async function open(id) {
-  const my = ++turn;
-  const box = $('detail');
-  box.hidden = false;
-  box.replaceChildren(el('h2', { textContent: id }), el('p', { textContent: 'Reading the model page...' }));
+const verdict = (tone, name, title, text) => el('div', { className: `verdict ${tone}` }, icon(name), el('div', {}, el('strong', { textContent: title }), text ? el('p', { textContent: text }) : null));
+const waiting = (text) => verdict('wait', 'wait', text);
+const facts = (rows) => el('dl', { className: 'facts' }, ...rows.map(([k, v]) => el('div', {}, el('dt', { textContent: k }), el('dd', { textContent: v }))));
+
+async function open(id, from) {
+  const my = ++turn, box = $('detail');
+  for (const b of document.querySelectorAll('.model[aria-current]')) if (b !== from) b.removeAttribute('aria-current');
+  $('work').classList.add('open');
+  const back = button('ghost back', 'back', 'All results');
+  back.onclick = () => { turn += 1; closeDetail(); (from ?? $('q')).focus(); };
+  const [owner, name] = id.split('/');
+  const head = el('h2', { className: 'who' }, el('small', { textContent: owner }), link(`${HUB}/${path(id)}`, name ?? owner));
+  const body = el('div', { className: 'sheet' }, back, head);
+  const show = (...kids) => body.replaceChildren(back, head, ...kids);
+  show(waiting('Reading the model page'));
+  box.replaceChildren(body);
   box.focus({ preventScroll: true });
-  box.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  const m = await api(`/api/models/${path(id)}?blobs=true`);
+  if (matchMedia('(max-width: 899px)').matches) $('work').scrollIntoView({ block: 'start' });
+  let m;
+  try { m = await api(`/api/models/${path(id)}?blobs=true`); } catch (e) { if (my === turn) show(verdict('not', 'warn', 'Could not read it', said(e))); return; }
   if (my !== turn) return;
-  const head = [el('h2', {}, link(`${HUB}/${path(id)}`, m.id))];
   const family = m.gguf?.architecture ? archVerdict(m.gguf.architecture) : { ok: Boolean(CONVERTS[classOf(m)]), name: classOf(m) ?? 'This family' };
-  if (m.gated && !family.ok) { box.replaceChildren(...head, el('p', { className: 'verdict no', textContent: 'No, not yet' }), el('p', { textContent: `EmeraldStrata does not run ${family.name} models yet.` })); return; }
-  if (m.gated) { box.replaceChildren(...head, el('p', { textContent: 'This model asks people to accept its terms first, so this page cannot read it. Accept them on its page, download the file, and run: ./emeraldstrata info FILE.gguf' })); return; }
+  if (m.gated && !family.ok) return show(...notYet(id, `EmeraldStrata does not run ${family.name} models yet.`, family.name));
+  if (m.gated) return show(verdict('not', 'lock', 'Ask for access first', 'The owner wants people to accept terms before they download this model, so this page cannot read it.'),
+    el('p', {}, 'Accept them on the model page and download the file. This tells you whether it runs:'), codeBlock('./emeraldstrata info FILE.gguf'), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open the model page', `${HUB}/${path(id)}`)));
   const files = (m.siblings ?? []).filter((f) => f.rfilename.toLowerCase().endsWith('.gguf') && !/mmproj|imatrix/i.test(f.rfilename));
-  if (files.length) return ggufView(box, head, m, files);
-  if ((m.siblings ?? []).some((f) => f.rfilename.endsWith('.safetensors'))) return convertView(box, head, m);
-  box.replaceChildren(...head, el('p', { textContent: 'This model has no GGUF file and no safetensors weights, so there is nothing to check or convert.' }));
+  if (files.length) return ggufView(show, m, files);
+  if ((m.siblings ?? []).some((f) => f.rfilename.endsWith('.safetensors'))) return convertView(show, m);
+  return show(verdict('not', 'no', 'Nothing to check', 'This page has no GGUF file and no safetensors weights.'));
 }
 
+const notYet = (id, why, arch) => [verdict('not', 'no', 'Not yet', why), el('p', { className: 'hint', textContent: 'Converting it would not help. The engine needs code for this kind of model first.' }),
+  el('p', { className: 'acts' }, linkButton('secondary', 'ask', 'Request this model', request(id, arch)), linkButton('secondary', 'book-open', 'Add it yourself', `${REPO}/blob/main/docs/ADD_A_MODEL.md`))];
+
 function codeBlock(text) {
-  const copy = el('button', { type: 'button', className: 'quiet', textContent: 'Copy' });
+  const copy = button('ghost', 'copy', 'Copy'), word = copy.lastChild;
   copy.onclick = async () => {
-    try { await navigator.clipboard.writeText(text); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select and copy'; }
-    setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
+    try { await navigator.clipboard.writeText(text); word.textContent = 'Copied'; }
+    catch { getSelection().selectAllChildren(copy.previousSibling); word.textContent = 'Selected'; }
+    setTimeout(() => { word.textContent = 'Copy'; }, 2000);
   };
   return el('div', { className: 'code' }, el('pre', {}, el('code', { textContent: text })), copy);
 }
 
-function ggufView(box, head, m, files) {
+function ggufView(show, m, files) {
   const part = /-(\d{5})-of-(\d{5})\.gguf$/i;
   const usable = files.filter((f) => !part.test(f.rfilename) || part.exec(f.rfilename)[1] === '00001').sort((a, b) => (a.size ?? 0) - (b.size ?? 0));
-  const pick = el('select', { id: 'file' }, ...usable.map((f) => el('option', { value: f.rfilename, textContent: `${f.rfilename} (${part.test(f.rfilename) ? 'in parts' : gb(f.size ?? 0)})` })));
   const start = usable.find((f) => /q4_k_m/i.test(f.rfilename)) ?? usable[0];
+  // The size goes first, so it stays visible when a phone cuts the name short.
+  const pick = el('select', { id: 'file' }, ...usable.map((f) => el('option', { value: f.rfilename, textContent: `${part.test(f.rfilename) ? 'In parts' : gb(f.size ?? 0)}, ${f.rfilename.split('/').at(-1)}` })));
   pick.value = start.rfilename;
-  const out = el('div', { ariaLive: 'polite' });
-  pick.onchange = () => guard(() => check(m.id, usable.find((f) => f.rfilename === pick.value), out));
-  box.replaceChildren(...head, el('div', { className: 'field' }, el('label', { htmlFor: 'file', textContent: 'File' }), pick), out);
-  return check(m.id, start, out);
+  const top = el('div', { ariaLive: 'polite' }), rest = el('div', { className: 'said' });
+  pick.onchange = () => guard(() => check(m.id, usable.find((f) => f.rfilename === pick.value), top, rest));
+  show(top, el('div', { className: 'field' }, el('label', { htmlFor: 'file', textContent: usable.length > 1 ? `File, ${usable.length} to choose from` : 'File' }), pick), rest);
+  return check(m.id, start, top, rest);
 }
 
-async function check(id, f, out) {
+const mac = () => /Mac|iPhone|iPad/.test(navigator.userAgent);
+async function check(id, f, top, rest) {
   const my = ++turn;
-  out.replaceChildren(el('p', { textContent: 'Reading the file header...' }));
+  top.replaceChildren(waiting('Reading the file header'));
+  rest.replaceChildren();
   const url = `${HUB}/${path(id)}/resolve/main/${path(f.rfilename)}`;
   let h;
-  try { h = await readHeader(url, (n) => { if (my === turn) out.firstChild.textContent = `Reading the file header... ${gb(n)}`; }); }
-  catch (e) { if (my === turn) out.replaceChildren(el('p', { className: 'no', textContent: e instanceof TypeError ? 'The file could not be read. Check your connection and try again.' : e.message })); return; }
+  try { h = await readHeader(url); } catch (e) { if (my === turn) top.replaceChildren(verdict('not', 'warn', 'Could not read it', said(e))); return; }
   if (my !== turn) return;
   const j = judge(h);
-  const kinds = j.types ? Object.entries(j.types).sort((a, b) => b[1] - a[1]).map(([t]) => t).join(', ') : '';
-  if (!j.ok) {
-    out.replaceChildren(el('p', { className: 'verdict no', textContent: 'No, not yet' }), el('ul', { className: 'reasons' }, ...j.reasons.map((r) => el('li', { textContent: r }))),
-      el('p', {}, 'Want it? ', link(`https://github.com/Thox-ai/EmeraldStrata/issues/new?${new URLSearchParams({ template: 'model-request.yml', title: `Model request: ${id}`, model: `${HUB}/${id}`, architecture: j.arch ?? '' })}`, 'Request this model'), '.'));
-    return;
-  }
+  if (!j.ok) { const [v, ...more] = notYet(id, j.reasons.join(' '), j.arch); top.replaceChildren(v); rest.replaceChildren(...more); return; }
+  const kinds = Object.entries(j.types).sort((a, b) => b[1] - a[1]).map(([t]) => t).filter((t) => t !== 'F32' || Object.keys(j.types).length === 1);
   const name = f.rfilename.split('/').at(-1);
-  out.replaceChildren(
-    el('p', { className: 'verdict yes', textContent: 'Yes, it runs on the CPU' }),
-    el('p', { textContent: `${j.name}, weights in ${kinds}. For good speed, have ${gb(h.total)} of memory free.` }),
-    ...(j.fast ? [] : [el('p', { textContent: `Leave out --fast-cpu: it has no fast path for ${j.slow.join(', ')} yet, so replies will be slow.` })]),
-    el('h3', { textContent: 'Run it' }),
-    codeBlock(`curl -L -o ${quote(name)} ${quote(url)}\n./emeraldstrata generate --model ${quote(name)} --chat${j.fast ? ' --fast-cpu' : ''} -n 400 --prompt "Why is the sky blue?"`),
-    el('p', {}, 'Need the program? ', link('https://github.com/Thox-ai/EmeraldStrata/blob/main/docs/QUICKSTART.md', 'Install EmeraldStrata'), '.'));
+  top.replaceChildren(verdict('yes', 'yes', 'Yes, it runs', j.fast ? 'On your computer’s processor, with the fast path.' : `On your computer’s processor, but slowly: there is no fast path for ${j.slow.join(', ')} yet.`));
+  const get = el('div', { className: 'said' });
+  const os = el('fieldset', { className: 'seg os' }, el('legend', { className: 'sr', textContent: 'Your computer' }), ...[['macos-arm64', 'Mac'], ['linux-x86_64', 'Linux']].map(([v, t]) => {
+    const r = el('input', { type: 'radio', name: 'os', value: v, checked: (v === 'macos-arm64') === mac() });
+    r.onchange = () => fill(v);
+    return el('label', {}, r, el('span', { textContent: t }));
+  }));
+  const fill = (v) => { const n = `emeraldstrata-${VERSION}-${v}`; get.replaceChildren(codeBlock(`curl -LO ${REPO}/releases/download/v${VERSION}/${n}.tar.gz\ntar xzf ${n}.tar.gz\ncd ${n}`), el('p', { className: 'hint', textContent: v === 'macos-arm64' ? 'For Apple silicon with macOS 15 or later.' : 'For x86-64 with AVX2 and glibc 2.34 or later.' })); };
+  fill(mac() ? 'macos-arm64' : 'linux-x86_64');
+  rest.replaceChildren(facts([['Family', j.name], ['Download', gb(h.total)], ['Memory for good speed', `${gb(h.total)} free`], ['Weights', kinds.join(', ')]]),
+    el('h3', { textContent: 'Run it on your computer' }),
+    el('ol', { className: 'steps' },
+      el('li', {}, el('span', { textContent: 'Get EmeraldStrata' }), os, get),
+      el('li', {}, el('span', { textContent: 'Get the model' }), codeBlock(`curl -L -o ${quote(name)} ${quote(url)}`)),
+      el('li', {}, el('span', { textContent: 'Ask it something' }), codeBlock(`./emeraldstrata generate --model ${quote(name)} --chat${j.fast ? ' --fast-cpu' : ''} -n 400 --prompt "Why is the sky blue?"`))));
 }
 const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${s.replace(/'/g, "'\\''")}'`);
 
@@ -132,62 +175,68 @@ const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${
 // Conversion, as a job on the person's own account.
 // ---------------------------------------------------------------------------
 
-const SIZES = [['Q4_K_M', 'Q4_K_M: smallest, best for most', 0.31], ['Q5_K_M', 'Q5_K_M: a little more accurate', 0.36], ['Q6_K', 'Q6_K: close to the original', 0.42], ['Q8_0', 'Q8_0: closest to the original', 0.54]];
+const SIZES = [['Q4_K_M', 'Smallest, best for most', 0.31], ['Q5_K_M', 'A little more accurate', 0.36], ['Q6_K', 'Close to the original', 0.42], ['Q8_0', 'Closest to the original', 0.54]];
 
-async function convertView(box, head, m) {
+function convertView(show, m) {
   const c = classOf(m), arch = CONVERTS[c];
-  if (!arch) {
-    box.replaceChildren(...head, el('p', { className: 'verdict no', textContent: 'No, not yet' }),
-      el('p', { textContent: `EmeraldStrata does not run ${c ?? 'this kind of model'}, so converting it would not help.` }),
-      el('p', {}, link(`https://github.com/Thox-ai/EmeraldStrata/issues/new?${new URLSearchParams({ template: 'model-request.yml', title: `Model request: ${m.id}`, model: `${HUB}/${m.id}`, architecture: c ?? '' })}`, 'Request this model')));
-    return;
-  }
+  if (!arch) return show(...notYet(m.id, `EmeraldStrata does not run ${c ?? 'this kind of model'} yet.`, c));
   const bytes = (m.siblings ?? []).filter((f) => f.rfilename.endsWith('.safetensors')).reduce((s, f) => s + (f.size ?? 0), 0);
-  const license = m.cardData?.license;
-  const big = bytes * 2.6 > 45e9;
-  const flavor = big ? 'cpu-xl' : 'cpu-upgrade';
-  const note = [];
-  if (['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'].includes(m.pipeline_tag)) note.push('It scores or indexes text instead of writing it, and EmeraldStrata only writes text.');
-  if (!license) note.push('The model page names no license, so a copy cannot be published.');
-  if (bytes * 2.6 > 950e9) note.push('The model is too large for this converter.');
-  if (note.length) { box.replaceChildren(...head, el('p', { className: 'verdict no', textContent: 'This one cannot be converted here' }), ...note.map((t) => el('p', { textContent: t }))); return; }
-
-  const intro = [el('p', { className: 'verdict yes', textContent: `Yes, ${RUNS[arch]} runs` }), el('p', {}, 'This page has only the original weights. ', link(`${HUB}/models?${new URLSearchParams({ other: `base_model:quantized:${m.id}` })}`, 'Someone may already have a GGUF of it'), '. If not, convert it below.')];
-  const s = session();
+  const license = m.cardData?.license, big = bytes * 2.6 > 45e9, flavor = big ? 'cpu-xl' : 'cpu-upgrade';
+  const stop = SCORES.includes(m.pipeline_tag) ? 'It scores or indexes text instead of writing it, and EmeraldStrata only writes text.'
+    : !license ? 'The model page names no license, so a copy cannot be published.' : bytes * 2.6 > 950e9 ? 'The model is too large for this converter.' : '';
+  if (stop) return show(verdict('not', 'no', 'Can’t convert it here', stop));
+  const others = `${HUB}/models?${new URLSearchParams({ other: `base_model:quantized:${m.id}` })}`;
+  const intro = [verdict('yes', 'convert', 'Yes, after converting', `${RUNS[arch]} runs. This page has only the original weights.`),
+    el('p', { className: 'hint' }, 'Someone may have done it already. ', link(others, 'See converted copies'), '.')];
+  const s = session(), price = big ? '$1.00' : '$0.03';
+  const terms = facts([['Original', gb(bytes)], ['Runs on', 'Your Hugging Face account'], ['Price', `${price} an hour, last we checked`], ['License', license]]);
   if (!s) {
-    const go = el('button', { type: 'button', textContent: 'Sign in with Hugging Face', disabled: !canSignIn() });
-    const said = el('p', { role: 'status', textContent: canSignIn() ? '' : 'Signing in works only on the Hugging Face page of this Space.' });
-    go.onclick = async () => { go.disabled = true; try { if (await signIn({ open: m.id }) === 'tab') { said.textContent = 'Continue in the new tab.'; go.disabled = false; } } catch (e) { said.textContent = e.message; go.disabled = false; } };
-    box.replaceChildren(...head, ...intro, el('p', { textContent: 'You will be asked for two permissions: to run jobs, and to create repositories and manage the ones made here. Your other repositories stay closed to this page.' }), go, said);
-    return;
+    const go = button('primary', 'login', 'Sign in to convert'), note = el('p', { role: 'status', className: 'hint' });
+    go.disabled = !canSignIn();
+    note.textContent = go.disabled ? 'Signing in works only on Hugging Face.' : 'You will be asked for two permissions: to run jobs, and to create repositories. Your other repositories stay closed to this page.';
+    go.onclick = async () => {
+      go.disabled = true;
+      // Browsers keep a framed page's storage apart, so sign-in has to start in a tab of its own.
+      try { if (inFrame()) { ownTab(m.id); note.textContent = 'Carry on in the new tab.'; go.disabled = false; } else await signIn({ open: m.id }); }
+      catch (e) { note.textContent = e.message; note.className = 'bad'; go.disabled = false; }
+    };
+    return show(...intro, terms, el('p', { className: 'acts' }, go), note);
   }
-
-  const size = el('select', { id: 'size' }, ...SIZES.map(([v, t, r]) => el('option', { value: v, textContent: `${t} (about ${gb(bytes * r)})` })));
+  const size = el('select', { id: 'size' }, ...SIZES.map(([v, t, r]) => el('option', { value: v, textContent: `${t}, about ${gb(bytes * r)} (${v})` })));
   const base = m.id.split('/')[1].replace(/[^\w.-]/g, '-').slice(0, 70);
-  const name = el('input', { id: 'name', type: 'text', value: `${base}-EmeraldStrata-GGUF`, maxLength: 96, spellcheck: false });
-  const open_ = el('input', { type: 'checkbox', id: 'public' });
-  const agree = el('input', { type: 'checkbox', id: 'agree' });
-  const go = el('button', { type: 'button', textContent: 'Convert and publish' });
-  const said = el('div', { role: 'status' });
+  const name = el('input', { id: 'name', className: 'text', type: 'text', value: `${base}-EmeraldStrata-GGUF`, maxLength: 96, spellcheck: false, autocapitalize: 'off' });
+  const open_ = el('input', { type: 'checkbox' }), agree = el('input', { type: 'checkbox' });
+  const go = button('primary', 'convert', 'Convert and publish'), out = el('div', { role: 'status', className: 'said' });
+  const wrong = (t, at) => { out.replaceChildren(el('p', { className: 'bad', textContent: t })); at?.focus(); };
   go.onclick = async () => {
     const repo = name.value.trim();
-    if (!/^[A-Za-z0-9][\w.-]{0,95}$/.test(repo) || /\.\.|--/.test(repo)) { said.textContent = 'Use letters, digits, dots, dashes and underscores for the name.'; name.focus(); return; }
-    if (!agree.checked) { said.textContent = 'Please confirm the license first.'; agree.focus(); return; }
+    if (!/^[A-Za-z0-9][\w.-]{0,95}$/.test(repo) || /\.\.|--/.test(repo)) return wrong('Use letters, digits, dots, dashes and underscores for the name.', name);
+    if (!agree.checked) return wrong('Please confirm the license first.', agree);
     go.disabled = true;
-    try { await convert(s, m, { quant: size.value, target: `${s.user}/${repo}`, isPublic: open_.checked, flavor }, said); }
-    catch (e) { said.replaceChildren(e.node ?? e.message); go.disabled = false; }
+    try { await convert(s, m, { quant: size.value, target: `${s.user}/${repo}`, isPublic: open_.checked, flavor }, out); }
+    catch (e) { e.node ? out.replaceChildren(e.node) : wrong(said(e)); go.disabled = false; }
+    return undefined;
   };
-  box.replaceChildren(...head, ...intro,
+  return show(...intro, terms,
     el('div', { className: 'field' }, el('label', { htmlFor: 'size', textContent: 'Size' }), size),
-    el('div', { className: 'field' }, el('label', { htmlFor: 'name', textContent: `New model name, under ${s.user}/` }), name),
-    el('label', { className: 'check' }, open_, el('span', { textContent: 'Make it public. Otherwise it stays private, and you can open it later on Hugging Face.' })),
-    el('label', { className: 'check' }, agree, el('span', {}, `The license is "${license}". I have read `, link(`${HUB}/${path(m.id)}`, 'its terms'), ' and may share a converted copy.')),
-    el('p', { textContent: `The job runs on your account and Hugging Face charges it, at ${big ? '$1.00' : '$0.03'} an hour when this was written. Your account needs some credit first. It stops by itself after ${big ? 'six hours' : 'two hours'}.` }), go, said);
+    el('div', { className: 'field' }, el('label', { htmlFor: 'name', textContent: 'New model name' }), name, el('small', { textContent: `Published under ${s.user}` })),
+    el('label', { className: 'check' }, open_, el('span', { textContent: 'Make it public. Otherwise only you can see it, and you can open it later.' })),
+    el('label', { className: 'check' }, agree, el('span', {}, `I have read the ${license} license on `, link(`${HUB}/${path(m.id)}`, 'the model page'), ' and may share a converted copy.')),
+    el('p', { className: 'acts' }, go), el('p', { className: 'hint', textContent: `Hugging Face charges your account for the time it runs, so add some credit first. It stops by itself after ${big ? 'six hours' : 'two hours'}.` }), out);
 }
 
-async function convert(s, m, o, said) {
-  said.textContent = 'Starting the job...';
-  const script = await (await fetch('job/convert.py')).text();
+// The script is the one in our repository, and nothing else: its checksum has to match.
+async function jobScript() {
+  const r = await fetch(JOB.url);
+  if (!r.ok) throw new Error('The converter could not be loaded. Nothing was started.');
+  const bytes = await r.arrayBuffer(), sum = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  if ([...sum].map((b) => b.toString(16).padStart(2, '0')).join('') !== JOB.sha) throw new Error('The converter did not match its checksum. Nothing was started.');
+  return new TextDecoder().decode(bytes);
+}
+
+async function convert(s, m, o, out) {
+  out.replaceChildren(waiting('Starting the job'));
+  const script = await jobScript();
   const auth = { Authorization: `Bearer ${s.token}`, 'Content-Type': 'application/json' };
   const r = await fetch(`${HUB}/api/jobs/${encodeURIComponent(s.user)}`, {
     method: 'POST', headers: auth, body: JSON.stringify({
@@ -196,32 +245,32 @@ async function convert(s, m, o, said) {
       labels: { name: 'emeraldstrata-convert' },
     }),
   });
-  if (r.status === 402) throw Object.assign(new Error('no credit'), { node: el('p', {}, 'Your Hugging Face account has no compute credit. ', link(`${HUB}/settings/billing`, 'Add some'), ', then try again. Nothing was started.') });
-  if (r.status === 401) { signOut(); throw new Error('Your sign-in has expired. Sign in again.'); }
+  if (r.status === 402) throw Object.assign(new Error('no credit'), { node: el('div', { className: 'said' }, verdict('not', 'warn', 'Add credit first', 'Your Hugging Face account has no compute credit. Nothing was started.'), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open billing', `${HUB}/settings/billing`))) });
+  if (r.status === 401) { signOut(); showAccount(); throw new Error('Your sign-in has expired. Sign in again.'); }
   if (!r.ok) throw new Error(`Hugging Face did not start the job (${r.status}). Nothing was changed.`);
-  const job = await r.json();
-  await follow(s, job.id, o, said, auth);
+  await follow(s, (await r.json()).id, o, out, auth);
 }
 
-const STEPS = ['Checking the model', 'Downloading', 'Converting', 'Running it in EmeraldStrata', 'Publishing'];
+const STEPS = ['Check the model', 'Download it', 'Convert it', 'Run it in EmeraldStrata', 'Publish it'];
 
-async function follow(s, id, o, said, auth) {
+async function follow(s, id, o, out, auth) {
   const page = `${HUB}/jobs/${encodeURIComponent(s.user)}/${encodeURIComponent(id)}`;
-  const items = STEPS.map((t) => el('li', { textContent: t }));
-  const note = el('p', { textContent: 'Waiting for a machine. You can close this page; the job goes on.' });
-  said.replaceChildren(note, el('ol', { className: 'steps' }, ...items), el('p', {}, link(page, 'Job page and full log')));
+  const items = STEPS.map((t) => el('li', {}, icon('todo'), el('span', { textContent: t })));
+  const mark = (i, c) => { items[i].className = c; items[i].firstChild.replaceWith(icon(c === 'done' ? 'yes' : c === 'now' ? 'wait' : 'todo')); };
+  const top = el('div', {}, verdict('wait', 'wait', 'Waiting for a machine', 'You can close this page. The job goes on.'));
+  out.replaceChildren(top, el('ol', { className: 'job' }, ...items), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open the job', page)));
   const url = `${HUB}/api/jobs/${encodeURIComponent(s.user)}/${encodeURIComponent(id)}`;
-  let result = '';
+  let result = '', at = -1;
   const line = (t) => {
-    const at = /^STEP (\d)\/5/.exec(t);
-    if (at) { note.textContent = 'Running. You can close this page; the job goes on.'; items.forEach((li, i) => { li.className = i < at[1] - 1 ? 'done' : i === at[1] - 1 ? 'now' : ''; }); }
+    const n = /^STEP (\d)\/5/.exec(t);
+    if (n && Number(n[1]) - 1 > at) { at = Number(n[1]) - 1; if (at === 0) top.replaceChildren(verdict('wait', 'wait', 'Converting', 'You can close this page. The job goes on.')); items.forEach((_, i) => mark(i, i < at ? 'done' : i === at ? 'now' : '')); }
     if (t.startsWith('RESULT ')) result = t.slice(7);
   };
   for (;;) {
     let stage = '';
     try {
       const st = await fetch(url, { headers: auth });
-      if (st.status === 401) { note.textContent = 'Your sign-in ended, but the job goes on. Follow it on its page.'; return; }
+      if (st.status === 401) { top.replaceChildren(verdict('not', 'warn', 'Your sign-in ended', 'The job goes on. Follow it on its own page.')); return; }
       if (st.ok) stage = (await st.json()).status?.stage ?? '';
       if (stage && stage !== 'SCHEDULING') await readLog(`${url}/logs`, auth, line, stage === 'RUNNING' ? 8000 : 15000);
     } catch { /* A lost connection: the next round tries again. */ }
@@ -229,11 +278,12 @@ async function follow(s, id, o, said, auth) {
     await new Promise((ok) => setTimeout(ok, 5000));
   }
   if (result.startsWith('published')) {
-    items.forEach((li) => { li.className = 'done'; });
-    note.replaceChildren('Done. It ran in EmeraldStrata and is ', o.isPublic ? 'public' : 'private', ' at ', link(`${HUB}/${path(o.target)}`, o.target), '.');
+    items.forEach((_, i) => mark(i, 'done'));
+    top.replaceChildren(verdict('yes', 'yes', 'Published', `It ran in EmeraldStrata, and ${o.isPublic ? 'anyone' : 'only you'} can see it.`));
+    out.lastChild.prepend(linkButton('primary', 'out', 'Open your model', `${HUB}/${path(o.target)}`));
   } else {
-    note.className = 'no';
-    note.textContent = result ? `The job stopped: ${result.replace(/^failed: /, '')}.` : 'The job stopped early. Its log has the reason.';
+    if (at >= 0) mark(at, '');
+    top.replaceChildren(verdict('not', 'warn', 'The job stopped', result ? `${result.replace(/^failed: /, '').replace(/^./, (c) => c.toUpperCase())}.` : 'Its log has the reason.'));
   }
 }
 
@@ -259,26 +309,33 @@ async function readLog(url, headers, line, ms) {
 // Start.
 // ---------------------------------------------------------------------------
 
-async function guard(work) {
-  try { await work(); } catch (e) { status(e instanceof TypeError ? 'Hugging Face could not be reached. Check your connection and try again.' : e.message); }
-}
+const said = (e) => (e instanceof TypeError ? 'Hugging Face could not be reached. Check your connection and try again.' : e.message);
+async function guard(work) { try { await work(); } catch (e) { status(said(e)); } }
 
 function showAccount() {
   const s = session(), b = $('account');
   b.hidden = !s;
-  if (s) { b.textContent = `Sign out ${s.user}`; b.onclick = () => { signOut(); showAccount(); $('detail').hidden = true; status('Signed out.'); }; }
+  if (s) { b.replaceChildren(icon('logout'), el('span', { textContent: 'Sign out' })); b.title = `Signed in as ${s.user}`; b.onclick = () => { signOut(); showAccount(); closeDetail(); status('Signed out'); }; }
 }
 
 $('search').onsubmit = (e) => {
   e.preventDefault();
-  const q = $('q').value.trim().replace(/^https?:\/\/huggingface\.co\//, '').replace(/\/(tree|blob|resolve)\/.*$/, '').replace(/\/$/, '');
-  if (!q) { status('Type a model name first.'); $('q').focus(); return; }
+  const q = $('q').value.trim().replace(/^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\//, '').replace(/\/(tree|blob|resolve)\/.*$/, '').replace(/[?#].*$/, '').replace(/\/$/, '');
+  $('q').blur();
   guard(() => search(q));
 };
-for (const r of document.querySelectorAll('input[name=kind]')) r.onchange = () => { if ($('q').value.trim()) $('search').requestSubmit(); };
+for (const r of document.querySelectorAll('input[name=kind]')) r.onchange = () => $('search').requestSubmit();
+for (const i of document.querySelectorAll('[data-i]')) i.replaceWith(icon(i.dataset.i));
+$('runs').append(...[...new Set(Object.values(RUNS))].map((t) => el('li', {}, icon('check'), t)));
+$('planned').append(...[...new Set(Object.values(PLANNED))].map((t) => el('li', { textContent: t })));
 
 guard(async () => {
-  let back = null;
-  try { back = await finishSignIn(); } finally { showAccount(); }
-  if (back?.carry?.open) { status(''); await open(back.carry.open); }
+  let back = null, wrong = null;
+  try { back = await finishSignIn(); } catch (e) { wrong = e; }
+  showAccount();
+  const id = back?.carry?.open ?? wanted();
+  if (id) document.querySelector('input[value=source]').checked = true;
+  const first = search('').catch((e) => status(said(e)));
+  if (id) { await first; await open(id); }
+  if (wrong) { await first; status(wrong.message); }
 });

@@ -18,19 +18,27 @@ export function session() {
 }
 export const signOut = () => write(SESSION, null);
 
-// Open the sign-in page. `carry` comes back from finishSignIn.
+// Hugging Face shows Spaces in a frame. Its sign-in page refuses frames, and
+// Safari gives a framed page storage of its own, so the whole sign-in runs in a tab.
+export const inFrame = () => window.top !== window.self;
+export function ownTab(id) {
+  if (!window.open(`${here()}#convert=${encodeURIComponent(id)}`, '_blank')) throw new Error('Your browser blocked the new tab. Allow pop-ups for this page and try again.');
+}
+export function wanted() {
+  const m = /^#convert=([\w.%-]+)$/.exec(location.hash), id = m ? decodeURIComponent(m[1]) : '';
+  return /^[\w.-]+\/[\w.-]+$/.test(id) ? id : null;
+}
+
+// Go to the sign-in page. `carry` comes back from finishSignIn.
 export async function signIn(carry) {
   const verifier = random(48), state = random(24);
-  if (!write(FLOW, { verifier, state, carry, at: Date.now() })) throw new Error('Your browser blocks storage for this page, so signing in cannot work. Open the page in its own tab.');
+  if (!write(FLOW, { verifier, state, carry, at: Date.now() })) throw new Error('Your browser blocks storage for this page, so signing in cannot work. Turn off private browsing for it, or try another browser.');
   const challenge = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
   const url = `${HUB}/oauth/authorize?` + new URLSearchParams({
     client_id: clientId(), redirect_uri: here(), response_type: 'code', scope: 'openid profile contribute-repos jobs',
     state, code_challenge: challenge, code_challenge_method: 'S256',
   });
-  // Hugging Face shows Spaces in a frame, and its sign-in page refuses frames.
-  if (window.top !== window.self) { if (!window.open(url, '_blank')) throw new Error('Your browser blocked the sign-in tab. Allow pop-ups for this page and try again.'); return 'tab'; }
   location.assign(url);
-  return 'here';
 }
 
 // After the sign-in page sends the person back. Null if this is a plain visit.

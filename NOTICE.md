@@ -145,3 +145,7 @@ Third-party libraries, tools, models and assets remain subject to their own lice
 - `log1pf` from **fdlibm**: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
 
 The built program links **Blood**'s standard library and its `regex` package, https://github.com/anomalyco/blood, MIT license.
+
+## The model check page
+
+`hub/fonts/` holds Inter and JetBrains Mono (Latin subsets), under the SIL Open Font License 1.1, and a subset of the Lucide icon font, under the ISC License. `hub/logo.svg` is the THOX.ai mark, a trademark of THOX.ai LLC. The styles use the THOX Experience Fabric 5.0 tokens.
