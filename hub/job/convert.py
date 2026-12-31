@@ -139,6 +139,8 @@ def card(src, rev, info, quant, file, size, sha, target, facts, sample):
     front = "\n".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in head.items())
     llama_link = f"[llama.cpp](https://github.com/ggml-org/llama.cpp) {LLAMA_TAG}"
     get = f"curl -L -o {file} https://huggingface.co/{target}/resolve/main/{file}"
+    loss = ("The maker released these weights in 4-bit, and this file keeps them." if quant in NATIVE.values()
+            else "Quantizing makes a model smaller and slightly less accurate.")
     if emerald:
         tested = f"loaded and run with [EmeraldStrata](https://github.com/Thox-ai/EmeraldStrata) {ENGINE}"
         how = f"""Install [EmeraldStrata](https://www.thox.ai/emeraldstrata#install), then:
@@ -191,7 +193,7 @@ The run below shows that the file loads and generates. It says nothing about the
 
 ## Limits and license
 
-Quantizing makes a model smaller and slightly less accurate. The model's own limits still apply: read the [original card](https://huggingface.co/{src}). The weights keep the original license.
+{loss} The model's own limits still apply: read the [original card](https://huggingface.co/{src}). The weights keep the original license.
 {credit}
 Converted on [thox.ai/emeraldstrata](https://www.thox.ai/emeraldstrata).
 """

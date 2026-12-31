@@ -24,7 +24,7 @@ tags:
 
 Find a model on Hugging Face and see whether [EmeraldStrata](https://github.com/Thox-ai/EmeraldStrata) runs it. The page reads only the file's header, in your browser.
 
-If a supported model has no GGUF file, sign in and convert it. The work runs as a Hugging Face Job on your account, and the result goes to your profile. The job runs the new file in EmeraldStrata first and publishes nothing if that fails.
+If a model has only its original weights, sign in and convert it. Any text family that llama.cpp b13849 converts is taken, including models released in 4-bit, which keep their weights. The work runs as a Hugging Face Job on your account, and the result goes to your profile. The job runs the new file first, in EmeraldStrata if it runs the family and in llama.cpp if not, and publishes nothing if that fails. The model page says which engine ran it.
 
 The page asks for two permissions: to run Jobs, and to create repositories and manage the ones it created. It cannot see or change your other repositories. It has no server, and your sign-in stays in your browser and in the job you start.
 

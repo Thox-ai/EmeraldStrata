@@ -22,12 +22,14 @@ const status = (t) => { $('status').textContent = t; };
 const gb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`);
 const count = (n) => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n ?? 0);
 const path = (s) => s.split('/').map(encodeURIComponent).join('/');
-// Safetensors that are already compressed. llama.cpp converts only the original weights.
-const packed = (m) => Boolean(m.config?.quantization_config || m.config?.quantization) || /mlx|gptq|awq|exl\d|bnb|[-_](fp8|int[48]|[2-8]bit)\b/i.test(m.id);
+// Weights that the maker released in 4-bit. The converter keeps them as they are.
+const native = (m) => ({ mxfp4: 'MXFP4', modelopt: 'NVFP4' })[String(m.config?.quantization_config?.quant_method).toLowerCase()] ?? '';
+// Other compressed copies cannot be converted; their originals can.
+const packed = (m) => (Boolean(m.config?.quantization_config || m.config?.quantization) && !native(m)) || /mlx|gptq|awq|exl\d|bnb|[-_](fp8|int[48]|[2-8]bit)\b/i.test(m.id);
 // The newest families first, then small ones, by their makers or a known converter. Built in, so the page opens ready.
 const START = {
   gguf: [['unsloth/Qwen4-35B-A3B-GGUF', 'From 22 GB'], ['unsloth/Qwen3.8-27B-GGUF', 'From 6 GB'], ['openbmb/MiniCPM5-15B-A2.5B-GGUF', '9 GB'], ['unsloth/Qwen3.6-35B-A3B-GGUF', 'From 10 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB, quick to try']],
-  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['meta-models/Muse-Glimmer-1.5-30B', '60 GB'], ['nvidia/Nemotron-Labs-Cascade-3-30B-A3B', '63 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['Nanbeige/Nanbeige4.3-3B', '8 GB'], ['LiquidAI/LFM3-1.7B', '3.5 GB, quick to try']],
+  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['thinkingmachines/Inkling-2-Mini', '20 GB'], ['nvidia/Nemotron-Labs-Cascade-3-30B-A3B', '63 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['Nanbeige/Nanbeige4.3-3B', '8 GB'], ['LiquidAI/LFM3-1.7B', '3.5 GB, quick to try']],
 };
 const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
 // Requests go to the engine's own page on Hugging Face, so the account people have there is enough.
@@ -226,13 +228,13 @@ function convertView(show, m) {
   const intro = [verdict('yes', 'convert', home === 'emerald' ? 'Yes, after converting' : 'Yes, for llama.cpp', home === 'emerald' ? `EmeraldStrata runs ${familyName(c)}. This page has only the original weights.` : `You can convert it to GGUF for llama.cpp and apps built on it. EmeraldStrata does not run ${familyName(c)} yet.`),
     el('p', { className: 'hint' }, 'Someone may have done it already. ', link(others, 'See converted copies'), '.')];
   const s = session(), price = big ? '$1.00' : '$0.03';
-  const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * 0.31)}`], ['Hugging Face charges', `About ${price} an hour`], ['Tested in', home === 'emerald' ? 'EmeraldStrata' : 'llama.cpp'], ['License', license]]);
+  const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * (native(m) ? 1 : 0.31))}`], ['Hugging Face charges', `About ${price} an hour`], ['Tested in', home === 'emerald' ? 'EmeraldStrata' : 'llama.cpp'], ['License', license]]);
   if (!s) {
     const go = button('primary', 'login', 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'Hugging Face will ask you to let this page run jobs and create repositories for you. It cannot open your other repositories.' });
     go.onclick = () => startSignIn(m.id, go, note);
     return show(...intro, terms, el('p', { className: 'acts one' }, go), note);
   }
-  const size = el('select', { id: 'size' }, ...SIZES.map(([v, t, r]) => el('option', { value: v, textContent: `${t}, about ${gb(bytes * r)} (${v})` })));
+  const size = el('select', { id: 'size' }, ...(native(m) ? [[native(m), 'As released, in 4-bit', 1]] : SIZES).map(([v, t, r]) => el('option', { value: v, textContent: `${t}, about ${gb(bytes * r)} (${v})` })));
   const base = m.id.split('/')[1].replace(/[^\w.-]/g, '-').slice(0, 70);
   const name = el('input', { id: 'name', className: 'text', type: 'text', value: `${base}-${home === 'emerald' ? 'EmeraldStrata-' : ''}GGUF`, maxLength: 96, spellcheck: false, autocapitalize: 'off' });
   const open_ = el('input', { type: 'checkbox' });
@@ -279,7 +281,7 @@ async function convert(s, m, o, out) {
   const r = await fetch(`${HUB}/api/jobs/${encodeURIComponent(s.user)}`, {
     method: 'POST', headers: auth, body: JSON.stringify({
       dockerImage: 'python:3.12', command: ['python', '-c', script], arguments: [], flavor: o.flavor, timeoutSeconds: o.flavor === 'cpu-xl' ? 21600 : 7200,
-      environment: { SOURCE: m.id, REVISION: m.sha, QUANT: o.quant, TARGET: o.target, PRIVATE: o.isPublic ? '0' : '1' }, secrets: { HF_TOKEN: s.token },
+      environment: { SOURCE: m.id, REVISION: m.sha, QUANT: SIZES.some(([v]) => v === o.quant) ? o.quant : 'Q4_K_M', TARGET: o.target, PRIVATE: o.isPublic ? '0' : '1' }, secrets: { HF_TOKEN: s.token },
       labels: { name: 'emeraldstrata-convert' },
     }),
   });
