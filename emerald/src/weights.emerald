@@ -375,7 +375,7 @@ pub fn weights_new(move g: Gguf, move aux_g: Option<Gguf>) -> Weights fails { We
     // draft GGUF remaps.
     let aux_copy = w.aux_g.clone()
     if aux_copy is .Some(ag) {
-        return weights_new_aux_remap(w, ag, c)
+        weights_new_aux_remap(mut w, ag, c)
     }
     w
 }
@@ -396,7 +396,7 @@ priv fn aux_arch(ag: Gguf) -> Option<str> {
     v.as_str()
 }
 
-priv fn weights_new_aux_remap(move w: Weights, ag: Gguf, c: ModelConfig) -> Weights {
+priv fn weights_new_aux_remap(mut w: Weights, ag: Gguf, c: ModelConfig) {
     let arch = aux_arch(ag)
     // DFlash: the aux file is a dflash file and does not already carry
     // the prefixed names.
@@ -430,7 +430,6 @@ priv fn weights_new_aux_remap(move w: Weights, ag: Gguf, c: ModelConfig) -> Weig
             w.built.insert(dst, built_t)
         }
     }
-    w
 }
 
 // The DFlash destination name for an unprefixed aux tensor name (the
@@ -575,16 +574,15 @@ pub fn weights_repack_ptq1_0(move w: Weights) -> (u64, Weights) {
 
 // Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv`
 // and `attn_gate` (preserving their row split).
-priv fn split_qkv_gate(move w: Weights, prefix: str, move qkvg: Tensor) -> Weights {
+priv fn split_qkv_gate(mut built: Map<str, Tensor>, prefix: str, move qkvg: Tensor) {
     let qkv_name = "${prefix}.attn_qkv.weight".clone()
     let gate_name = "${prefix}.attn_gate.weight".clone()
-    let qkv = w.built.lookup(qkv_name) ?? return w
-    let gate = w.built.lookup(gate_name) ?? return w
-    if qkvg.rows != qkv.rows + gate.rows { return w }
+    let qkv = built.lookup(qkv_name) ?? return
+    let gate = built.lookup(gate_name) ?? return
+    if qkvg.rows != qkv.rows + gate.rows { return }
     let split_at = qkv.rows * tensor_row_bytes(qkvg)
-    w.built.insert(qkv_name, Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: qkv.rows, data: qkvg.data.slice(0, split_at), scale: qkvg.scale })
-    w.built.insert(gate_name, Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: gate.rows, data: qkvg.data.slice(split_at, qkvg.data.len()), scale: qkvg.scale })
-    w
+    built.insert(qkv_name, Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: qkv.rows, data: qkvg.data.slice(0, split_at), scale: qkvg.scale })
+    built.insert(gate_name, Tensor { ty: qkvg.ty, cols: qkvg.cols, rows: gate.rows, data: qkvg.data.slice(split_at, qkvg.data.len()), scale: qkvg.scale })
 }
 
 // Drop the LoRA-baked overrides and the heap copies they point into;
@@ -599,7 +597,7 @@ pub fn weights_clear_baked(move w: Weights) -> Weights {
         if name.ends_with(".attn_qkv_gate.weight") {
             let prefix = name[0..name.len() - ".attn_qkv_gate.weight".len()]
             if get_or_none(w, name) is .Some(orig) {
-                w = split_qkv_gate(w, prefix, orig)
+                split_qkv_gate(mut w.built, prefix, orig)
             }
         }
     }
@@ -745,7 +743,7 @@ test "aux name mappings match the oracle" {
     assert eagle3_dst_name("blk.1.attn_q.weight", 40) == .None
 }
 
-priv fn build_weights_gguf() -> Gguf fails { GgufError } {
+priv fn build_weights_gguf() -> Vec<u8> {
     // An F32 token_embd [4, 1] of 1..16 and a Q4_0 blk.0.ffn_gate_exps
     // [32, 1], laid out like the gguf port's quant fixture.
     let b: Vec<u8> = Vec.new()
@@ -781,11 +779,12 @@ priv fn build_weights_gguf() -> Gguf fails { GgufError } {
     b.push_u16_le(0x3c00)
     for i in 0..16 { b.push((i % 16).to_u8() | (((i + 1) % 16).to_u8() << 4)) }
     if b.len() < target { b.resize_u8(target, 0) }
-    gguf_parse(b)?
+    b
 }
 
 test "tensor rows and matvec over an in memory gguf" {
-    let g = build_weights_gguf()?
+    let file = build_weights_gguf()
+    let g = gguf_parse(file)?
     let w = Weights {
         g: g, aux_g: .None, aliases: Vec.new(), phys_layer: Vec.new(),
         built: Map.new(), lora_baked: Set.new(),

@@ -103,7 +103,7 @@ priv fn tiny_strs(xs: [str]) -> Vec<u8> {
 // The message of a failed load, or "" when it loads.
 priv fn load_error(move bytes: Vec<u8>) -> str {
     try {
-        let _ = rt_load(gguf_parse(move bytes)?, false)?
+        let _ = rt_load(gguf_parse(bytes)?, false)?
         ""
     } catch {
         RuntimeError.Msg { msg } => msg,
@@ -332,5 +332,38 @@ test "eight rows side by side give each row's own sum" {
             for i in 0..n { s = s + d[r][i] * x[i] }
             assert got[r].to_bits() == s.to_bits()
         }
+    }
+}
+
+test "a mapped file parses and answers like the same bytes in memory" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let bytes = tiny_gguf("qwen3moe", "")
+        std.sys.Fs.write("/m.gguf", bytes)?
+        let map = rt_map_file("/m.gguf")?
+        defer { let _ = try std.ReadMap.close(move map) }
+        assert map.len() == bytes.len()
+        let a = rt_load(rt_open_gguf(map.view_of(), "/m.gguf")?, false)?
+        let b = rt_load(gguf_parse(bytes)?, false)?
+        let sa = rt_state_new(a.cfg, .F32)
+        let sb = rt_state_new(b.cfg, .F32)
+        assert rt_prefill(a, mut sa, [1, 5, 2]) == rt_prefill(b, mut sb, [1, 5, 2])
+    }
+}
+
+test "a cut, empty or missing model file is a clean error" {
+    provide { std.sys.MemFs } {
+        let bytes = tiny_gguf("qwen3moe", "")
+        std.sys.Fs.write("/cut.gguf", bytes.slice(0, bytes.len() - 64))?
+        std.sys.Fs.write("/empty.gguf", Vec.new())?
+        for (path, want) in [("/cut.gguf", "/cut.gguf: GGUF truncated"), ("/empty.gguf", "GGUF header is cut short")] {
+            let map = rt_map_file(path)?
+            defer { let _ = try std.ReadMap.close(move map) }
+            let got = try { let _ = rt_open_gguf(map.view_of(), path)?
+                "" } catch { RuntimeError.Msg { msg } => msg }
+            assert got.starts_with(want)
+        }
+        let missing = try { std.ReadMap.close(rt_map_file("/none.gguf")?)?
+            false } catch { std.sys.IoError { .. } => true, std.os.Errno { .. } => false }
+        assert missing
     }
 }

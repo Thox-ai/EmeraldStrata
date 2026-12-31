@@ -34,10 +34,12 @@
 //     codebook helpers, which carry oracle unit tests)
 //
 // Representational adaptations (declared, not silent):
-//   - The Rust Gguf holds memory maps of one or more shard files. This port
-//     holds ONE file's bytes in memory (`data: Vec<u8>`) and its
-//     `data_offset`. Split-shard opening is not ported (see below).
-//   - gguf_raw_bytes returns an owned Vec<u8> copy; the oracle returns a
+//   - The Rust Gguf owns memory maps of one or more shard files. This port
+//     borrows ONE file's bytes (`data: [u8]`) and holds its `data_offset`;
+//     the command owns the mapping (rt_map_file) and closes it when the
+//     model is done. Split-shard opening is not ported (see below).
+//   - gguf_raw_bytes returns an owned Vec<u8> copy (the forward pass reads
+//     rows in place instead); the oracle returns a
 //     borrowed slice of the map.
 //   - Cur.str uses std.text.from_utf8_lossy, exactly like the oracle's
 //     String::from_utf8_lossy.
@@ -46,13 +48,12 @@
 //
 // What is NOT PORTED (present in the Rust oracle, absent or stubbed here;
 // do not treat this file as their port):
-//   - File opening and memory mapping: gguf_open / open_with_moe_options /
+//   - File opening: gguf_open / open_with_moe_options /
 //     open_with_ple / head / arch, the split-shard loop, the PLE shard
 //     substitution (add_ple / take_ple), page-cache preloading and its
 //     deferred state, the --arena anonymous-memory copy, mlock of expert
-//     pages, weights::* RAM accounting. rt_open_gguf (runtime_cpu.emerald)
-//     reads a whole file into memory instead. Blood has the pieces for the
-//     rest (std.os.mmap_ro_fd, std.tasks, std.sys.Env); it is not done yet.
+//     pages, weights::* RAM accounting. rt_map_file and rt_open_gguf
+//     (runtime_cpu.emerald) map one file and parse it.
 //   - write_gguf_file: not started; it needs only std.sys.Fs.
 //   - (Phase 3) The multi-shard forms of expert_ranges / mlock_experts:
 //     gguf_expert_ranges below is the single-file form; mlock itself is
@@ -206,8 +207,9 @@ pub struct Gguf {
     pub moe: MoeOptions,
     pub meta: Map<str, Value>,
     pub tensors: Map<str, TensorInfo>,
-    // The file's bytes (the oracle memory-maps them).
-    pub data: Vec<u8>,
+    // The file's bytes, borrowed: from the mapped file (rt_map_gguf) or from
+    // a buffer. Whoever holds them outlives this value; the compiler checks it.
+    pub data: [u8],
     // Offset of the tensor data area within `data`.
     pub data_offset: u64,
 }
@@ -292,7 +294,7 @@ priv fn next_multiple_of(p: u64, align: u64) -> Option<u64> {
 // Parse one GGUF file's bytes: the parsing half of the oracle's open_one
 // (the mmap, preload, arena and RAM-accounting side effects are not ported;
 // see the header). `file` in every TensorInfo is 0, as in open_one.
-pub fn gguf_parse(move data: Vec<u8>) -> Gguf fails { GgufError } {
+pub fn gguf_parse(data: [u8]) -> Gguf fails { GgufError } {
     let c = Cur { b: data, p: 0 }
     let magic = c.take(4)?
     if magic[0] != 71 || magic[1] != 71 || magic[2] != 85 || magic[3] != 70 {
@@ -371,7 +373,7 @@ pub fn gguf_raw_bytes(g: Gguf, t: TensorInfo, byte_len: u64) -> Vec<u8> fails { 
     if t.offset > std.u64.MAX - g.data_offset { fail .Msg { msg: "GGUF tensor offset overflow" } }
     let o = g.data_offset + t.offset
     if o > g.data.len() || byte_len > g.data.len() - o { fail .Msg { msg: "GGUF tensor bytes out of range" } }
-    g.data.slice(o, o + byte_len)
+    g.data[o..o + byte_len].to_vec()
 }
 
 // The tensor's bytes, sized by its GGML type (the oracle's Gguf.bytes).

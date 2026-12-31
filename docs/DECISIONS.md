@@ -2,6 +2,14 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-30: release 0.1.3, memory-mapped files (Odette Lark)
+
+Tommy Xaypanya said go on memory-mapped files.
+
+- **The command owns the mapping, and the model borrows from it.** The compiler then refuses any code that closes the file too early. Alternative: the standard library's shared view, which is checked at run time and copies on every read. Rejected as slower and later to fail.
+- **Mapping is the only way a file is opened.** The original does the same. A switch back to copying would be a second path to test, for no known need.
+- **No read-ahead hint.** Asking the system to load the whole file early did not make a first run faster in our tests, and would work against a model larger than memory.
+
 ## 2026-12-30: release 0.1.2, the fast mode (Odette Lark)
 
 Tommy Xaypanya said go on the faster CPU code.
@@ -42,7 +50,7 @@ Choices made in carrying it out (Odette Lark):
 
 **Use Blood's `regex` package.** The pre-tokenizer patterns need lookahead. It is pinned in `emerald/package.lock` and granted no capabilities.
 
-**Read the whole file into memory.** Simple, and enough for models that fit. Mapping it is in the queue.
+**Read the whole file into memory.** Simple, and enough for models that fit. (Mapped since 0.1.3, above.)
 
 **Correct an earlier premise.** The specification and several file headers say Blood 0.0.26 lacks file access, memory mapping, environment access, threads and C calls. It has all of them (`std.sys.Fs`, `std.os.mmap_ro_fd`, `std.sys.Env`, `std.tasks`, `extern`). Work described there as impossible is work not done yet.
 

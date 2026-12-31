@@ -1264,7 +1264,7 @@ priv fn hadamard_test_gguf(nextn: u32, listed: [str]) -> Vec<u8> {
 
 priv fn hadamard_ok(move bytes: Vec<u8>) -> bool {
     try {
-        let g = gguf_parse(move bytes)?
+        let g = gguf_parse(bytes)?
         (hadamard_from_gguf(g)?).is_some()
     } catch {
         GgufError.Msg { .. } => false,
@@ -1276,7 +1276,7 @@ priv fn hadamard_ok(move bytes: Vec<u8>) -> bool {
 
 priv fn hadamard_err(move bytes: Vec<u8>) -> str {
     try {
-        let g = gguf_parse(move bytes)?
+        let g = gguf_parse(bytes)?
         hadamard_from_gguf(g)?
         "no error"
     } catch {

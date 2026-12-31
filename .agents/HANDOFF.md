@@ -5,10 +5,10 @@ Policy: THOX-REPO-001 v1.0
 
 ## Now
 
-- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 716 of 716 tests on Linux x86-64 and Apple silicon. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
+- Done: the CPU engine runs seven architectures, bit-identical to the Rust oracle. 718 of 718 tests on Linux x86-64 and Apple silicon. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
 - In progress: nothing claimed. Before you start, say which files you take on the bridge or in this file; two lanes pushed to `main` on 2026-12-30
-- Released: v0.1.0, v0.1.1 and v0.1.2 on 2026-12-30, marked as pre-releases. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
-- Next: item 4 of [docs/QUEUE.md](../docs/QUEUE.md)
+- Released: v0.1.0 to v0.1.3 on 2026-12-30, marked as pre-releases. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
+- Next: item 5 of [docs/QUEUE.md](../docs/QUEUE.md)
 
 | Path | Role |
 |---|---|
@@ -25,6 +25,7 @@ Policy: THOX-REPO-001 v1.0
 - Test command: `tools/gate.sh`. Build command: `tools/gate.sh build`. On a busy machine set `BLOOD_TEST_TIMEOUT_MS=300000`. Release archive: `tools/package.sh`, run once on Linux x86-64 and once on Apple silicon. All work on a renamed copy
 - For a new version, change `emerald/package.emerald`, `CLI_VERSION` and `CLI_USAGE` in `cli.emerald`, the README badge and quick start, and `docs/QUICKSTART.md`
 - `thox-desktop` starts processes on the Mac at background priority, so timings taken through it mean little
+- `Gguf.data` is a view. The caller keeps the bytes: a `std.ReadMap` from `rt_map_file` in the command, a `Vec<u8>` in tests. A function that takes a `Gguf` and changes a `Weights` should take `mut`, not pass it through, or the compiler assumes the result borrows from both
 - After any engine change, run `tools/parity.py` too, with and without `--fast-cpu`
 
 ### Open contradictions, not resolved here
@@ -39,7 +40,7 @@ Policy: THOX-REPO-001 v1.0
 |---|---|
 | Description, topics, README, badges, previews, guides, NOTICE | present |
 | LICENSE | present as `LICENSE.md`; upstream's license is required, so there is no THOX license text |
-| Release | present: v0.1.2, a CPU-only preview (notes in `docs/releases/`) |
+| Release | present: v0.1.3, a CPU-only preview (notes in `docs/releases/`) |
 
 ---
 

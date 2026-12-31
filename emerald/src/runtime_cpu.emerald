@@ -150,11 +150,22 @@ priv fn rt_weights_msg(e: WeightsError) -> str {
     }
 }
 
-// Read and parse one GGUF file, with the oracle's truncation check.
-pub fn rt_open_gguf(path: str) -> Gguf needs { std.sys.Fs } fails { RuntimeError, std.sys.IoError } {
-    let data = std.sys.Fs.read(path)?
+// Map one file read-only, as the oracle does: its pages come in from the
+// drive when they are first read, and the system may drop them again. The
+// caller closes the mapping after the last use of the model. Like any mapped
+// file, one that is cut short while in use ends the program.
+pub fn rt_map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        // A folder or a device cannot be mapped, and the system only says "invalid".
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind: if kind is .Invalid && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir { .IsDir } else { kind } },
+    }
+}
+
+// Parse the bytes of one GGUF file, with the oracle's truncation check.
+// `path` is only for the message.
+pub fn rt_open_gguf(data: [u8], path: str) -> Gguf fails { RuntimeError } {
     try {
-        let g = gguf_parse(move data)?
+        let g = gguf_parse(data)?
         if g.meta.lookup("split.count") is .Some(v) && (v.as_u64() ?? 1) > 1 {
             fail GgufError.Msg { msg: "split GGUF files are not supported by the Emerald runtime yet; merge the parts first" }
         }
@@ -415,7 +426,7 @@ priv fn rt_row_bytes(w: Weights, t: RtMat, r: u64) -> [u8] { rt_rows_bytes(w, t,
 // The bytes of rows [r, r + n).
 priv fn rt_rows_bytes(w: Weights, t: RtMat, r: u64, n: u64) -> [u8] {
     let rb = ggml_row_bytes(t.ty, t.cols)
-    if t.own.len() > 0 { t.own.view_of()[r * rb..(r + n) * rb] } else { w.g.data.view_of()[t.at + r * rb..t.at + (r + n) * rb] }
+    if t.own.len() > 0 { t.own.view_of()[r * rb..(r + n) * rb] } else { w.g.data[t.at + r * rb..t.at + (r + n) * rb] }
 }
 
 pub fn rt_row(w: Weights, t: RtMat, r: u64) -> Vec<f32> {

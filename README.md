@@ -7,7 +7,7 @@
 
 [![License: RustingStrata 1.0](https://img.shields.io/badge/license-RustingStrata%201.0-05A451)](LICENSE.md)
 [![Last commit](https://img.shields.io/github/last-commit/Thox-ai/EmeraldStrata/main?color=05A451)](https://github.com/Thox-ai/EmeraldStrata/commits/main)
-[![Release: 0.1.2, CPU preview](https://img.shields.io/badge/release-0.1.2%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.2)
+[![Release: 0.1.3, CPU preview](https://img.shields.io/badge/release-0.1.3%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.3)
 [![THOX.ai](https://img.shields.io/badge/THOX.ai-05A451)](https://thox.ai)
 [![Tests: 716 passing](https://img.shields.io/badge/tests-716%20passing-05A451)](docs/VALIDATION.md)
 [![Parity: bit-identical on CPU](https://img.shields.io/badge/CPU%20parity-bit--identical-05A451)](docs/VALIDATION.md)
@@ -36,8 +36,8 @@ On Linux x86-64, or an Apple silicon Mac with `p=macos-arm64`:
 
 ```sh
 p=linux-x86_64
-curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.2/emeraldstrata-0.1.2-$p.tar.gz
-tar xzf emeraldstrata-0.1.2-$p.tar.gz && cd emeraldstrata-0.1.2-$p
+curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.3/emeraldstrata-0.1.3-$p.tar.gz
+tar xzf emeraldstrata-0.1.3-$p.tar.gz && cd emeraldstrata-0.1.3-$p
 curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
 ./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Why is the sky blue?"
 ```
@@ -114,7 +114,7 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 
 ## Releases
 
-[0.1.2](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.2), 30 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
+[0.1.3](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.3), 30 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
 
 ## Agent handoff
 

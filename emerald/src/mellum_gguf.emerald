@@ -311,12 +311,6 @@ pub fn mellumgguf_tiny_bytes(omit: [str]) -> Vec<u8> {
     mlg_build_file(mlg_tiny_entries(), omit, tensors)
 }
 
-// The tiny fixture parsed, as the oracle opens the
-// written file.
-pub fn mellumgguf_tiny(omit: [str]) -> Gguf fails { GgufError } {
-    gguf_parse(mellumgguf_tiny_bytes(omit))?
-}
-
 // The same fixture as a header-level Gguf value
 // (identical meta and tensor infos, no tensor data).
 pub fn mellumgguf_tiny_headers(omit: [str]) -> Gguf {
@@ -475,8 +469,9 @@ priv fn mlg_production(with_norm: bool) -> Gguf {
 // ---------------------------------------------------------------------------
 
 test "mellum tiny layout" {
-    let g = mellumgguf_tiny([])?
-    let c = mlg_config_of(mellumgguf_tiny([])?) ?? fail GgufError.Truncated
+    let file = mellumgguf_tiny_bytes([])
+    let g = gguf_parse(file)?
+    let c = mlg_config_of(gguf_parse(file)?) ?? fail GgufError.Truncated
     assert c.arch == "mellum"
     assert c.layers == [.Attn, .Attn, .Attn, .Attn]
     assert c.swa == [true, true, true, false]

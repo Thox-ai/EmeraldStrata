@@ -11,9 +11,9 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.2"
+pub const CLI_VERSION: str = "0.1.3"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.2: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.3: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:
@@ -128,11 +128,12 @@ priv fn cli_text(arg: str) -> str needs { std.sys.Stdio } fails { CliFault, std.
     b.to_str() ?? fail CliFault.Failed { msg: "standard input is not UTF-8" }
 }
 
-priv fn cli_open(path: str) -> Gguf needs { std.sys.Fs } fails { CliFault, std.sys.IoError } {
-    try { rt_open_gguf(path)? } catch {
+// The model in a mapped file. Every command maps, uses, then closes the file;
+// the compiler refuses a close while the model still reads from it.
+priv fn cli_open(data: [u8], path: str) -> Gguf fails { CliFault } {
+    try { rt_open_gguf(data, path)? } catch {
         // The truncation message already names the file.
         RuntimeError.Msg { msg } => fail CliFault.Failed { msg: if msg.starts_with(path) { msg } else { "${path}: ${msg}" } },
-        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind: kind },
     }
 }
 
@@ -197,7 +198,9 @@ pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
 priv fn cmd_info(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliFault, std.sys.IoError } {
     let a = cli_split(args, ["--model"], [])?
     let path = a.options.lookup("--model") ?? (if a.operands.len() == 1 { a.operands[0].clone() } else { fail .Usage { msg: "info needs one MODEL.gguf" } })
-    std.sys.Stdio.write_out(cli_info_text(cli_open(path)?)?)?
+    let map = rt_map_file(path)?
+    defer { let _ = try std.ReadMap.close(move map) }
+    std.sys.Stdio.write_out(cli_info_text(cli_open(map.view_of(), path)?)?)?
 }
 
 priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliFault, std.sys.IoError } {
@@ -205,7 +208,9 @@ priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Cl
     cli_no_operands(a)?
     let path = cli_need(a, "--model")?
     let text = cli_text(cli_need(a, "--input")?)?
-    let t = cli_bpe(cli_open(path)?)?
+    let map = rt_map_file(path)?
+    defer { let _ = try std.ReadMap.close(move map) }
+    let t = cli_bpe(cli_open(map.view_of(), path)?)?
     std.sys.Stdio.write_out("{\"tokens\":${u64_list(cli_encode(t, text, a.switches.contains("--parse-special"))?)}}\n")?
 }
 
@@ -223,7 +228,9 @@ priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     let input = try { score_parse_input(text)? } catch { ScoreError.Msg { msg } => fail CliFault.Failed { msg: msg } }
     let full = a.options.lookup("--full-logits")
     if full is .Some(p) && std.sys.Fs.exists(p)? { fail .Failed { msg: "--full-logits ${p} already exists" } }
-    let m = cli_load(cli_open(path)?, a.switches.contains("--fast-cpu"))?
+    let map = rt_map_file(path)?
+    defer { let _ = try std.ReadMap.close(move map) }
+    let m = cli_load(cli_open(map.view_of(), path)?, a.switches.contains("--fast-cpu"))?
     let prompt: Vec<u64> = [id.to_u64() for id in input.prompt]
     let cont: Vec<u64> = [id.to_u64() for id in input.continuation]
     for id in prompt { cli_check_id(m, id)? }
@@ -287,7 +294,9 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     let n = cli_u64(a, "-n")? ?? 128
     if a.switches.contains("--no-think") && !a.switches.contains("--chat") { fail .Usage { msg: "--no-think needs --chat" } }
     let text = cli_text(cli_need(a, "--prompt")?)?
-    let g = cli_open(path)?
+    let map = rt_map_file(path)?
+    defer { let _ = try std.ReadMap.close(move map) }
+    let g = cli_open(map.view_of(), path)?
     let sampler = cli_sampler(a, g.meta)?
     let t = cli_bpe(g)?
     let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"))? } else { text }

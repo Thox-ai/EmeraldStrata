@@ -4,8 +4,8 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 
 | Check | Result |
 |---|---|
-| Tests in the language, Linux x86-64 | 716 of 716 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 716 of 716 pass |
+| Tests in the language, Linux x86-64 | 718 of 718 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | 718 of 718 pass |
 | Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
 | Logits against the Rust engine, default mode | 10,334,976 compared, all bits equal |
@@ -139,6 +139,25 @@ Rust reads prompts faster in every row. After a 991-token prompt, Qwen3-0.6B Q4_
 On a Mac with an M4 Pro, `--fast-cpu` read an 8-token prompt at 136.2 tokens a second and wrote 200 tokens at 57.6 (Qwen3-0.6B Q8_0). Tommy Xaypanya ran it once from Terminal, with the build from commit `20675176`, whose engine is the released one. The default mode and the Rust engine were not timed there. Earlier runs on that Mac, started by a background service at low priority, wrote only 7.4 to 8.7.
 
 The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
+
+## Memory
+
+Since 0.1.3 the model file is mapped: the system reads each part of it on first use. "Own memory" is what only the program can use. The system can take back the rest, which is the file's data. Linux, two cores, `--fast-cpu`, an 8-token prompt and 40 tokens, one run each.
+
+| Model file | Version | Own memory | With the file's data | Whole run, file not cached | Whole run, file cached |
+|---|---|---|---|---|---|
+| Qwen3-0.6B Q8_0, 610 MB | 0.1.2 | 660 MB | 663 MB | 3.76 s | 3.12 s |
+| | 0.1.3 | 50 MB | 663 MB | 4.22 s | 2.88 s |
+| Qwen3.5-0.8B Q4_K_M, 508 MB | 0.1.2 | 595 MB | 598 MB | 4.18 s | 4.16 s |
+| | 0.1.3 | 87 MB | 598 MB | 4.47 s | 3.72 s |
+
+With the file not cached, repeat runs took 0.3 to 0.9 seconds longer than 0.1.2. `info` on the first file took 0.02 seconds instead of about 0.9.
+
+With all memory limited to 300 MB, the system stopped 0.1.2 on the first model. 0.1.3 finished: the prompt at 4.07 tokens a second, 12 tokens at 0.56, and the same text as without the limit. That is one small model under an artificial limit. No model larger than a whole machine's memory was tried, and none of this was measured on a Mac.
+
+Reply speed did not change: across the five models, 12.5 to 18.9 tokens a second with 0.1.3 and 12.3 to 18.6 with 0.1.2, two runs each.
+
+A file emptied while a command was using it stopped the command with a bus error. That is how mapped files work, and the original maps its files too.
 
 ## Setup
 

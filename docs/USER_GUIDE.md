@@ -22,7 +22,11 @@ emeraldstrata info MODEL.gguf
 
 Its last line is `runs here     yes, on the CPU` or `no:` with the reason.
 
-A model needs free memory for its whole file, plus its context. Large models work if they fit, but slowly: expect a few tokens a second from a 0.6B model on two cores, and less as models grow.
+The model file is read from the drive as it is needed, not copied into memory first. The command itself takes little: 50 to 90 MB for the two small models we measured, more as the chat grows. The system keeps the file's data in spare memory, and it can drop that data when another program needs room.
+
+For good speed, have free memory for the whole file. With less, the model still runs, but it reads the drive again for every token and becomes very slow. The first run after a restart is also slower, because the file is read during the prompt.
+
+Do not change, shorten or replace a model file in place while a command uses it. The command can stop with an error, or answer wrongly. Deleting the file, or moving a new one over it, is safe on Linux and macOS.
 
 ## Generate text
 
@@ -96,7 +100,7 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **Can I sell a product that uses it?** Yes, including a paid service that answers with it, if you include the line "Uses RustingStrata by Vasyl Trefilov." in its credits. You may not sell EmeraldStrata itself as an inference engine. The [license](../LICENSE.md) has the exact terms.
 
-**Is it as fast as the Rust engine?** Only in one mode. It has the Rust engine's accurate CPU path, at a similar speed in our tests. It has no equivalent of `--fast-cpu` or `--gpu`, which are much faster.
+**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, this engine wrote replies faster on four of the five models we timed, and the Rust engine read prompts faster on all five. The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
 
 ## The Rust engine
 
