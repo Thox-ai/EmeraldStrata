@@ -125,6 +125,8 @@ Five more ran the same way before 0.1.5: `docs/verification/emeraldstrata-page-2
 
 The page is now a short `index.html` that loads its style and script from this repository at a pinned commit, with integrity hashes. That needs no file from the Space itself, so the iPhone fault above cannot come back that way. The public Space was tested in Chrome, signed out, at 430 px against live Hugging Face pages: Qwen4 runs, Llama does not, Qwen4 and Qwen3.5 can be converted, and Inkling 2 can be converted for llama.cpp. Safari was not tested.
 
+With 0.1.6, `google/gemma-4-E2B-it` was converted to Q4_K_M by the same job, started through the API and without publishing: 4 min 10 s on `cpu-upgrade`, and the new file answered in EmeraldStrata 0.1.6. This conversion needs more than 15 GB of memory: it was stopped for that reason on a machine of that size. The public Space and the page on thox.ai were opened in Chrome, signed out, at 430 px: both say that Gemma 4 E2B runs and offer its 21 files.
+
 ### The 0.1.3 release files
 
 Built from commit `ec230799`, which carries the tag `v0.1.3`.
