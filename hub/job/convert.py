@@ -23,6 +23,8 @@ ENGINE = "0.1.4"
 ENGINE_SHA = "fb0e3f013df4c1eb687c4505202093e5e36b2b364009238b8d47fd4d2d725d2a"
 LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
+# llama.cpp pins 4.57.6, which cannot read the tokenizers of models published since version 5.
+TRANSFORMERS = "5.27.1"
 PROMPT = "Name the planets in order from the Sun."
 QUANTS = {"Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"}
 MODEL_ID = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
@@ -57,6 +59,7 @@ def llama(work):
     run(sys.executable, "-m", "venv", work / "venv")
     python = work / "venv" / "bin" / "python"
     run(python, "-m", "pip", "install", "-q", "-r", app / "requirements" / "requirements-convert_hf_to_gguf.txt", "cmake")
+    run(python, "-m", "pip", "install", "-q", f"transformers=={TRANSFORMERS}")
     return app, python
 
 
