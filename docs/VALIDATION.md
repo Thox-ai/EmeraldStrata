@@ -136,7 +136,7 @@ For 0.1.2: a 221-token prompt, then 32 tokens, greedy, one run each, on the same
 
 Rust reads prompts faster in every row. After a 991-token prompt, Qwen3-0.6B Q4_K_M wrote 12.7 tokens a second here and 5.6 in Rust. Only two cores were tried, so this says nothing about a larger processor.
 
-**Speed on a Mac is not properly measured.** On an M4 Pro, `--fast-cpu` wrote 7.4 to 8.7 tokens a second where the default wrote 3.1 to 3.5 (Qwen3-0.6B Q8_0). Those runs were started by a background service at low priority, and gained nothing beyond four threads, which is the number of that Mac's efficiency cores.
+On a Mac with an M4 Pro, `--fast-cpu` read an 8-token prompt at 136.2 tokens a second and wrote 200 tokens at 57.6 (Qwen3-0.6B Q8_0). Tommy Xaypanya ran it once from Terminal, with the build from commit `20675176`, whose engine is the released one. The default mode and the Rust engine were not timed there. Earlier runs on that Mac, started by a background service at low priority, wrote only 7.4 to 8.7.
 
 The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
 

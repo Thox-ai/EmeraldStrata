@@ -5,7 +5,7 @@ What is left, in order. Each item is done when its check passes. Line counts are
 | # | Work | Done when |
 |---|---|---|
 | 4 | Memory-mapped files | Same bits as now; a model no longer needs its file size in memory at the start |
-| 5 | Rest of the fast CPU path: the 13 packed types `--fast-cpu` refuses (TQ, PTQ, NVFP4, MXFP4, Q1_0, PQ2_0, Q8_1, Q8_K), and the original's wider prompt kernels | Same bits as the oracle's `--fast-cpu`; prompts as fast as the oracle's; a Mac timed at normal priority |
+| 5 | Rest of the fast CPU path: the 13 packed types `--fast-cpu` refuses (TQ, PTQ, NVFP4, MXFP4, Q1_0, PQ2_0, Q8_1, Q8_K), and the original's wider prompt kernels | Same bits as the oracle's `--fast-cpu`; prompts as fast as the oracle's |
 | 6 | Rest of `model.rs`: hyper-connections, n-gram embeddings, QSA, Hadamard files, Mellum, LoRA, MTP, control vectors (`cvec.rs`, 919) | `parity.py --synthetic` gains a passing case for each |
 | 7 | The twelve families with their own forward pass, on the CPU, starting with DeepSeek | The oracle's own fixtures match for each |
 | 8 | Server and chat page over `pkg/http`: `serve.rs`, `mcp.rs`, `sandbox.rs`, `crew.rs` (145), `hf.rs` (115) | The oracle's HTTP contract tests pass |

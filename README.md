@@ -73,7 +73,7 @@ tools/gate.sh build
 | DeepSeek, Gemma 4, GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
 | CUDA, Vulkan and HIP | Policy and tables are ported. No GPU code runs |
 | HTTP server, chat page, vision, tools | Request handling is ported and tested in parts. They do not run |
-| Speed | With `--fast-cpu`, five small models wrote 14 to 18 tokens a second on two cores, and read a prompt at 24 to 51. The default, accurate mode wrote 3 to 5 |
+| Speed | With `--fast-cpu`, five small models wrote 14 to 18 tokens a second on two cores, and read a prompt at 24 to 51. On an M4 Pro Mac, one of them wrote 57.6. The default, accurate mode wrote 3 to 5 |
 
 If you need those today, use the Rust engine. It is kept unchanged on the [`rust-oracle-v1.9.1`](https://github.com/Thox-ai/EmeraldStrata/tree/rust-oracle-v1.9.1) branch. The order of the remaining work is in the [queue](docs/QUEUE.md).
 
