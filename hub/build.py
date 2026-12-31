@@ -6,14 +6,17 @@ Hugging Face shows a Space in a frame. While the Space is private, a browser tha
 blocks third-party cookies (every iPhone) cannot load a second file from it, so the
 styles and the script have to be inside the page. The three fonts come from
 this public repository through jsDelivr, and the conversion script from GitHub.
+esbuild, through npx, shortens the script so that the page fits in one upload.
 """
 import hashlib
 import pathlib
 import re
+import subprocess
 import sys
 
 HUB = pathlib.Path(__file__).resolve().parent
 LIMIT = 64 * 1024
+ESBUILD = "esbuild@0.28.2"
 
 
 def module(name, exports, needs=""):
@@ -34,6 +37,7 @@ def main():
     script = module("engine", ["archVerdict", "CONVERTS", "familyName", "judge", "PLANNED", "readHeader", "RUNS", "runsIn", "VERSION"]) \
         + module("oauth", ["canSignIn", "finishSignIn", "inFrame", "ownTab", "session", "signIn", "signOut", "wanted", "wantsSignIn"]) + app
     script = "\n".join(x.strip() for x in script.split("\n") if x.strip() and not re.match(r"\s*//", x))
+    script = subprocess.run(["npx", "--yes", ESBUILD, "--minify", "--charset=utf8", "--target=es2022", "--format=esm"], input=script, capture_output=True, text=True, check=True).stdout.strip()
     if "</script" in script:
         sys.exit("the script would end the page early")
     page = (HUB / "index.html").read_text().replace("<!--{logo}-->", (HUB / "logo.svg").read_text().strip()).replace("/*{style}*/", style).replace("/*{script}*/", script)
