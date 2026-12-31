@@ -58,6 +58,15 @@ The seven small architecture models have rows too short for the integer kernels,
 
 Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
 
+### The 0.1.3 release files
+
+Built from commit `ec230799`, which carries the tag `v0.1.3`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.3-linux-x86_64.tar.gz` | `8524cf5a87e69326ff64faf8b11029eb15517401725f4e53de8db99f9085dcc5` | `parity.py` on all 32 models, in both modes: no bit differs |
+| `emeraldstrata-0.1.3-macos-arm64.tar.gz` | `5428fbe03c5e8efedde7d9f89294f8fc9f91475c4fe9340154b4ea2229a029b0` | 718 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's in both modes |
+
 ### The 0.1.2 release files
 
 Built from commit `3ff3d57e`, which carries the tag `v0.1.2`.
@@ -153,7 +162,9 @@ Since 0.1.3 the model file is mapped: the system reads each part of it on first 
 
 With the file not cached, repeat runs took 0.3 to 0.9 seconds longer than 0.1.2. `info` on the first file took 0.02 seconds instead of about 0.9.
 
-With all memory limited to 300 MB, the system stopped 0.1.2 on the first model. 0.1.3 finished: the prompt at 4.07 tokens a second, 12 tokens at 0.56, and the same text as without the limit. That is one small model under an artificial limit. No model larger than a whole machine's memory was tried, and none of this was measured on a Mac.
+With all memory limited to 300 MB, the system stopped 0.1.2 on the first model. 0.1.3 finished: the prompt at 4.07 tokens a second, 12 tokens at 0.56, and the same text as without the limit. That is one small model under an artificial limit. No model larger than a whole machine's memory was tried, on Linux or on a Mac.
+
+On the M4 Pro Mac, the first model and the same 40 tokens had a peak memory footprint of 1,515 MB with 0.1.2 and 70 MB with 0.1.3, by `/usr/bin/time -l`. One run each.
 
 Reply speed did not change: across the five models, 12.5 to 18.9 tokens a second with 0.1.3 and 12.3 to 18.6 with 0.1.2, two runs each.
 
