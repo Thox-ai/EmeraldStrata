@@ -1,9 +1,10 @@
-"""Convert a Hugging Face model to GGUF, prove it in EmeraldStrata, publish it.
+"""Convert a Hugging Face model to GGUF, prove that it runs, publish it.
 
 Runs as a Hugging Face Job on the account of the person who started it, in the
 python:3.12 image. llama.cpp does the converting, from one pinned commit. Settings come from the environment: SOURCE (model id), REVISION,
 QUANT, TARGET (new model id), PRIVATE ("1" or "0"), HF_TOKEN (secret).
-Nothing is uploaded unless EmeraldStrata loads the file and generates text.
+Any text model that llama.cpp converts is taken. The new file has to load and write
+text before anything is uploaded: in EmeraldStrata if it runs the family, otherwise in llama.cpp.
 
 Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
 """
@@ -22,12 +23,9 @@ ENGINE = "0.1.4"
 ENGINE_SHA = "fb0e3f013df4c1eb687c4505202093e5e36b2b364009238b8d47fd4d2d725d2a"
 LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
+PROMPT = "Name the planets in order from the Sun."
 QUANTS = {"Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"}
 MODEL_ID = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
-RUNS = {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM", "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM",
-        "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM", "FlintForCausalLM",
-        "Qwen3ForCausalLM", "Qwen3MoeForCausalLM", "Qwen3NextForCausalLM", "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5ForCausalLM", "Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}
 
 
 def stop(message):
@@ -51,20 +49,51 @@ def fetch(url, archive, into):
         t.extractall(into, filter="data")
 
 
-def llama(work, quantizer):
-    """The converter, a Python of its own and, if needed, a built llama-quantize."""
+def llama(work):
+    """The converter, and a Python of its own."""
     fetch(f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_COMMIT}.tar.gz", work / "llama.tar.gz", work)
     app = work / f"llama.cpp-{LLAMA_COMMIT}"
     # Its packages pin an older huggingface_hub, which must not replace the one this script is using.
     run(sys.executable, "-m", "venv", work / "venv")
     python = work / "venv" / "bin" / "python"
     run(python, "-m", "pip", "install", "-q", "-r", app / "requirements" / "requirements-convert_hf_to_gguf.txt", "cmake")
-    if quantizer:
-        jobs = os.cpu_count() or 2
-        run(python.with_name("cmake"), "-S", app, "-B", app / "build", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
-            "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_BUILD_UI=OFF", "-DBUILD_SHARED_LIBS=OFF", stdout=subprocess.DEVNULL)
-        run(python.with_name("cmake"), "--build", app / "build", "--target", "llama-quantize", "-j", jobs, stdout=subprocess.DEVNULL)
     return app, python
+
+
+def build(app, python, tool):
+    """Build one llama.cpp program and return its path."""
+    cmake = python.with_name("cmake")
+    if not (app / "build").exists():
+        run(cmake, "-S", app, "-B", app / "build", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
+            "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_BUILD_UI=OFF", "-DBUILD_SHARED_LIBS=OFF", stdout=subprocess.DEVNULL)
+    run(cmake, "--build", app / "build", "--target", tool, "-j", os.cpu_count() or 2, stdout=subprocess.DEVNULL)
+    return app / "build" / "bin" / tool
+
+
+def try_emerald(work, out):
+    """EmeraldStrata's facts and reply, or None if it does not run this file."""
+    binary = engine(work)
+    seen = subprocess.run([binary, "info", out], capture_output=True, text=True, errors="replace")
+    print(seen.stdout, seen.stderr, flush=True)
+    if seen.returncode or "runs here     yes" not in seen.stdout:
+        return None
+    made = subprocess.run([binary, "generate", "--model", out, "--chat", "--no-think", "--fast-cpu", "-n", "60", "--temp", "0",
+                           "--prompt", PROMPT], capture_output=True, text=True, errors="replace")
+    print(made.stdout, made.stderr, flush=True)
+    if made.returncode or len(made.stdout.strip()) < 20:
+        stop("EmeraldStrata loaded the file but wrote no answer")
+    return seen.stdout.strip(), made.stdout.strip()
+
+
+def try_llama(app, python, out):
+    """llama.cpp's reply. The model may think first, so there is room for more words."""
+    made = subprocess.run([build(app, python, "llama-completion"), "-m", out, "--jinja", "--single-turn", "--no-display-prompt", "--simple-io",
+                           "-c", "2048", "-n", "120", "--temp", "0", "-p", PROMPT], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    print(made.stdout, made.stderr[-4000:], flush=True)
+    sample = made.stdout.replace("> EOF by user", "").strip()
+    if made.returncode or len(sample) < 20:
+        stop("llama.cpp converted the file but could not run it")
+    return sample
 
 
 def engine(work):
@@ -81,30 +110,48 @@ def engine(work):
 
 
 def card(src, rev, info, quant, file, size, sha, target, facts, sample):
+    """The model page. `facts` is EmeraldStrata's description, or None if llama.cpp ran the test."""
+    emerald = facts is not None
     data = info.card_data.to_dict() if info.card_data else {}
     head = {k: data[k] for k in ("license", "license_name", "license_link", "language", "pipeline_tag") if data.get(k)}
-    head.update(base_model=src, base_model_relation="quantized", library_name="emeraldstrata",
-                tags=["gguf", "emeraldstrata", "emerald", "conversational"])
+    head.update(base_model=src, base_model_relation="quantized", library_name="emeraldstrata" if emerald else "gguf",
+                tags=["gguf", "conversational"] + (["emeraldstrata", "emerald"] if emerald else ["llama-cpp"]))
     front = "\n".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in head.items())
-    title = target.split("/")[1]
+    llama_link = f"[llama.cpp](https://github.com/ggml-org/llama.cpp) {LLAMA_TAG}"
+    get = f"curl -L -o {file} https://huggingface.co/{target}/resolve/main/{file}"
+    if emerald:
+        tested = f"loaded and run with [EmeraldStrata](https://github.com/Thox-ai/EmeraldStrata) {ENGINE}"
+        how = f"""Install [EmeraldStrata](https://www.thox.ai/emeraldstrata#install), then:
+
+```sh
+{get}
+./emeraldstrata generate --model {file} --chat --no-think --fast-cpu -n 400 --prompt "{PROMPT}"
+```
+
+It is a standard GGUF file, so other GGUF tools can read it too."""
+        seen, credit = f"```text\n{facts}\n```\n\n", "\nUses RustingStrata by Vasyl Trefilov.\n"
+    else:
+        tested = "loaded and run with it"
+        how = f"""Install {llama_link} or later, then:
+
+```sh
+{get}
+llama-cli -m {file} --jinja -p "{PROMPT}"
+```
+
+Apps built on llama.cpp can read it if their version knows this model family. EmeraldStrata does not run the family yet."""
+        seen, credit = "", ""
     return f"""---
 {front}
 ---
 
-# {title}
+# {target.split("/")[1]}
 
-[{src}](https://huggingface.co/{src}) in GGUF format, `{quant}`. It was converted with [llama.cpp](https://github.com/ggml-org/llama.cpp) {LLAMA_TAG} from revision `{rev[:12]}`, then loaded and run with [EmeraldStrata](https://github.com/Thox-ai/EmeraldStrata) {ENGINE} before it was published.
+[{src}](https://huggingface.co/{src}) in GGUF format, `{quant}`. It was converted with {llama_link} from revision `{rev[:12]}`, then {tested} before it was published. Text only.
 
 ## Run it
 
-Install EmeraldStrata from its [releases](https://github.com/Thox-ai/EmeraldStrata/releases), then:
-
-```sh
-curl -L -o {file} https://huggingface.co/{target}/resolve/main/{file}
-./emeraldstrata generate --model {file} --chat --no-think --fast-cpu -n 400 --prompt "Why is the sky blue?"
-```
-
-It is a standard GGUF file, so other GGUF tools can read it too.
+{how}
 
 ## File
 
@@ -116,11 +163,7 @@ It is a standard GGUF file, so other GGUF tools can read it too.
 
 The run below shows that the file loads and generates. It says nothing about the quality of the answers.
 
-```text
-{facts}
-```
-
-Prompt: `Why is the sky blue?` First words of the reply:
+{seen}Prompt: `{PROMPT}` First words of the reply:
 
 ```text
 {sample}
@@ -129,8 +172,8 @@ Prompt: `Why is the sky blue?` First words of the reply:
 ## Limits and license
 
 Quantizing makes a model smaller and slightly less accurate. The model's own limits still apply: read the [original card](https://huggingface.co/{src}). The weights keep the original license.
-
-Uses RustingStrata by Vasyl Trefilov.
+{credit}
+Converted on [thox.ai/emeraldstrata](https://www.thox.ai/emeraldstrata).
 """
 
 
@@ -158,8 +201,6 @@ def main():
     if not (info.card_data and info.card_data.get("license")):
         stop("the model names no license, so it cannot be republished")
     arch = ((info.config or {}).get("architectures") or ["unknown"])[0]
-    if arch not in RUNS:
-        stop(f"EmeraldStrata does not run {arch} yet")
     need = sum(f.size or 0 for f in info.siblings if f.rfilename.endswith(".safetensors"))
     free = shutil.disk_usage(work).free
     if need * 2.6 > free:
@@ -175,40 +216,36 @@ def main():
                              allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model", "*.jinja"])
 
     step("3/5 Converting")
-    app, python = llama(work, quant != "Q8_0")
+    app, python = llama(work)
+    known = subprocess.run([python, "-c", "import sys; sys.path[:0] = ['.', 'gguf-py']; from conversion import TEXT_MODEL_MAP as m; sys.exit(sys.argv[1] not in m)", arch], cwd=app)
+    if known.returncode:
+        stop(f"llama.cpp {LLAMA_TAG} does not convert {arch} yet")
     name = re.sub(r"[^\w.-]", "-", src.split("/")[1])
     out = work / f"{name}-{quant}.gguf"
     full = out if quant == "Q8_0" else work / "full.gguf"
     run(python, app / "convert_hf_to_gguf.py", here, "--outfile", full, "--outtype", "q8_0" if quant == "Q8_0" else "auto")
     shutil.rmtree(here)
     if full != out:
-        run(app / "build" / "bin" / "llama-quantize", full, out, quant)
+        run(build(app, python, "llama-quantize"), full, out, quant)
         full.unlink()
 
-    step("4/5 Running it in EmeraldStrata")
-    binary = engine(work)
-    seen = subprocess.run([binary, "info", out], capture_output=True, text=True)
-    print(seen.stdout, seen.stderr, flush=True)
-    if seen.returncode or "runs here     yes" not in seen.stdout:
-        stop("EmeraldStrata does not run the converted file")
-    made = subprocess.run([binary, "generate", "--model", out, "--chat", "--no-think", "--fast-cpu", "-n", "60", "--temp", "0",
-                           "--prompt", "Why is the sky blue?"], capture_output=True, text=True, errors="replace")
-    print(made.stdout, made.stderr, flush=True)
-    sample = made.stdout.strip()
-    if made.returncode or len(sample) < 20:
-        stop("EmeraldStrata loaded the file but wrote no answer")
+    step("4/5 Running it")
+    facts, sample = try_emerald(work, out) or (None, "")
+    if facts is None:
+        print("NOTE EmeraldStrata does not run this family yet, so llama.cpp tests it", flush=True)
+        sample = try_llama(app, python, out)
 
     step("5/5 Publishing")
     size = out.stat().st_size
     with out.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
-    (work / "README.md").write_text(card(src, info.sha, info, quant, out.name, size, sha, target, seen.stdout.strip(), sample.replace("```", "'''")))
+    (work / "README.md").write_text(card(src, info.sha, info, quant, out.name, size, sha, target, facts, sample.replace("```", "'''")))
     if not token:
         print((work / "README.md").read_text())
         print("RESULT dry run: nothing was published", flush=True)
         return
     api.create_repo(target, private=env.get("PRIVATE", "1") != "0", exist_ok=True)
-    api.upload_file(path_or_fileobj=out, path_in_repo=out.name, repo_id=target, commit_message=f"{quant}, checked with EmeraldStrata {ENGINE}")
+    api.upload_file(path_or_fileobj=out, path_in_repo=out.name, repo_id=target, commit_message=f"{quant}, checked with " + (f"EmeraldStrata {ENGINE}" if facts else f"llama.cpp {LLAMA_TAG}"))
     for f in info.siblings:
         if f.rfilename.upper() in ("LICENSE", "LICENSE.TXT", "LICENSE.MD", "NOTICE"):
             got = api.hf_hub_download(src, f.rfilename, revision=info.sha)
