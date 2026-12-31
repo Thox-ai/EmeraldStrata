@@ -171,6 +171,6 @@ To repeat it, follow [Compare with the Rust engine](DEVELOPMENT.md#compare-with-
 - **Long contexts were compared once each.** 1,500 tokens on Qwen3-0.6B Q4_K_M and 400 on Qwen3.5-0.8B Q4_K_M, both with a 32-bit cache. Nothing longer was tried.
 - **Sampling with a temperature was not compared.** The parity runs are on logits and greedy text.
 - **Six tokenizer kinds were compared on real vocabularies**: Qwen, Gemma 4, Raon, Mellum 2 and both Sparks. The other split patterns load, but no file that uses them was checked.
-- **20 of the 38 weight formats were not in any file compared.** Their decoders pass the tests ported from Rust.
+- **15 of the 38 weight formats were not in any file compared.** Their decoders pass the tests ported from Rust.
 - **Rust's bits depend on the platform's C library.** Exact equality was shown against Rust on Linux with glibc 2.39. A Rust build on macOS may differ in the last bit.
 - **Windows and Linux on ARM were not tried.**
