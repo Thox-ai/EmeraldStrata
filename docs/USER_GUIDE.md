@@ -44,7 +44,7 @@ Without `--chat` the model continues your text. With it, your text becomes one u
 | `--top-p P` | Choose among tokens making up probability P | the file's, else 1 |
 | `--min-p P` | Drop tokens less likely than P times the best | the file's, else 0 |
 | `--seed N` | Same seed, same text | 0 |
-| `--fast-cpu` | Integer arithmetic: replies 4 to 9 times faster than 0.1.1, and the text can differ a little | off |
+| `--fast-cpu` | Integer arithmetic: replies come several times faster, and the text can differ a little | off |
 | `--kv f16` | Store the context in half the memory, slightly less precisely | `f32` |
 
 The answer goes to standard output. The speed line goes to standard error, so `> answer.txt` saves only the answer.

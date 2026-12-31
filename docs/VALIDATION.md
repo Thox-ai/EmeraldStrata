@@ -5,7 +5,7 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 | Check | Result |
 |---|---|
 | Tests in the language, Linux x86-64 | 716 of 716 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | @MAC@ of 716 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | 716 of 716 pass |
 | Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
 | Logits against the Rust engine, default mode | 10,334,976 compared, all bits equal |
@@ -60,7 +60,12 @@ Most of these files hold only the metadata of the published model, cut out by `t
 
 ### The 0.1.2 release files
 
-@FILES@
+Built from commit `20675176`, whose engine is the one the tag `v0.1.2` carries. Later commits changed only documents.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.2-linux-x86_64.tar.gz` | `d28ab61cb64c5f637d07f6fb22cfce00efb474ada09685fe8e47e96a005f3422` | `parity.py` with `--fast-cpu` on all 32 models, and in the default mode on the 27 synthetic ones: no bit differs. A build of the same engine passed the default mode on the five real models |
+| `emeraldstrata-0.1.2-macos-arm64.tar.gz` | `859cdc15d260493aa93d5ca1e2808d515f5bc1f5c770ea58821a740e9e576e9a` | 716 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's in both modes |
 
 ### The 0.1.1 release files
 
@@ -130,6 +135,8 @@ For 0.1.2: a 221-token prompt, then 32 tokens, greedy, one run each, on the same
 | Qwen3.5-0.8B Q4_K_M | 15.9, 1.8 | 20.3, 2.7 | 36.0, 13.8 | 89.1, **17.1** |
 
 Rust reads prompts faster in every row. After a 991-token prompt, Qwen3-0.6B Q4_K_M wrote 12.7 tokens a second here and 5.6 in Rust. Only two cores were tried, so this says nothing about a larger processor.
+
+**Speed on a Mac is not properly measured.** On an M4 Pro, `--fast-cpu` wrote 7.4 to 8.7 tokens a second where the default wrote 3.1 to 3.5 (Qwen3-0.6B Q8_0). Those runs were started by a background service at low priority, and gained nothing beyond four threads, which is the number of that Mac's efficiency cores.
 
 The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
 

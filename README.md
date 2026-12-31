@@ -69,7 +69,7 @@ tools/gate.sh build
 |---|---|
 | Qwen3, Qwen3-MoE, Qwen3-Next, Qwen3.5 (dense and MoE), MiniCPM5-MoE, Flint | **Run on the CPU**, bit-identical to Rust |
 | Tokenizers | Every one the Rust engine reads, for `tokenize`. Six kinds were compared on real vocabularies |
-| Quantized formats | All 38 decode. The parity runs cover 22 |
+| Quantized formats | All 38 decode. The parity runs cover 23 |
 | DeepSeek, Gemma 4, GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
 | CUDA, Vulkan and HIP | Policy and tables are ported. No GPU code runs |
 | HTTP server, chat page, vision, tools | Request handling is ported and tested in parts. They do not run |

@@ -24,6 +24,7 @@ Policy: THOX-REPO-001 v1.0
 
 - Test command: `tools/gate.sh`. Build command: `tools/gate.sh build`. On a busy machine set `BLOOD_TEST_TIMEOUT_MS=300000`. Release archive: `tools/package.sh`, run once on Linux x86-64 and once on Apple silicon. All work on a renamed copy
 - For a new version, change `emerald/package.emerald`, `CLI_VERSION` and `CLI_USAGE` in `cli.emerald`, the README badge and quick start, and `docs/QUICKSTART.md`
+- `thox-desktop` starts processes on the Mac at background priority, so timings taken through it mean little
 - After any engine change, run `tools/parity.py` too, with and without `--fast-cpu`
 
 ### Open contradictions, not resolved here
