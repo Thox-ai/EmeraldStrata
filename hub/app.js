@@ -231,8 +231,9 @@ function convertView(show, m) {
     el('p', { className: 'hint' }, 'Someone may have done it already. ', link(others, 'See converted copies'), '.')];
   const s = session(), price = big ? '$1.00' : '$0.03';
   const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * (native(m) ? 1 : 0.31))}`], ['Hugging Face charges', `About ${price} an hour`], ['Tested in', home === 'emerald' ? 'EmeraldStrata' : 'llama.cpp'], ['License', license]]);
-  if (!s) {
-    const go = button('primary', 'login', 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'Hugging Face will ask you to let this page run jobs and create repositories for you. It cannot open your other repositories.' });
+  // A person can be signed in without having allowed jobs and new repositories yet.
+  if (!s || s.can === false) {
+    const go = button('primary', 'login', s ? 'Allow and convert' : 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'Hugging Face will ask you to let this page run jobs and create repositories for you. It cannot open your other repositories.' });
     go.onclick = () => startSignIn(m.id, go, note);
     return show(...intro, terms, el('p', { className: 'acts one' }, go), note);
   }
@@ -358,7 +359,7 @@ async function guard(work) { try { await work(); } catch (e) { status(said(e)); 
 
 function showAccount() {
   const s = session(), b = $('account');
-  b.replaceChildren(icon(s ? 'logout' : 'login'), el('span', { textContent: s ? 'Sign out' : 'Sign in' }));
+  b.replaceChildren(icon(s ? 'logout' : 'login'), el('span', { textContent: s ? `Sign out ${s.user}` : 'Sign in' }));
   b.title = s ? `Signed in as ${s.user}` : 'Sign in with Hugging Face';
   b.onclick = () => { if (!s) { startSignIn('', b); return; } signOut(); showAccount(); closeDetail(); status('Signed out'); };
 }
