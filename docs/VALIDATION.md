@@ -5,7 +5,7 @@ What was checked, how, and what was not. Everything here was run on 30 and 31 De
 | Check | Result |
 |---|---|
 | Tests in the language, Linux x86-64 | 722 of 722 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 719 of 719 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | 722 of 722 pass |
 | Token ids against the Rust engine | 96 of 96 texts equal, on six models |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
 | Logits against the Rust engine, default mode | 13,321,728 compared, all bits equal |
@@ -61,6 +61,17 @@ Seven of the small architecture models have rows too short for the integer kerne
 | Qwen3 | GPT-2 with a split pattern | 8,908,168 | 0 |
 
 Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
+
+### The 0.1.5 release files
+
+Built from commit `46f6e121`, which carries the tag `v0.1.5`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.5-linux-x86_64.tar.gz` | `13649d09c77496796c36f7936243c33218a6a7e7f58df37e13b7bfa77abb5a36` | `parity.py` on all 36 models, the real Qwen4 35B among them, in both modes: no bit differs. The published copy was downloaded again: its checksum matches, and it answers a prompt |
+| `emeraldstrata-0.1.5-macos-arm64.tar.gz` | `c06d0cd0b8b0b82319d0c7f528f9fdacdf2a4769a1422b731942ec11066deb72` | 722 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output for Qwen3-0.6B has the same SHA-256 as Linux's in both modes. Qwen4 was not run on the Mac |
+
+A longer run of the real Qwen4 35B, with a prompt of 2,300 tokens so that its sparse attention is active, was also equal bit for bit (1,489,920 logits, `--fast-cpu`, 16-bit KV cache). That used a build of the same source, made before packaging.
 
 ### The 0.1.4 release files
 

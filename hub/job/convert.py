@@ -19,8 +19,8 @@ import sys
 import tarfile
 import urllib.request
 
-ENGINE = "0.1.4"
-ENGINE_SHA = "fb0e3f013df4c1eb687c4505202093e5e36b2b364009238b8d47fd4d2d725d2a"
+ENGINE = "0.1.5"
+ENGINE_SHA = "13649d09c77496796c36f7936243c33218a6a7e7f58df37e13b7bfa77abb5a36"
 LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
 # llama.cpp pins 4.57.6, which cannot read the tokenizers of models published since version 5.

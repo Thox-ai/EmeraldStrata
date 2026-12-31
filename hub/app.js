@@ -206,7 +206,7 @@ async function check(id, f, top, rest) {
     el('h3', { textContent: 'Run it on your computer' }),
     el('ol', { className: 'steps' },
       el('li', {}, el('span', { textContent: 'Get EmeraldStrata' }), os, get),
-      el('li', {}, el('span', { textContent: urls.length > 1 ? `Get the model, all ${urls.length} files` : 'Get the model' }), codeBlock(urls.map((u, i) => `curl -L -o ${quote(names[i])} ${quote(u)}`).join('\n'))),
+      el('li', {}, el('span', { textContent: urls.length > 1 ? `Get the model, ${urls.length} files` : 'Get the model' }), codeBlock(urls.map((u, i) => `curl -L -o ${quote(names[i])} ${quote(u)}`).join('\n'))),
       el('li', {}, el('span', { textContent: 'Ask it something' }), codeBlock(`./emeraldstrata generate --model ${quote(name)} --chat${j.fast ? ' --fast-cpu' : ''} -n 400 --prompt "Name the planets in order from the Sun."`))));
 }
 const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${s.replace(/'/g, "'\\''")}'`);
@@ -289,6 +289,7 @@ async function convert(s, m, o, out) {
   });
   if (r.status === 402) throw Object.assign(new Error('no credit'), { node: el('div', { className: 'said' }, verdict('not', 'warn', 'Add credit first', 'Your Hugging Face account has no compute credit. Nothing was started.'), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open billing', `${HUB}/settings/billing`))) });
   if (r.status === 401) { signOut(); showAccount(); throw new Error('Your sign-in has expired. Sign in again.'); }
+  if (r.status === 403) { signOut(); showAccount(); throw new Error('Hugging Face did not allow it. Sign in again and tick both permissions.'); }
   if (!r.ok) throw new Error(`Hugging Face did not start the job (${r.status}). Nothing was changed.`);
   await follow(s, (await r.json()).id, o, out, auth);
 }
