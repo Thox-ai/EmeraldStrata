@@ -26,6 +26,22 @@ export const CONVERTS = {
   Qwen3_5MoeForConditionalGeneration: 'qwen35moe', Qwen3_5MoeForCausalLM: 'qwen35moe',
 };
 
+// Every text family that llama.cpp b13849 converts: conversion/__init__.py, without its audio, OCR and draft models.
+const LLAMA = new Set([
+  ...'Afmoe AionInstruct Apertus1p5Text Apertus Arcee Arctic BaiChuan Baichuan BailingMoe BailingMoeV2 BailingMoeV3 Bamba Beam Bienenelfe1 BitNet Bitnet Bloom CodeShell CogVLM Cohere2 Cohere2Moe Cohere Dbrx DeciLM Deepseek DeepseekV2 DeepseekV32 DeepseekV3 DeepseekV41 DeepseekV4 DomynEdge Dots1 Dots3Note Dots3NoteText Ergo Ernie4_5 Ernie4_5_ Ernie4_5_Moe Exaone4 Exaone ExaoneMoE ExaoneMoe Falcon FalconH1 FalconMamba Flint GPTBigCode GPTNeoX GPTRefact Gemma2 Gemma3 Gemma3n Gemma4 Gemma Glm4 Glm4Moe Glm4MoeLite Glm GlmMoeDsa GptOss Granite GraniteMoe GraniteMoeHybrid GraniteMoeSWA GraniteMoeShared GraniteSWA GraniteSwitch Grok1 Grok GroveMoe HYV3 HYV4Flash HYV4 HrmText HunYuanDenseV1 HunYuanMoEV1 IQuestCoder Inkling2 Inkling2Loop InternLM2 InternLM3 Jais2 Jamba K2Horizon KORMo KimiLinear Kolibri1 LFM2 Laguna Lfm2 Lfm2Moe Lfm3 Limite Llama4 Llama MPT Maincoder Mamba2 Mamba Maple Mellum Metis16 MiMoV2Flash MiMoV2 MiniCPM3 MiniCPM5MoE MiniCPM5Moe MiniCPM MiniMaxM1 MiniMaxM2 MiniMaxM3Sparse MiniMaxText01 Ministral3 Mistral Mixtral Nanbeige Nemotron NemotronH NemotronHPuzzle OLMo Olmo2 Olmo3 Olmo Olmoe OpenELM Orion PLM PLaMo2 PLaMo3 PanguEmbedded Phi3 Phi PhiMoE Plamo2 Plamo3 Plamo Quark Qwen2 Qwen2Moe Qwen3 Qwen3Moe Qwen3Next Qwen3_5 Qwen3_5Moe Qwen4Exp Qwen4 Qwen4Moe RW RWKV6Qwen2 RWKV7 Raon1Mini Ricursive RuGPT3XL Rwkv6 Rwkv7 RwkvHybrid Sarashina2Vision SarvamMoE SeedOss SmallThinker SmolLM3 SolarOpen Spark2_5 StableLMEpoch StableLm Starcoder2 Step3p5 Talkie VLlama3 Xing4_0 Xverse Y2kSwa Youtu Zaya'.split(' ').map((x) => `${x}ForCausalLM`),
+  ...'Apertus1p5 BailingMoeV3VL ChatGLM Dots3Note Exaone4_5_ Gemma3 Gemma3n Gemma4 Gemma4Unified Glm4v Glm4vMoe Glm5Next GlmLoop Granite4Vision HunYuanVL Inkling2 Inkling2Loop KimiK25 KimiK31 KimiK3 KimiVL Lfm3Vl Llama4 MageVL MiniCPMV4_6 MiniCPMV4_7 MiniMaxM3Sparse Mistral3 MistralLarge4 MuseGlimmer MuseSpark Qwen2VL Qwen2_5_VL Qwen3VL Qwen3VLMoe Qwen3_5 Qwen3_5Moe Qwen4Exp Qwen4 Qwen4Moe Step3p7 StepVL YoutuVL'.split(' ').map((x) => `${x}ForConditionalGeneration`),
+  ...'GPT2 JAIS Mamba QWen'.split(' ').map((x) => `${x}LMHeadModel`),
+]);
+// Where a converted file runs: this engine, llama.cpp, or nowhere yet.
+export const runsIn = (cls) => (RUNS[CONVERTS[cls]] ? 'emerald' : LLAMA.has(cls) ? 'llama' : '');
+// A family name people can read: "MuseGlimmerForConditionalGeneration" is "Muse Glimmer".
+const NAMES = { NemotronH: 'Nemotron 3', Lfm3: 'LFM3', Lfm2: 'LFM2', Glm: 'GLM', GptOss: 'gpt-oss', DeepseekV4: 'DeepSeek V4', DeepseekV41: 'DeepSeek V4.1', HYV4Flash: 'Hy4', Gemma4Unified: 'Gemma 4', Gemma4: 'Gemma 4', Inkling2: 'Inkling 2' };
+export function familyName(cls) {
+  if (RUNS[CONVERTS[cls]]) return RUNS[CONVERTS[cls]];
+  const base = (cls ?? '').replace(/(Loop)?For(CausalLM|ConditionalGeneration)$|LMHeadModel$/, '');
+  return NAMES[base] ?? (base.replace(/_/g, '.').replace(/([a-z])([A-Z])/g, '$1 $2') || 'This family');
+}
+
 const TYPES = {
   0: 'F32', 1: 'F16', 30: 'BF16', 43: 'F8_E4M3', 41: 'Q1_0', 42: 'Q2_0', 142: 'PQ2_0', 34: 'TQ1_0', 35: 'TQ2_0', 143: 'PTQ1_0', 144: 'TQ2_T', 145: 'TQK6', 146: 'TQK7',
   2: 'Q4_0', 3: 'Q4_1', 6: 'Q5_0', 7: 'Q5_1', 8: 'Q8_0', 9: 'Q8_1', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 15: 'Q8_K',

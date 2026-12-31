@@ -1,6 +1,6 @@
 // The page: search, check, convert.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
-import { archVerdict, CONVERTS, judge, PLANNED, readHeader, RUNS, VERSION } from './engine.js';
+import { archVerdict, CONVERTS, familyName, judge, PLANNED, readHeader, RUNS, runsIn, VERSION } from './engine.js';
 import { canSignIn, finishSignIn, inFrame, ownTab, session, signIn, signOut, wanted, wantsSignIn } from './oauth.js';
 
 const HUB = 'https://huggingface.co', REPO = 'https://github.com/Thox-ai/EmeraldStrata';
@@ -27,7 +27,7 @@ const packed = (m) => Boolean(m.config?.quantization_config || m.config?.quantiz
 // The newest families first, then small ones, by their makers or a known converter. Built in, so the page opens ready.
 const START = {
   gguf: [['unsloth/Qwen4-35B-A3B-GGUF', 'From 22 GB'], ['unsloth/Qwen3.8-27B-GGUF', 'From 6 GB'], ['openbmb/MiniCPM5-15B-A2.5B-GGUF', '9 GB'], ['unsloth/Qwen3.6-35B-A3B-GGUF', 'From 10 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB, quick to try']],
-  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['openbmb/MiniCPM5-15B-A2.5B', '30 GB'], ['Qwen/Qwen3.6-35B-A3B', '72 GB'], ['Qwen/Qwen3.5-4B', '9.3 GB'], ['Qwen/Qwen3.5-0.8B', '1.7 GB, quick to try']],
+  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['meta-models/Muse-Glimmer-1.5-30B', '60 GB'], ['nvidia/Nemotron-Labs-Cascade-3-30B-A3B', '63 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['Nanbeige/Nanbeige4.3-3B', '8 GB'], ['LiquidAI/LFM3-1.7B', '3.5 GB, quick to try']],
 };
 const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
 // Requests go to the engine's own page on Hugging Face, so the account people have there is enough.
@@ -63,11 +63,17 @@ function row(id, ok, note) {
   return el('li', {}, b);
 }
 
-// Models that these makers published after the list above was written, so it does not go stale.
-const SINCE = '2026-12-31', MAKERS = ['Qwen', 'openbmb'];
+// What is popular on Hugging Face now, from makers people know, so the list never goes stale.
+const MAKERS = new Set(['Qwen', 'meta-models', 'nvidia', 'google', 'openai', 'mistralai', 'microsoft', 'zai-org', 'deepseek-ai', 'moonshotai', 'MiniMaxAI', 'tencent', 'inclusionAI', 'openbmb', 'LiquidAI', 'thinkingmachines', 'ibm-granite', 'allenai', 'HuggingFaceTB', 'Nanbeige', 'ByteDance-Seed', 'baidu', 'stepfun-ai', 'XiaomiMiMo', 'LGAI-EXAONE', 'CohereLabs', 'Thox-ai']);
+const TOO_BIG = 950e9 / 2.6;
+const where = (cls) => (runsIn(cls) === 'emerald' ? 'Runs in EmeraldStrata' : 'Runs in llama.cpp');
+const convertible = (m) => runsIn(classOf(m)) && !m.gated && !packed(m) && !SCORES.includes(m.pipeline_tag);
 async function newest() {
-  const lists = await Promise.all(MAKERS.map((a) => api(`/api/models?author=${a}&filter=safetensors&sort=createdAt&direction=-1&limit=20&${['config', 'gated', 'pipeline_tag', 'createdAt'].map((x) => `expand[]=${x}`).join('&')}`)));
-  return lists.flat().filter((m) => m.createdAt > SINCE && CONVERTS[classOf(m)] && !m.gated && !packed(m) && !SCORES.includes(m.pipeline_tag)).slice(0, 4);
+  const want = ['config', 'gated', 'pipeline_tag', 'createdAt', 'safetensors', 'cardData'].map((x) => `expand[]=${x}`).join('&');
+  const lists = await Promise.all(['text-generation', 'image-text-to-text'].map((t) => api(`/api/models?pipeline_tag=${t}&filter=safetensors&sort=trendingScore&direction=-1&limit=100&${want}`)));
+  const recent = Date.now() - 200 * 864e5, bytes = (m) => Object.entries(m.safetensors?.parameters ?? {}).reduce((n, [k, v]) => n + v * ({ F64: 8, F32: 4, I32: 4, F16: 2, BF16: 2 }[k] ?? 1), 0);
+  return lists.flat().filter((m) => MAKERS.has(m.id.split('/')[0]) && convertible(m) && m.cardData?.license && Date.parse(m.createdAt) > recent && bytes(m) > 0 && bytes(m) < TOO_BIG)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 10).map((m) => ({ id: m.id, note: `${where(classOf(m))}. ${gb(bytes(m))}, ${new Date(m.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}` }));
 }
 
 const starters = () => START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`));
@@ -78,7 +84,8 @@ async function search(q) {
   $('listname').textContent = q ? 'Results' : 'Good places to start';
   if (!q) {
     status(''); $('results').replaceChildren(...starters());
-    if (!ready) newest().then((l) => { if (my === turn) $('results').prepend(...l.map((m) => row(m.id, true, (o) => `New. By ${o}`))); }, () => {});
+    // The built-in list shows at once, and gives way to the live one when it arrives.
+    if (!ready) newest().then((l) => { if (my === turn && l.length > 5 && !$('work').classList.contains('open')) { $('listname').textContent = 'New and popular'; $('results').replaceChildren(...l.map((m) => row(m.id, true, (o) => `${m.note}. By ${o}`))); } }, () => {});
     return;
   }
   $('results').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'skel' }, el('i'), el('i'))));
@@ -92,8 +99,8 @@ async function search(q) {
   const judged = list.map((m) => {
     const c = classOf(m), arch = ready ? m.gguf?.architecture : CONVERTS[c] ?? (c ? undefined : m.gguf?.architecture), a = archVerdict(arch);
     const scores = SCORES.includes(m.pipeline_tag) || /embed|rerank/i.test(m.id);
-    const small = !ready && packed(m), ok = a.ok && !scores && !small && (ready || (c && !m.gated));
-    const why = ok ? a.name : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok ? 'Asks for permission first' : arch || c ? `${arch ? a.name : c.replace(/For(CausalLM|ConditionalGeneration)$/, '')} does not run yet` : 'Family not listed';
+    const small = !ready && packed(m), home = ready ? '' : runsIn(c), ok = !scores && !small && (ready ? a.ok : Boolean(home && !m.gated));
+    const why = ok ? (ready ? a.name : where(c)) : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok || home ? 'Asks for permission first' : arch || c ? `${arch ? a.name : familyName(c)} ${ready ? 'does not run' : 'cannot be converted'} yet` : 'Family not listed';
     return { m, ok, why };
   });
   judged.sort((a, b) => b.ok - a.ok);
@@ -130,7 +137,7 @@ async function open(id, from) {
   let m;
   try { m = await api(`/api/models/${path(id)}?blobs=true`); } catch (e) { if (my === turn) show(verdict('not', 'warn', 'Could not read it', said(e))); return; }
   if (my !== turn) return;
-  const family = m.gguf?.architecture ? archVerdict(m.gguf.architecture) : { ok: Boolean(CONVERTS[classOf(m)]), name: classOf(m) ?? 'This family' };
+  const family = m.gguf?.architecture ? archVerdict(m.gguf.architecture) : { ok: Boolean(runsIn(classOf(m))), name: familyName(classOf(m)) };
   if (m.gated && !family.ok) return show(...notYet(id, `EmeraldStrata does not run ${family.name} models yet.`, family.name));
   if (m.gated) return show(verdict('not', 'lock', 'Ask for access first', 'The owner wants people to accept terms before they download this model, so this page cannot read it.'),
     el('p', {}, 'Accept them on the model page and download the file. This tells you whether it runs:'), codeBlock('./emeraldstrata info FILE.gguf'), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open the model page', `${HUB}/${path(id)}`)));
@@ -140,7 +147,7 @@ async function open(id, from) {
   return show(verdict('not', 'no', 'Nothing to check', 'This page has no GGUF file and no safetensors weights.'));
 }
 
-const notYet = (id, why, arch) => [verdict('not', 'no', 'Not yet', why), el('p', { className: 'hint', textContent: 'No conversion can change that: EmeraldStrata needs its own code for each family. Ask for it, and we can see which families people want most.' }),
+const notYet = (id, why, arch) => [verdict('not', 'no', 'Not yet', why), el('p', { className: 'hint', textContent: 'Each family needs its own code in the engine. Other GGUF apps, such as llama.cpp, may run it already. Ask for it here, and we can see which families people want most.' }),
   el('p', { className: 'acts' }, linkButton('secondary', 'ask', 'Request this model', request(id, arch)), linkButton('secondary', 'book-open', 'Add it yourself', `${REPO}/blob/main/docs/ADD_A_MODEL.md`))];
 
 function codeBlock(text) {
@@ -196,7 +203,7 @@ async function check(id, f, top, rest) {
     el('ol', { className: 'steps' },
       el('li', {}, el('span', { textContent: 'Get EmeraldStrata' }), os, get),
       el('li', {}, el('span', { textContent: urls.length > 1 ? `Get the model, all ${urls.length} files` : 'Get the model' }), codeBlock(urls.map((u, i) => `curl -L -o ${quote(names[i])} ${quote(u)}`).join('\n'))),
-      el('li', {}, el('span', { textContent: 'Ask it something' }), codeBlock(`./emeraldstrata generate --model ${quote(name)} --chat${j.fast ? ' --fast-cpu' : ''} -n 400 --prompt "Why is the sky blue?"`))));
+      el('li', {}, el('span', { textContent: 'Ask it something' }), codeBlock(`./emeraldstrata generate --model ${quote(name)} --chat${j.fast ? ' --fast-cpu' : ''} -n 400 --prompt "Name the planets in order from the Sun."`))));
 }
 const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${s.replace(/'/g, "'\\''")}'`);
 
@@ -207,8 +214,8 @@ const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${
 const SIZES = [['Q4_K_M', 'Smallest, best for most', 0.31], ['Q5_K_M', 'A little more accurate', 0.36], ['Q6_K', 'Close to the original', 0.42], ['Q8_0', 'Closest to the original', 0.54]];
 
 function convertView(show, m) {
-  const c = classOf(m), arch = CONVERTS[c];
-  if (!arch) return show(...notYet(m.id, `EmeraldStrata does not run ${c ?? 'this kind of model'} yet.`, c));
+  const c = classOf(m), home = runsIn(c);
+  if (!home) return show(...notYet(m.id, `Neither EmeraldStrata nor llama.cpp takes ${familyName(c)} models yet.`, c));
   const bytes = (m.siblings ?? []).filter((f) => f.rfilename.endsWith('.safetensors')).reduce((s, f) => s + (f.size ?? 0), 0);
   const license = m.cardData?.license, big = bytes * 2.6 > 45e9, flavor = big ? 'cpu-xl' : 'cpu-upgrade';
   const stop = SCORES.includes(m.pipeline_tag) ? 'It scores or indexes text instead of writing it, and EmeraldStrata only writes text.'
@@ -216,10 +223,10 @@ function convertView(show, m) {
     : !license ? 'The model page names no license, so a copy cannot be published.' : bytes * 2.6 > 950e9 ? 'The model is too large for this converter.' : '';
   if (stop) return show(verdict('not', 'no', 'Can’t convert it here', stop));
   const others = `${HUB}/models?${new URLSearchParams({ other: `base_model:quantized:${m.id}` })}`;
-  const intro = [verdict('yes', 'convert', 'Yes, after converting', `${RUNS[arch]} runs. This page has only the original weights.`),
+  const intro = [verdict('yes', 'convert', home === 'emerald' ? 'Yes, after converting' : 'Yes, for llama.cpp', home === 'emerald' ? `EmeraldStrata runs ${familyName(c)}. This page has only the original weights.` : `You can convert it to GGUF for llama.cpp and apps built on it. EmeraldStrata does not run ${familyName(c)} yet.`),
     el('p', { className: 'hint' }, 'Someone may have done it already. ', link(others, 'See converted copies'), '.')];
   const s = session(), price = big ? '$1.00' : '$0.03';
-  const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * 0.31)}`], ['Hugging Face charges', `About ${price} an hour`], ['License', license]]);
+  const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * 0.31)}`], ['Hugging Face charges', `About ${price} an hour`], ['Tested in', home === 'emerald' ? 'EmeraldStrata' : 'llama.cpp'], ['License', license]]);
   if (!s) {
     const go = button('primary', 'login', 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'Hugging Face will ask you to let this page run jobs and create repositories for you. It cannot open your other repositories.' });
     go.onclick = () => startSignIn(m.id, go, note);
@@ -227,7 +234,7 @@ function convertView(show, m) {
   }
   const size = el('select', { id: 'size' }, ...SIZES.map(([v, t, r]) => el('option', { value: v, textContent: `${t}, about ${gb(bytes * r)} (${v})` })));
   const base = m.id.split('/')[1].replace(/[^\w.-]/g, '-').slice(0, 70);
-  const name = el('input', { id: 'name', className: 'text', type: 'text', value: `${base}-EmeraldStrata-GGUF`, maxLength: 96, spellcheck: false, autocapitalize: 'off' });
+  const name = el('input', { id: 'name', className: 'text', type: 'text', value: `${base}-${home === 'emerald' ? 'EmeraldStrata-' : ''}GGUF`, maxLength: 96, spellcheck: false, autocapitalize: 'off' });
   const open_ = el('input', { type: 'checkbox' });
   const options = el('details', {}, el('summary', { textContent: 'Options' }), el('div', { className: 'opts' },
     el('div', { className: 'field' }, el('label', { htmlFor: 'size', textContent: 'Size' }), size),
@@ -282,7 +289,7 @@ async function convert(s, m, o, out) {
   await follow(s, (await r.json()).id, o, out, auth);
 }
 
-const STEPS = ['Check the model', 'Download it', 'Convert it', 'Run it in EmeraldStrata', 'Publish it'];
+const STEPS = ['Check the model', 'Download it', 'Convert it', 'Run it', 'Publish it'];
 
 async function follow(s, id, o, out, auth) {
   const page = `${HUB}/jobs/${encodeURIComponent(s.user)}/${encodeURIComponent(id)}`;
@@ -291,10 +298,11 @@ async function follow(s, id, o, out, auth) {
   const top = el('div', {}, verdict('wait', 'wait', 'Waiting for a machine', 'You can close this page. The job goes on.'));
   out.replaceChildren(top, el('ol', { className: 'job' }, ...items), el('p', { className: 'acts' }, linkButton('secondary', 'out', 'Open the job', page)));
   const url = `${HUB}/api/jobs/${encodeURIComponent(s.user)}/${encodeURIComponent(id)}`;
-  let result = '', at = -1;
+  let result = '', at = -1, ran = 'EmeraldStrata';
   const line = (t) => {
     const n = /^STEP (\d)\/5/.exec(t);
     if (n && Number(n[1]) - 1 > at) { at = Number(n[1]) - 1; if (at === 0) top.replaceChildren(verdict('wait', 'wait', 'Converting', 'You can close this page. The job goes on.')); items.forEach((_, i) => mark(i, i < at ? 'done' : i === at ? 'now' : '')); }
+    if (t.startsWith('NOTE EmeraldStrata does not run')) ran = 'llama.cpp';
     if (t.startsWith('RESULT ')) result = t.slice(7);
   };
   for (;;) {
@@ -310,7 +318,7 @@ async function follow(s, id, o, out, auth) {
   }
   if (result.startsWith('published')) {
     items.forEach((_, i) => mark(i, 'done'));
-    top.replaceChildren(verdict('yes', 'yes', 'Published', `It ran in EmeraldStrata, and ${o.isPublic ? 'anyone' : 'only you'} can see it.`));
+    top.replaceChildren(verdict('yes', 'yes', 'Published', `It ran in ${ran}, and ${o.isPublic ? 'anyone' : 'only you'} can see it.`));
     out.lastChild.prepend(linkButton('primary', 'out', 'Open your model', `${HUB}/${path(o.target)}`));
   } else {
     if (at >= 0) mark(at, '');

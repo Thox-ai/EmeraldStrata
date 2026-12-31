@@ -31,7 +31,7 @@ def main():
     job = (HUB / "job" / "convert.py").read_bytes()
     app = re.sub(r"^import .*?;\n", "", (HUB / "app.js").read_text(), flags=re.M)
     app = app.replace("{job}", f"https://raw.githubusercontent.com/Thox-ai/EmeraldStrata/{ref}/hub/job/convert.py").replace("{jobsha}", hashlib.sha256(job).hexdigest())
-    script = module("engine", ["archVerdict", "CONVERTS", "judge", "PLANNED", "readHeader", "RUNS", "VERSION"]) \
+    script = module("engine", ["archVerdict", "CONVERTS", "familyName", "judge", "PLANNED", "readHeader", "RUNS", "runsIn", "VERSION"]) \
         + module("oauth", ["canSignIn", "finishSignIn", "inFrame", "ownTab", "session", "signIn", "signOut", "wanted", "wantsSignIn"]) + app
     script = "\n".join(x.strip() for x in script.split("\n") if x.strip() and not re.match(r"\s*//", x))
     if "</script" in script:
