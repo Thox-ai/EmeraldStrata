@@ -27,6 +27,8 @@ LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
 TRANSFORMERS = "5.27.1"
 PROMPT = "Name the planets in order from the Sun."
 QUANTS = {"Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"}
+# Makers release some models in 4-bit already. llama.cpp keeps those weights as they are; compressing them again would lose accuracy.
+NATIVE = {"mxfp4": "MXFP4", "nvfp4": "NVFP4"}
 MODEL_ID = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
 
 
@@ -42,6 +44,21 @@ def step(message):
 def run(*args, **kw):
     print("+", " ".join(map(str, args)), flush=True)
     return subprocess.run([str(a) for a in args], check=True, **kw)
+
+
+def cores():
+    """The processors this job may use. os.cpu_count() gives the whole host's, which is far more."""
+    try:
+        quota, period = pathlib.Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        return max(1, int(quota) // int(period))
+    except (OSError, ValueError):
+        return min(len(os.sched_getaffinity(0)), 8)
+
+
+def native(here):
+    """The 4-bit format the maker released, or None for full weights."""
+    q = json.loads((pathlib.Path(here) / "config.json").read_text()).get("quantization_config") or {}
+    return NATIVE.get(str(q.get("quant_method")).lower()) or NATIVE.get(str(q.get("quant_algo")).lower())
 
 
 def fetch(url, archive, into):
@@ -69,7 +86,7 @@ def build(app, python, tool):
     if not (app / "build").exists():
         run(cmake, "-S", app, "-B", app / "build", "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
             "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_BUILD_UI=OFF", "-DBUILD_SHARED_LIBS=OFF", stdout=subprocess.DEVNULL)
-    run(cmake, "--build", app / "build", "--target", tool, "-j", os.cpu_count() or 2, stdout=subprocess.DEVNULL)
+    run(cmake, "--build", app / "build", "--target", tool, "-j", cores(), stdout=subprocess.DEVNULL)
     return app / "build" / "bin" / tool
 
 
@@ -90,8 +107,8 @@ def try_emerald(work, out):
 
 def try_llama(app, python, out):
     """llama.cpp's reply. The model may think first, so there is room for more words."""
-    made = subprocess.run([build(app, python, "llama-completion"), "-m", out, "--jinja", "--single-turn", "--no-display-prompt", "--simple-io",
-                           "-c", "2048", "-n", "120", "--temp", "0", "-p", PROMPT], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    made = subprocess.run([str(x) for x in (build(app, python, "llama-completion"), "-m", out, "--jinja", "--single-turn", "--no-display-prompt", "--simple-io",
+                           "-t", cores(), "-c", "2048", "-n", "120", "--temp", "0", "-p", PROMPT)], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
     print(made.stdout, made.stderr[-4000:], flush=True)
     sample = made.stdout.replace("> EOF by user", "").strip()
     if made.returncode or len(sample) < 20:
@@ -223,13 +240,17 @@ def main():
     known = subprocess.run([python, "-c", "import sys; sys.path[:0] = ['.', 'gguf-py']; from conversion import TEXT_MODEL_MAP as m; sys.exit(sys.argv[1] not in m)", arch], cwd=app)
     if known.returncode:
         stop(f"llama.cpp {LLAMA_TAG} does not convert {arch} yet")
+    kept = native(here)
+    if kept:
+        print(f"NOTE the maker released this model in {kept}, so the file keeps those weights", flush=True)
+        quant = kept
     name = re.sub(r"[^\w.-]", "-", src.split("/")[1])
     out = work / f"{name}-{quant}.gguf"
-    full = out if quant == "Q8_0" else work / "full.gguf"
+    full = out if kept or quant == "Q8_0" else work / "full.gguf"
     run(python, app / "convert_hf_to_gguf.py", here, "--outfile", full, "--outtype", "q8_0" if quant == "Q8_0" else "auto")
     shutil.rmtree(here)
     if full != out:
-        run(build(app, python, "llama-quantize"), full, out, quant)
+        run(build(app, python, "llama-quantize"), full, out, quant, cores())
         full.unlink()
 
     step("4/5 Running it")
