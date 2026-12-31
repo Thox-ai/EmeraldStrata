@@ -15,7 +15,7 @@ Policy: THOX-REPO-001 v1.0
 | `emerald/src/runtime_cpu.emerald` | Load and forward pass; start here |
 | `emerald/src/cpu_fast.emerald` | The integer kernels behind `--fast-cpu` |
 | `hub/` | The Hugging Face page and conversion job. After a release, update `VERSION` in `engine.js`, and `ENGINE` and `ENGINE_SHA` in `job/convert.py` |
-| `site/` | The landing page, https://thox-ai.github.io/EmeraldStrata/. After a release, or a change to the table in `docs/VALIDATION.md`, commit and run `python3 site/build.py publish`. The families, speeds and requirements in `site/template.html` are typed by hand: check them too |
+| https://www.thox.ai/emeraldstrata | The product page, with the model check and converter. Its source is `src/app/emeraldstrata/` and `src/components/emeraldstrata/` in `ttracx/Thox.ai`; its converter is a copy of `hub/` at `368c44c`. After a release, or a change to `hub/engine.js` or `hub/job/convert.py`, update it as `docs/verification/emeraldstrata-page-2026-12-31.md` there says. The `gh-pages` branch only redirects to it |
 | `emerald/src/runtime_bpe.emerald`, `nfc.emerald` | Text to tokens |
 | `emerald/src/runtime_math.emerald` | glibc-exact math. Use it, not `std.f32.exp`, in anything that reaches a logit |
 | `emerald/src/cli.emerald` | The command |

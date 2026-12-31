@@ -29,7 +29,7 @@ The last line of `info` says whether this engine can run the file.
 ## 3. Ask it something
 
 ```sh
-./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Why is the sky blue?"
+./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Name the planets in order from the Sun."
 ```
 
 The answer appears as it is written. The model runs on your computer, and the prompt is not sent anywhere.

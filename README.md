@@ -15,7 +15,7 @@
 [![Upstream: RustingStrata 1.9.1](https://img.shields.io/badge/upstream-RustingStrata%201.9.1-3F3F46)](https://github.com/RustingStudio/RustingStrata)
 [![Status: rewrite in progress](https://img.shields.io/badge/status-rewrite%20in%20progress-B45309)](#status)
 
-[Website](https://thox-ai.github.io/EmeraldStrata/) · [Quick start](#quick-start) · [Status](#status) · [User guide](docs/USER_GUIDE.md) · [Validation](docs/VALIDATION.md) · [Development](docs/DEVELOPMENT.md)
+[Website](https://www.thox.ai/emeraldstrata) · [Quick start](#quick-start) · [Status](#status) · [User guide](docs/USER_GUIDE.md) · [Validation](docs/VALIDATION.md) · [Development](docs/DEVELOPMENT.md)
 
 </div>
 
@@ -25,7 +25,7 @@ EmeraldStrata runs GGUF language models on your own computer. It is THOX.ai's re
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/previews/run-dark.png">
-  <img src="docs/previews/run-light.png" alt="Terminal output. The info command lists a Qwen3 0.6B file and says it runs on the CPU. The generate command then answers a question about why the sky is blue, at 4.36 tokens a second." width="100%">
+  <img src="docs/previews/run-light.png" alt="Terminal output. The info command lists a Qwen3 0.6B file and says it runs on the CPU. The generate command then names the eight planets in order, at 5.83 tokens a second." width="100%">
 </picture>
 
 *Real output on a two-core Linux machine, set in TXF colours.*
@@ -39,7 +39,7 @@ p=linux-x86_64
 curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.4/emeraldstrata-0.1.4-$p.tar.gz
 tar xzf emeraldstrata-0.1.4-$p.tar.gz && cd emeraldstrata-0.1.4-$p
 curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
-./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Why is the sky blue?"
+./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Name the planets in order from the Sun."
 ```
 
 Add `--fast-cpu` for a much faster reply. The wording can differ a little from the default.
@@ -101,7 +101,6 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 | `emerald/src/spv_data_*.emerald` | Generated shader tables, 52 MB of the tree |
 | `tools/` | `gate.sh` checks, tests and builds; `parity.py` compares engines; `gguf_header.py` cuts a model file down to its tokenizer; `package.sh` makes a release archive |
 | `hub/` | A page for Hugging Face that checks whether a model runs, and converts one |
-| `site/` | The [landing page](https://thox-ai.github.io/EmeraldStrata/); `site/build.py` builds and publishes it |
 | `docs/` | Guides, and the upstream Rust documentation for reference |
 
 ## Documentation

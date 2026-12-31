@@ -2,14 +2,13 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
-## 2026-12-31: a landing page on GitHub Pages (Odette Lark)
+## 2026-12-31: the product page is on thox.ai (Odette Lark)
 
-Tommy Xaypanya asked for a landing page using GitHub.
+Tommy Xaypanya asked for a page on GitHub, then for it to be part of our website, with the converter.
 
-- **Source in `site/`, published to `gh-pages`.** Serving `docs/` instead would have published the upstream Rust guides as if they were ours. There is no Actions workflow of our own.
-- **The build reads the version and the comparison figures from the repository.** It stops if a figure is missing or a difference is not 0, so the page cannot claim more than the validation report.
-- **It says what does not run.** The missing model families, GPUs and server are on the page, with a link to the Rust engine.
-- **No analytics, and no files from other sites.**
+- **One page at https://www.thox.ai/emeraldstrata.** `site/` lived here for an hour and is gone. The `gh-pages` branch stays as a redirect, because its address was already sent out.
+- **The converter runs in that page, not in a frame.** Hugging Face refuses to show its sign-in in a frame. The page signs in with a public client document, so there is no secret to keep.
+- **The sample question has an answer that can be checked.** The 0.6B model's answer about the blue sky was wrong. It names the planets correctly in both modes.
 
 ## 2026-12-30: release 0.1.4, faster prompts, and a path for models (Odette Lark)
 
