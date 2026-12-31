@@ -233,7 +233,7 @@ function convertView(show, m) {
   const terms = facts([['Original', gb(bytes)], ['After, in 4-bit', `About ${gb(bytes * (native(m) ? 1 : 0.31))}`], ['Hugging Face charges', `About ${price} an hour`], ['Tested in', home === 'emerald' ? 'EmeraldStrata' : 'llama.cpp'], ['License', license]]);
   // A person can be signed in without having allowed jobs and new repositories yet.
   if (!s || s.can === false) {
-    const go = button('primary', 'login', s ? 'Allow and convert' : 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'Hugging Face will ask you to let this page run jobs and create repositories for you. It cannot open your other repositories.' });
+    const go = button('primary', 'login', s ? 'Allow and convert' : 'Sign in and convert'), note = el('p', { role: 'status', className: 'hint', textContent: 'On the next page, tick both permissions: create repositories, and run jobs. Your organizations are not needed. This page cannot open your other repositories.' });
     go.onclick = () => startSignIn(m.id, go, note);
     return show(...intro, terms, el('p', { className: 'acts one' }, go), note);
   }
@@ -381,12 +381,13 @@ guard(async () => {
   try { back = await finishSignIn(); } catch (e) { wrong = e; }
   showAccount();
   // This tab was opened to sign in, so go straight there.
-  if (!back && !wrong && !session() && wantsSignIn()) { status('Opening the Hugging Face sign-in'); await signIn({ open: wanted() ?? '' }); return; }
+  if (!back && !wrong && wantsSignIn() && (!session() || (wanted() && session().can === false))) { status('Opening the Hugging Face sign-in'); await signIn({ open: wanted() ?? '' }); return; }
   const id = back?.carry?.open || wanted();
   if (back && !id) document.querySelector('input[value=source]').checked = true;
   if (id) document.querySelector('input[value=source]').checked = true;
   const first = search('').catch((e) => status(said(e)));
   if (id) { await first; await open(id); }
+  if (id && session()?.can === false) status('Converting needs both permissions. Choose “Allow and convert” and tick both.');
   if (back && !id) { await first; status(`Signed in as ${session()?.user}. Pick a model to convert.`); }
   if (wrong) { await first; status(wrong.message); }
 });
