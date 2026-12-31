@@ -1,7 +1,7 @@
 /* TXF 5.0 tokens, from ttracx/thox-experience-fabric reference/txf-5-design-system-2026-10-06/tokens. */
 @font-face { font-family: Inter; font-weight: 100 900; font-display: swap; src: url("{assets}/inter-latin.woff2") format("woff2"); }
 @font-face { font-family: "JetBrains Mono"; font-weight: 100 900; font-display: swap; src: url("{assets}/jetbrains-mono-latin.woff2") format("woff2"); }
-@font-face { font-family: lucide; font-display: block; src: url("data:font/woff2;base64,{icons}") format("woff2"); }
+@font-face { font-family: lucide; font-display: block; src: url("{assets}/lucide-subset.woff2") format("woff2"); }
 :root {
   --canvas: #09090b; --surface: #18181b; --elev: #27272a; --border: #3f3f46; --border-s: rgba(255,255,255,.08); --edge: #71717a;
   --fg: #fafafa; --fg2: #a1a1aa; --fg3: #96969f; --primary: #05a451; --on-primary: #09090b; --accent: #37c77a; --soft: rgba(5,164,81,.16);

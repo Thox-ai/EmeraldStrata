@@ -4,10 +4,9 @@ Run: python3 hub/build.py COMMIT   (a pushed commit that holds hub/fonts and hub
 
 Hugging Face shows a Space in a frame. While the Space is private, a browser that
 blocks third-party cookies (every iPhone) cannot load a second file from it, so the
-styles, the icons and the script have to be inside the page. The two text fonts come
-from this public repository through jsDelivr, and the conversion script from GitHub.
+styles and the script have to be inside the page. The three fonts come from
+this public repository through jsDelivr, and the conversion script from GitHub.
 """
-import base64
 import hashlib
 import pathlib
 import re
@@ -27,8 +26,7 @@ def main():
     ref = sys.argv[1]
     if not re.fullmatch(r"[0-9a-f]{40}", ref):
         sys.exit("give the full commit id")
-    icons = base64.b64encode((HUB / "fonts" / "lucide-subset.woff2").read_bytes()).decode()
-    style = (HUB / "style.css").read_text().replace("{assets}", f"https://cdn.jsdelivr.net/gh/Thox-ai/EmeraldStrata@{ref}/hub/fonts").replace("{icons}", icons)
+    style = (HUB / "style.css").read_text().replace("{assets}", f"https://cdn.jsdelivr.net/gh/Thox-ai/EmeraldStrata@{ref}/hub/fonts")
     style = re.sub(r"\s*\n\s*", "\n", re.sub(r"/\*.*?\*/", "", style, flags=re.S)).strip()
     job = (HUB / "job" / "convert.py").read_bytes()
     app = re.sub(r"^import .*?;\n", "", (HUB / "app.js").read_text(), flags=re.M)
