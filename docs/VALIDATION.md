@@ -69,7 +69,9 @@ Built from commit `f76617cf`, which carries the tag `v0.1.4`.
 
 ### The model check and the conversion job
 
-`hub/engine.js` gave the same answer as the engine's `info` on 12 files: six that run and six that do not. The page was used in Chrome against live Hugging Face pages, with the job service simulated. The conversion job ran here in full for Qwen3-0.6B in Q8_0, without publishing. For Q4_K_M, the quantizing step and the engine's check ran, on a file made from Q8_0. A job on Hugging Face's own machines, signing in, and publishing were not tried.
+`hub/engine.js` gave the same answer as the engine's `info` on 12 files: six that run and six that do not. The page was used in Chrome against live Hugging Face pages, with the job service simulated. The conversion job ran here in full for Qwen3-0.6B in Q8_0, without publishing. For Q4_K_M, the quantizing step and the engine's check ran, on a file made from Q8_0. 
+
+On Hugging Face's own machines, the job then converted Qwen3-0.6B to Q4_K_M, ran it in EmeraldStrata 0.1.4 and published it to a private page, in three and a half minutes on `cpu-upgrade`. That was commit `ad8a78bd`. An earlier run stopped at publishing, because the converter's packages replaced the upload library; they now have a Python of their own. The job was started through the Hugging Face API, not from the page, so signing in on the page was not tried.
 
 ### The 0.1.3 release files
 
