@@ -2,6 +2,16 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-30: release 0.1.2, the fast mode (Odette Lark)
+
+Tommy Xaypanya said go on the faster CPU code.
+
+- **`--fast-cpu` is a switch, off by default, as in the original.** It quantizes inputs to 8 bits, so logits change a little. The default stays the reference.
+- **Its reference is the original's `--fast-cpu`, bit for bit.** The same check as for the default, not a tolerance.
+- **One set of vector kernels for x86-64 and Apple silicon.** They use 16-bit multiply-adds. Byte dot products would need `@target_feature`, which Blood 0.0.26 keeps to its own library. Working around that rule was rejected.
+- **Types without a kernel are refused with `--fast-cpu`.** The original multiplies them as integers, and decoding them instead would give other bits without a word.
+- **Keys are stored in groups of eight positions.** Attention over a long chat then adds eight sums at once, each in its own order. It helps both modes.
+
 ## 2026-12-30: release 0.1.1 (Odette Lark)
 
 Tommy Xaypanya asked for the next steps: the queue items that need no GPU, and a notarized Mac build.

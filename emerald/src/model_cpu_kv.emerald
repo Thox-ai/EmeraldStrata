@@ -162,9 +162,52 @@ pub fn kvbuf_dot_slice(b: KvBuf, offset: u64, q: [f32]) -> f32 {
 // Accumulate weight * b[offset..offset+out.len()] into out in F32.
 pub fn kvbuf_axpy_slice(b: KvBuf, offset: u64, weight: f32, mut out: Vec<f32>) {
     match b {
-        .F32 { data } => { for i in 0..out.len() { out[i] = out[i] + weight * data[offset + i] } },
-        .F16 { data } => { for i in 0..out.len() { out[i] = out[i] + weight * std.f16.to_f32(data[offset + i]) } },
+        .F32 { data } => {
+            let d = data[offset..offset + out.len()]
+            for i in 0..out.len() { out[i] = out[i] + weight * d[i] }
+        },
+        .F16 { data } => {
+            let d = data[offset..offset + out.len()]
+            for i in 0..out.len() { out[i] = out[i] + weight * std.f16.to_f32(d[i]) }
+        },
     }
+}
+
+// Rows in groups of eight: number `i` of the rows at slots 8g..8g+8 lies in
+// eight places in a row, from [(8 * g * width) + 8 * i] on. A dot product
+// with each of the eight rows is then eight sums side by side, every one in
+// the order of kvbuf_dot_slice, with its bits.
+
+pub fn kvbuf_group_write(mut b: KvBuf, slot: u64, row: [f32]) {
+    let at = slot / 8 * 8 * row.len()
+    if kvbuf_len(b) < at + 8 * row.len() { kvbuf_resize_zero(mut b, at + 8 * row.len()) }
+    match move b {
+        .F32 { data } => { for i in 0..row.len() { data[at + 8 * i + slot % 8] = row[i] }; b = .F32 { data: data } },
+        .F16 { data } => { for i in 0..row.len() { data[at + 8 * i + slot % 8] = std.f32.to_f16(row[i]) }; b = .F16 { data: data } },
+    }
+}
+
+// Entries [col, col + q.len()) of the rows at slots 0..n, each dot `q`. Rows
+// are `width` long.
+pub fn kvbuf_group_dots(b: KvBuf, width: u64, col: u64, q: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled((n + 7) / 8 * 8, 0.0)
+    for g in 0..out.len() / 8 {
+        let at = 8 * (g * width + col)
+        let acc = std.simd.f32x8.splat(0.0)
+        match b {
+            .F32 { data } => {
+                let d = data[at..at + 8 * q.len()]
+                for i in 0..q.len() { acc = acc + std.simd.f32x8.splat(q[i]) * std.simd.f32x8.load_slice(d, 8 * i) }
+            },
+            .F16 { data } => {
+                let d = data[at..at + 8 * q.len()]
+                for i in 0..q.len() { acc = acc + std.simd.f32x8.splat(q[i]) * std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(d, 8 * i)) }
+            },
+        }
+        std.simd.f32x8.store_slice(acc, mut out, 8 * g)
+    }
+    out.truncate(n)
+    out
 }
 
 // --- Helpers shared with the rollback port (oracle: rollback.rs privates).
@@ -262,4 +305,21 @@ test "cpu kv write slice resize set and truncate" {
     kvbuf_resize_zero(mut b16, 3)
     assert kvbuf_row_to_f32(b16, 0, 3) == [0.5, 0.25, 0.0]
     assert kvbuf_is_empty(kvbuf_new(.F32))
+}
+
+test "cpu_kv grouped rows give the plain dot products" {
+    for p in [CpuKvPrecision.F32, .F16] {
+        let (plain, grouped) = (kvbuf_new(p), kvbuf_new(p))
+        for t in 0..19 {
+            let row: Vec<f32> = [((t * 37 + i * 101) % 97).to_f32() / 31.0 - 1.5 for i in 0..12]
+            kvbuf_push_f32(mut plain, row)
+            kvbuf_group_write(mut grouped, t, row)
+        }
+        let q: Vec<f32> = [0.3, -1.7, 2.9, 0.011]
+        for col in [0u64, 4, 8] {
+            let d = kvbuf_group_dots(grouped, 12, col, q, 19)
+            assert d.len() == 19
+            for t in 0..19 { assert d[t].to_bits() == kvbuf_dot_slice(plain, 12 * t + col, q).to_bits() }
+        }
+    }
 }

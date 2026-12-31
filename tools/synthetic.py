@@ -8,6 +8,7 @@ must compute the same noise. Needs `gguf` and `numpy`.
 
     python3 tools/synthetic.py OUTDIR
 """
+import enum
 import pathlib
 import sys
 
@@ -129,6 +130,79 @@ def build(path, arch, layers, *, experts=0, used=0, dense=0, shexp=0, sh_gate=Fa
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+
+
+class Extra(enum.IntEnum):  # Not in the gguf package.
+    Q2_0 = 42
+
+
+# For each packed type: where its half-float fields are in a block, and the
+# largest value to put there, so that random codes give weights of about 0.1.
+PACKED = [
+    (Q.Q8_0, [0], 2e-3), (Q.Q2_K, [80, 82], 5e-3), (Q.Q3_K, [108], 1e-3), (Q.Q4_K, [0, 2], 3e-4), (Q.Q5_K, [0, 2], 2e-4), (Q.Q6_K, [208], 1e-4),
+    (Q.Q4_0, [0], 2e-2), (Q.Q4_1, [0, 2], 2e-2), (Q.Q5_0, [0], 1e-2), (Q.Q5_1, [0, 2], 1e-2), (Extra.Q2_0, [0], 1e-1), (Q.IQ4_NL, [0], 2e-3),
+    (Q.IQ4_XS, [0], 1e-4), (Q.IQ1_S, [0], 2e-2), (Q.IQ1_M, None, 2e-2), (Q.IQ2_XXS, [0], 1e-3), (Q.IQ2_XS, [0], 1e-3), (Q.IQ2_S, [0], 1e-3),
+    (Q.IQ3_XXS, [0], 1e-3), (Q.IQ3_S, [0], 1e-3),
+]
+
+
+def write_packed(outdir):
+    """Yields one small qwen3 model per packed type, all codes random, with rows of several whole 256-weight blocks."""
+    gguf.GGML_QUANT_SIZES[Extra.Q2_0] = (64, 18)
+    e, ff, hd, heads = 512, 1024, 64, 8
+    for i, (qt, fields, top) in enumerate(PACKED):
+        rng = np.random.default_rng(1000 + i)
+        elems, size = gguf.GGML_QUANT_SIZES[qt]
+        path = pathlib.Path(outdir, f"packed-{i}.gguf")
+        w = gguf.GGUFWriter(str(path), "qwen3")
+        for k, v in (("block_count", 2), ("embedding_length", e), ("attention.head_count", heads), ("attention.head_count_kv", heads // 2),
+                     ("attention.key_length", hd), ("feed_forward_length", ff)):
+            w.add_uint32(f"qwen3.{k}", v)
+        w.add_float32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
+        w.add_float32("qwen3.rope.freq_base", 1e6)
+        w.add_tokenizer_model("gpt2")
+        w.add_tokenizer_pre("qwen2")
+        w.add_token_list([f"t{j}" for j in range(VOCAB)])
+        w.add_token_types([1] * VOCAB)
+        w.add_token_merges(["t 0"])
+
+        def add(name, rows, cols):
+            n = cols // elems
+            b = rng.integers(0, 256, (rows, n, size), dtype=np.uint8)
+            d = (rng.uniform(0.2, 1.0, (rows, n, 2)) * top).astype(np.float16)
+            if fields is None:  # IQ1_M: four bits in the top of each of four words
+                bits = d[:, :, 0].view(np.uint16)
+                for k in range(4):
+                    b[:, :, 49 + 2 * k] = (b[:, :, 49 + 2 * k] & 0x0F) | ((bits >> (4 * k)) & 0xF).astype(np.uint8) << 4
+            else:
+                for k, at in enumerate(fields):
+                    b[:, :, at:at + 2] = d[:, :, k:k + 1].copy().view(np.uint8)
+            w.add_tensor(name, b.reshape(rows, n * size), raw_dtype=qt)
+
+        def norm(name, n):
+            w.add_tensor(name, rng.normal(1.0, 0.1, n).astype(np.float32))
+
+        add("token_embd.weight", VOCAB, e)
+        add("output.weight", VOCAB, e)
+        norm("output_norm.weight", e)
+        for il in range(2):
+            p = f"blk.{il}."
+            norm(p + "attn_norm.weight", e)
+            norm(p + "ffn_norm.weight", e)
+            norm(p + "attn_q_norm.weight", hd)
+            norm(p + "attn_k_norm.weight", hd)
+            add(p + "attn_q.weight", heads * hd, e)
+            add(p + "attn_k.weight", heads // 2 * hd, e)
+            add(p + "attn_v.weight", heads // 2 * hd, e)
+            add(p + "attn_output.weight", e, heads * hd)
+            add(p + "ffn_gate.weight", ff, e)
+            add(p + "ffn_up.weight", ff, e)
+            add(p + "ffn_down.weight", e, ff)
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        yield f"packed {qt.name}", str(path), VOCAB
 
 
 def write_all(outdir):

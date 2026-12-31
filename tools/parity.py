@@ -6,17 +6,21 @@ Uses RustingStrata by Vasyl Trefilov.
 
     python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata MODEL.gguf...
     python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata --synthetic
+    python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata --fast-cpu MODEL.gguf...
     python3 tools/parity.py --emerald ./emeraldstrata --oracle ./rustingstrata --tokens-only MODEL.gguf...
 
 For each model: token ids of a fixed text set must be equal, and so must every
 bit of every logit over a prompt and a continuation. --synthetic also writes
-small random models (needs the `gguf` and `numpy` packages) for architectures
-that have no small public file. --tokens-only compares token ids alone, on the
+small random models (needs the `gguf` and `numpy` packages): architectures that
+have no small public file, and one model for each of 20 packed weight types. --tokens-only compares token ids alone, on the
 text set and on every Unicode character, so a file without weights will do (see
-tools/gguf_header.py). Exit status: 0 all equal, 1 a difference.
+tools/gguf_header.py). --fast-cpu gives that flag to both engines, whose fast
+paths have bits of their own. Exit status: 0 all equal, 1 a difference.
 """
 import argparse
+import itertools
 import json
+import math
 import pathlib
 import struct
 import subprocess
@@ -75,6 +79,7 @@ def compare(args, model, prompt, cont, texts=True):
     """Returns (ok, one line of detail) for `model`."""
     notes = []
     ok = True
+    fast = ["--fast-cpu"] if args.fast_cpu else []
     if texts:
         bad = [t for t in TEXTS if tokens(args.emerald, model, t) != tokens(args.oracle, model, t)]
         ok &= not bad
@@ -85,11 +90,13 @@ def compare(args, model, prompt, cont, texts=True):
         with tempfile.TemporaryDirectory() as d:
             req = pathlib.Path(d, "in.json")
             req.write_text(json.dumps({"prompt": prompt, "continuation": cont}))
-            a = score(args.emerald, model, req, f"{d}/emerald.bin", ["--kv", kv])
-            b = score(args.oracle, model, req, f"{d}/oracle.bin", ["--kv", kv])
+            a = score(args.emerald, model, req, f"{d}/emerald.bin", ["--kv", kv, *fast])
+            b = score(args.oracle, model, req, f"{d}/oracle.bin", ["--kv", kv, *fast])
         n = len(b) // 4
         if len(a) != len(b):
             return False, f"{kv}: {len(a)} bytes against {len(b)}"
+        if not all(map(math.isfinite, struct.unpack(f"<{n}f", b))):
+            return False, f"{kv}: the oracle's logits are not all finite, so equality would show nothing"
         if a == b:
             notes.append(f"kv {kv}: {n} logits, all bits equal")
             continue
@@ -109,6 +116,7 @@ def main():
     ap.add_argument("--oracle", required=True)
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--tokens-only", action="store_true")
+    ap.add_argument("--fast-cpu", action="store_true")
     ap.add_argument("models", nargs="*")
     args = ap.parse_args()
     failed = 0
@@ -127,7 +135,7 @@ def main():
         sys.path.insert(0, str(pathlib.Path(__file__).parent))
         import synthetic
         with tempfile.TemporaryDirectory() as d:
-            for name, path, vocab in synthetic.write_all(d):
+            for name, path, vocab in itertools.chain(synthetic.write_all(d), synthetic.write_packed(d)):
                 prompt = [(7 * i * i + 3) % vocab for i in range(75)]
                 cont = [(11 * i + 5) % vocab for i in range(12)]
                 ok, note = compare(args, path, prompt, cont, texts=False)

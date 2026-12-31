@@ -1,0 +1,824 @@
+// EmeraldStrata — emerald/src/cpu_fast.emerald
+//
+// The integer kernels behind `--fast-cpu`: a weight row, still packed, times
+// an input quantized to 8 bits in blocks of 256 (Q8_K).
+// Emerald port of the AVX2 kernels of upstream RustingStrata src/cpu_moe.rs
+// (v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port: Copyright (c) 2026 THOX.ai LLC, distributed under the same
+// RustingStrata License 1.0 (see NOTICE.md).
+//
+// Same bits as the oracle: the sums inside a block are integers, exact in any
+// order, and the float steps between blocks follow the oracle's AVX2 kernel
+// for the type. Some add one total per block (Q8_0, Q2_K, Q3_K, Q4_K, Q6_K).
+// Others keep eight running sums, lane j for bytes 4j..4j+3 of each 32, and
+// add those at the end (Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q2_0 and all IQ types).
+//
+// How the products are formed: a 16-bit lane holds two weights. The even
+// weights meet the even inputs and the odd meet the odd in one 16-bit
+// multiply-add each, which cannot overflow, so 32 products take two. The
+// inputs are split into even and odd once per matrix. This needs AVX2 or
+// NEON, nothing newer.
+//
+// Processors with byte dot products (AVX-512 VNNI) could halve the work, but
+// Blood 0.0.26 lets only its own library compile a function for them.
+//
+// Checked against the plain kernels in cpu_moe.emerald by the tests below,
+// and against the Rust engine by `tools/parity.py --fast-cpu`.
+
+namespace emeraldstrata
+
+// An input vector in blocks of 256: codes `q` = round(x / d), stored for the
+// kernels. Of every 32 codes, `e` holds the even ones and `o` the odd ones.
+// `xe` and `xo` are the same after swapping the middle quarters of every 64,
+// which is the order that one 32-byte load of IQ4 nibbles gives.
+pub struct FastX {
+    pub e: Vec<i16>,
+    pub o: Vec<i16>,
+    pub xe: Vec<i16>,
+    pub xo: Vec<i16>,
+    // Sums of each 16 codes, and of each 32.
+    pub s16: Vec<i16>,
+    pub s32: Vec<i32>,
+    pub d: Vec<f32>,
+}
+
+// The types with a kernel here.
+pub fn fast_has(ty: GgmlType) -> bool {
+    match ty {
+        .Q8_0 | .Q2K | .Q3K | .Q4K | .Q5K | .Q6K | .Q4_0 | .Q4_1 | .Q5_0 | .Q5_1 => true,
+        .Q2_0 | .IQ4NL | .IQ4XS | .IQ1S | .IQ1M | .IQ2XXS | .IQ2XS | .IQ2S | .IQ3XXS | .IQ3S => true,
+        _ => false,
+    }
+}
+
+// Quantize `x`; a short last block is padded with zeros. The first value of
+// largest magnitude becomes -127, so no code is -128.
+pub fn fast_x(x: [f32]) -> FastX {
+    let nb = (x.len() + 255) / 256
+    let n = nb * 256
+    let r = FastX {
+        e: Vec.filled(n / 2, 0), o: Vec.filled(n / 2, 0), xe: Vec.filled(n / 2, 0), xo: Vec.filled(n / 2, 0),
+        s16: Vec.filled(n / 16, 0), s32: Vec.filled(n / 32, 0), d: Vec.filled(nb, 0.0),
+    }
+    let q: Vec<i16> = Vec.filled(256, 0)
+    for bi in 0..nb {
+        let b = x[bi * 256..std.num.min(bi * 256 + 256, x.len())]
+        let (amax, max): (f32, f32) = (0.0, 0.0)
+        for v in b { if std.f32.abs(v) > amax { amax = std.f32.abs(v); max = v } }
+        if max == 0.0 { continue }
+        let is = -127.0 / max
+        r.d[bi] = 1.0 / is
+        for i in 0..256 { q[i] = if i < b.len() { std.num.min(std.f32.round_ties_even(is * b[i]).to_i32(), 127).to_i16() } else { 0 } }
+        for g in 0..16 {
+            let s: i32 = 0
+            for i in 0..16 { s = s + q[g * 16 + i].to_i32() }
+            r.s16[bi * 16 + g] = s.to_i16()
+            r.s32[bi * 8 + g / 2] = r.s32[bi * 8 + g / 2] + s
+        }
+        for c in 0..8 {
+            for k in 0..16 {
+                let at = bi * 128 + 16 * c + k
+                r.e[at] = q[32 * c + 2 * k]
+                r.o[at] = q[32 * c + 2 * k + 1]
+                // Byte 2k of the swapped order: quarters 0, 2 | 1, 3 of each 64.
+                let from = 64 * (c / 2) + 16 * (c % 2) + (if k < 8 { 2 * k } else { 2 * k + 16 })
+                r.xe[at] = q[from]
+                r.xo[at] = q[from + 1]
+            }
+        }
+    }
+    r
+}
+
+// `row` dot `x`, or NaN for a type without a kernel (see fast_has).
+pub fn fast_dot(ty: GgmlType, row: [u8], x: FastX) -> f32 {
+    match ty {
+        .Q8_0 => fk_q8_0(row, x),
+        .Q4K => fk_q4k(row, x),
+        .Q5K => fk_q5k(row, x),
+        .Q6K => fk_q6k(row, x),
+        .Q2K => fk_q2k(row, x),
+        .Q3K => fk_q3k(row, x),
+        .Q4_0 => fk_q4(2, row, x),
+        .Q4_1 => fk_q4(3, row, x),
+        .Q5_0 => fk_q4(6, row, x),
+        .Q5_1 => fk_q4(7, row, x),
+        .IQ4XS => fk_iq4xs(row, x),
+        .IQ4NL => fk_iq4nl(row, x),
+        .Q2_0 => fk_q2_0(row, x),
+        .IQ1S => fk_iq1s(row, x),
+        .IQ1M => fk_iq1m(row, x),
+        .IQ2XXS => fk_iq2xxs(row, x),
+        .IQ2XS => fk_iq2xs(row, x),
+        .IQ2S => fk_iq2s(row, x),
+        .IQ3XXS => fk_iq3xxs(row, x),
+        .IQ3S => fk_iq3s(row, x),
+        _ => std.f32.NAN,
+    }
+}
+
+// ys[r] = row r of `rows` dot `x`, for rows of `rb` bytes.
+pub fn fast_rows(ty: GgmlType, rows: [u8], rb: u64, x: FastX, mut ys: [f32]) {
+    let r: u64 = 0
+    if ty == .Q8_0 {
+        while r + 8 <= ys.len() {
+            let v = fk_q8_0x8(rows[r * rb..(r + 8) * rb], rb, x)
+            std.simd.f32x8.store_slice(v, mut ys, r)
+            r = r + 8
+        }
+    }
+    while r < ys.len() {
+        ys[r] = fast_dot(ty, rows[r * rb..(r + 1) * rb], x)
+        r = r + 1
+    }
+}
+
+// The oracle's float dot (weights.rs `dot`), which its fast path uses for
+// matrices without an integer kernel: sixteen running sums, then the tail.
+pub fn fast_float_dot(a: [f32], b: [f32]) -> f32 {
+    let n = a.len() / 16 * 16
+    let (lo, hi) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    let i: u64 = 0
+    while i < n {
+        lo = lo + std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i)
+        hi = hi + std.simd.f32x8.load_slice(a, i + 8) * std.simd.f32x8.load_slice(b, i + 8)
+        i = i + 16
+    }
+    let tail: f32 = 0.0
+    for j in n..a.len() { tail = tail + a[j] * b[j] }
+    let s: f32 = 0.0
+    for v in std.simd.f32x8.to_array(lo) { s = s + v }
+    for v in std.simd.f32x8.to_array(hi) { s = s + v }
+    s + tail
+}
+
+// ---------------------------------------------------------------------------
+// Pieces.
+// ---------------------------------------------------------------------------
+
+@inline(always) priv fn fk_ld(b: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.load(b, at) }
+@inline(always) priv fn fk_16(v: i16) -> simd<i16, 16> { std.simd.i16x16.splat(v) }
+@inline(always) priv fn fk_zero() -> simd<i32, 8> { std.simd.i32x8.splat(0) }
+
+// Products of 32 weights, given as their even and odd halves, with the codes
+// at 16-lane group `c`: lane j holds the sum over weights 4j..4j+3.
+@inline(always) @overflow(wrap)
+priv fn fk_mul(we: simd<i16, 16>, wo: simd<i16, 16>, e: [i16], o: [i16], c: u64) -> simd<i32, 8> {
+    std.simd.i16x16.madd(we, std.simd.i16x16.load_slice(e, 16 * c)) + std.simd.i16x16.madd(wo, std.simd.i16x16.load_slice(o, 16 * c))
+}
+
+// The same for 32 signed bytes.
+@inline(always) @overflow(wrap)
+priv fn fk_mul_i8(w: simd<i16, 16>, e: [i16], o: [i16], c: u64) -> simd<i32, 8> {
+    fk_mul((w << fk_16(8)) >> fk_16(8), w >> fk_16(8), e, o, c)
+}
+
+// The codes of block `bi`, and those of 32 weights. The kernels take one such
+// slice and index inside it, so its bounds are checked once.
+@inline(always) priv fn fk_eo(x: FastX, bi: u64) -> ([i16], [i16]) { (x.e[128 * bi..128 * bi + 128], x.o[128 * bi..128 * bi + 128]) }
+@inline(always) priv fn fk_eo32(x: FastX, i: u64) -> ([i16], [i16]) { (x.e[16 * i..16 * i + 16], x.o[16 * i..16 * i + 16]) }
+
+// Lanes 0..4 (weights 0..16) times `lo`, lanes 4..8 (weights 16..32) times `hi`.
+@inline(always) @overflow(wrap)
+priv fn fk_scale2(p: simd<i32, 8>, lo: i32, hi: i32) -> simd<i32, 8> {
+    p * std.simd.i32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
+}
+
+// The oracle's reduction of eight float lanes.
+@inline(always)
+priv fn fk_hsum(v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(v)
+    ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
+}
+
+@inline(always)
+priv fn fk_acc(acc: simd<f32, 8>, d: f32, s: simd<i32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(std.simd.f32x8.splat(d), std.simd.i32x8.to_f32(s), acc)
+}
+
+@inline(always)
+priv fn fk_u32(b: [u8], o: u64) -> u32 {
+    let s = b[o..o + 4]
+    s[0].to_u32() | (s[1].to_u32() << 8) | (s[2].to_u32() << 16) | (s[3].to_u32() << 24)
+}
+
+@inline(always)
+priv fn fk_u64(b: [u8], o: u64) -> u64 { fk_u32(b, o).to_u64() | (fk_u32(b, o + 4).to_u64() << 32) }
+
+@inline(always) priv fn fk_d(b: [u8], o: u64) -> f32 { std.f16.from_bits(b[o].to_u16() | (b[o + 1].to_u16() << 8)).to_f32() }
+
+// The eight 6-bit scales and mins of a Q4_K or Q5_K block (12 bytes at 4).
+@inline(always)
+priv fn fk_k4(b: [u8]) -> (u64, u64) {
+    let (u0, u1, u2) = (fk_u32(b, 4), fk_u32(b, 8), fk_u32(b, 12))
+    let sc = (u0 & 0x3f3f3f3f).to_u64() | (((u2 & 0x0f0f0f0f) | (((u0 >> 6) & 0x03030303) << 4)).to_u64() << 32)
+    let mn = (u1 & 0x3f3f3f3f).to_u64() | ((((u2 >> 4) & 0x0f0f0f0f) | (((u1 >> 6) & 0x03030303) << 4)).to_u64() << 32)
+    (sc, mn)
+}
+
+@inline(always) priv fn fk_byte(v: u64, j: u64) -> i32 { ((v >> (8 * j)) & 0xff).to_i32() }
+
+// Sum of mins[j] times the codes 32j..32j+32 of block `bi`.
+@inline(always) @overflow(wrap)
+priv fn fk_k4_min(mn: u64, x: FastX, bi: u64) -> i32 {
+    let m = std.simd.i32x8.from_array([fk_byte(mn, 0), fk_byte(mn, 1), fk_byte(mn, 2), fk_byte(mn, 3), fk_byte(mn, 4), fk_byte(mn, 5), fk_byte(mn, 6), fk_byte(mn, 7)])
+    std.simd.i32x8.reduce_add(m * std.simd.i32x8.load_slice(x.s32, 8 * bi))
+}
+
+// Sum of sixteen 16-bit scales times the sums of each 16 codes.
+@inline(always)
+priv fn fk_s16(sc: simd<i16, 16>, x: FastX, bi: u64) -> i32 {
+    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(sc, std.simd.i16x16.load_slice(x.s16, 16 * bi)))
+}
+
+// ---------------------------------------------------------------------------
+// Types with one total per block.
+// ---------------------------------------------------------------------------
+
+// Sums of adjacent lanes: a01 a23 b01 b23 | a45 a67 b45 b67.
+@inline(always) @overflow(wrap)
+priv fn fk_hadd(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let (p, q) = (std.simd.i32x8.to_array(a), std.simd.i32x8.to_array(b))
+    std.simd.i32x8.from_array([p[0], p[2], q[0], q[2], p[4], p[6], q[4], q[6]]) + std.simd.i32x8.from_array([p[1], p[3], q[1], q[3], p[5], p[7], q[5], q[7]])
+}
+
+// Lane r: the sum of all lanes of v[r].
+@inline(always) @overflow(wrap)
+priv fn fk_hsum8(v: [simd<i32, 8>; 8]) -> simd<i32, 8> {
+    let p = std.simd.i32x8.to_array(fk_hadd(fk_hadd(v[0], v[1]), fk_hadd(v[2], v[3])))
+    let q = std.simd.i32x8.to_array(fk_hadd(fk_hadd(v[4], v[5]), fk_hadd(v[6], v[7])))
+    std.simd.i32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]]) + std.simd.i32x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]])
+}
+
+// The scales at the start of eight rows' blocks, times `y`.
+@inline(always)
+priv fn fk_d8(b: [[u8]; 8], at: u64, y: f32) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([fk_d(b[0], at), fk_d(b[1], at), fk_d(b[2], at), fk_d(b[3], at), fk_d(b[4], at), fk_d(b[5], at), fk_d(b[6], at), fk_d(b[7], at)]) * std.simd.f32x8.splat(y)
+}
+
+// Eight Q8_0 rows side by side: lane r adds row r's terms in fk_q8_0's order.
+priv fn fk_q8_0x8(rows: [u8], rb: u64, x: FastX) -> simd<f32, 8> {
+    let b: [[u8]; 8] = [rows[0..rb], rows[rb..2 * rb], rows[2 * rb..3 * rb], rows[3 * rb..4 * rb], rows[4 * rb..5 * rb], rows[5 * rb..6 * rb], rows[6 * rb..7 * rb], rows[7 * rb..8 * rb]]
+    let acc = std.simd.f32x8.splat(0.0)
+    for i in 0..rb / 34 {
+        let (e, o) = fk_eo32(x, i)
+        let at = 34 * i
+        let s = fk_hsum8([fk_mul_i8(fk_ld(b[0], at + 2), e, o, 0), fk_mul_i8(fk_ld(b[1], at + 2), e, o, 0), fk_mul_i8(fk_ld(b[2], at + 2), e, o, 0), fk_mul_i8(fk_ld(b[3], at + 2), e, o, 0),
+            fk_mul_i8(fk_ld(b[4], at + 2), e, o, 0), fk_mul_i8(fk_ld(b[5], at + 2), e, o, 0), fk_mul_i8(fk_ld(b[6], at + 2), e, o, 0), fk_mul_i8(fk_ld(b[7], at + 2), e, o, 0)])
+        acc = acc + fk_d8(b, at, x.d[i / 8]) * std.simd.i32x8.to_f32(s)
+    }
+    acc
+}
+
+priv fn fk_q8_0(row: [u8], x: FastX) -> f32 {
+    let sumf: f32 = 0.0
+    for i in 0..row.len() / 34 {
+        let b = row[34 * i..34 * i + 34]
+        let (e, o) = fk_eo32(x, i)
+        let s = std.simd.i32x8.reduce_add(fk_mul_i8(fk_ld(b, 2), e, o, 0))
+        sumf = sumf + fk_d(b, 0) * x.d[i / 8] * s.to_f32()
+    }
+    sumf
+}
+
+@overflow(wrap)
+priv fn fk_q4k(row: [u8], x: FastX) -> f32 {
+    let m = fk_16(0xf)
+    let sumf: f32 = 0.0
+    for bi in 0..row.len() / 144 {
+        let b = row[144 * bi..144 * bi + 144]
+        let (e, o) = fk_eo(x, bi)
+        let (sc, mn) = fk_k4(b)
+        let s = fk_zero()
+        for j in 0..4 {
+            let v = fk_ld(b, 16 + 32 * j)
+            let c = 2 * j
+            s = s + fk_mul(v & m, (v >> fk_16(8)) & m, e, o, c) * std.simd.i32x8.splat(fk_byte(sc, 2 * j))
+            s = s + fk_mul((v >> fk_16(4)) & m, (v >> fk_16(12)) & m, e, o, c + 1) * std.simd.i32x8.splat(fk_byte(sc, 2 * j + 1))
+        }
+        let y = x.d[bi]
+        sumf = sumf + (fk_d(b, 0) * y * std.simd.i32x8.reduce_add(s).to_f32() - fk_d(b, 2) * y * fk_k4_min(mn, x, bi).to_f32())
+    }
+    sumf
+}
+
+@overflow(wrap)
+priv fn fk_q6k(row: [u8], x: FastX) -> f32 {
+    let (m, h) = (fk_16(0xf), fk_16(0x30))
+    let sumf: f32 = 0.0
+    for bi in 0..row.len() / 210 {
+        let b = row[210 * bi..210 * bi + 210]
+        let (e, o) = fk_eo(x, bi)
+        let sc = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, 192))
+        let k = std.simd.i16x16.to_array(sc)
+        let s = fk_zero()
+        for n in 0..2 {
+            let (p, q, t) = (fk_ld(b, 64 * n), fk_ld(b, 64 * n + 32), fk_ld(b, 128 + 32 * n))
+            let c = 4 * n
+            let g = 8 * n
+            let a = fk_mul((p & m) | ((t << fk_16(4)) & h), ((p >> fk_16(8)) & m) | ((t >> fk_16(4)) & h), e, o, c)
+            s = s + fk_scale2(a, k[g].to_i32(), k[g + 1].to_i32())
+            a = fk_mul((q & m) | ((t << fk_16(2)) & h), ((q >> fk_16(8)) & m) | ((t >> fk_16(6)) & h), e, o, c + 1)
+            s = s + fk_scale2(a, k[g + 2].to_i32(), k[g + 3].to_i32())
+            a = fk_mul(((p >> fk_16(4)) & m) | (t & h), ((p >> fk_16(12)) & m) | ((t >> fk_16(8)) & h), e, o, c + 2)
+            s = s + fk_scale2(a, k[g + 4].to_i32(), k[g + 5].to_i32())
+            a = fk_mul(((q >> fk_16(4)) & m) | ((t >> fk_16(2)) & h), ((q >> fk_16(12)) & m) | ((t >> fk_16(10)) & h), e, o, c + 3)
+            s = s + fk_scale2(a, k[g + 6].to_i32(), k[g + 7].to_i32())
+        }
+        let total = std.simd.i32x8.reduce_add(s) - 32 * fk_s16(sc, x, bi)
+        sumf = sumf + fk_d(b, 208) * x.d[bi] * total.to_f32()
+    }
+    sumf
+}
+
+@overflow(wrap)
+priv fn fk_q2k(row: [u8], x: FastX) -> f32 {
+    let m = fk_16(3)
+    let sumf: f32 = 0.0
+    for bi in 0..row.len() / 84 {
+        let b = row[84 * bi..84 * bi + 84]
+        let (e, o) = fk_eo(x, bi)
+        let sm = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, 0))
+        let s = fk_zero()
+        for n in 0..2 {
+            let v = fk_ld(b, 16 + 32 * n)
+            for k in 0..4 {
+                let sh = (2 * k).to_i16()
+                let g = 8 * n + 2 * k
+                let a = fk_mul((v >> fk_16(sh)) & m, (v >> fk_16(8 + sh)) & m, e, o, 4 * n + k)
+                s = s + fk_scale2(a, (b[g] & 0xf).to_i32(), (b[g + 1] & 0xf).to_i32())
+            }
+        }
+        let y = x.d[bi]
+        sumf = sumf + (y * fk_d(b, 80) * std.simd.i32x8.reduce_add(s).to_f32() - y * fk_d(b, 82) * fk_s16(sm >> fk_16(4), x, bi).to_f32())
+    }
+    sumf
+}
+
+@overflow(wrap)
+priv fn fk_q3k(row: [u8], x: FastX) -> f32 {
+    let (m, h) = (fk_16(3), fk_16(4))
+    let sumf: f32 = 0.0
+    for bi in 0..row.len() / 110 {
+        let b = row[110 * bi..110 * bi + 110]
+        let (e, o) = fk_eo(x, bi)
+        let sc = q3k_scales(b)
+        // Codes 0..8 here are the weights plus 4.
+        let s = fk_zero()
+        let off: i32 = 0
+        let hm = fk_ld(b, 0)
+        for j in 0..16 { off = off + (sc[j].to_i32() - 32) * x.s16[16 * bi + j].to_i32() }
+        for n in 0..2 {
+            let v = fk_ld(b, 32 + 32 * n)
+            for k in 0..4 {
+                let (sh, kk) = ((2 * k).to_i16(), 4 * n + k)
+                let hb = ((hm >> fk_16(kk.to_i16())) & fk_16(0x0101)) << fk_16(2)
+                let we = ((v >> fk_16(sh)) & m) | (hb & h)
+                let wo = ((v >> fk_16(8 + sh)) & m) | ((hb >> fk_16(8)) & h)
+                s = s + fk_scale2(fk_mul(we, wo, e, o, kk), sc[2 * kk].to_i32() - 32, sc[2 * kk + 1].to_i32() - 32)
+            }
+        }
+        sumf = sumf + fk_d(b, 108) * x.d[bi] * (std.simd.i32x8.reduce_add(s) - 4 * off).to_f32()
+    }
+    sumf
+}
+
+// ---------------------------------------------------------------------------
+// Types with eight running sums.
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fk_q5k(row: [u8], x: FastX) -> f32 {
+    let (m, h) = (fk_16(0xf), fk_16(0x10))
+    let acc = std.simd.f32x8.splat(0.0)
+    let sumf: f32 = 0.0
+    for bi in 0..row.len() / 176 {
+        let b = row[176 * bi..176 * bi + 176]
+        let (e, o) = fk_eo(x, bi)
+        let (sc, mn) = fk_k4(b)
+        let t = fk_ld(b, 16)
+        let s = fk_zero()
+        for j in 0..4 {
+            let v = fk_ld(b, 48 + 32 * j)
+            let c = 2 * j
+            let a = fk_mul((v & m) | ((t << fk_16(4)) & h), ((v >> fk_16(8)) & m) | ((t >> fk_16(4)) & h), e, o, c)
+            s = s + a * std.simd.i32x8.splat(fk_byte(sc, 2 * j))
+            a = fk_mul(((v >> fk_16(4)) & m) | ((t << fk_16(3)) & h), ((v >> fk_16(12)) & m) | ((t >> fk_16(5)) & h), e, o, c + 1)
+            s = s + a * std.simd.i32x8.splat(fk_byte(sc, 2 * j + 1))
+            // The two bits used from each byte leave; the rest moves down.
+            t = (t >> fk_16(2)) & fk_16(0x3f3f)
+        }
+        let y = x.d[bi]
+        acc = fk_acc(acc, y * fk_d(b, 0), s)
+        sumf = sumf - y * fk_d(b, 2) * fk_k4_min(mn, x, bi).to_f32()
+    }
+    fk_hsum(acc) + sumf
+}
+
+// 16 bytes of nibbles as 32 weights: the low nibbles, then the high ones.
+@inline(always)
+priv fn fk_two(lo: u64, hi: u64) -> (u64, u64) { (lo & 0x0f0f0f0f0f0f0f0f, (hi >> 4) & 0x0f0f0f0f0f0f0f0f) }
+
+// Four words as 32 signed bytes.
+@inline(always)
+priv fn fk_words(a: u64, b: u64, c: u64, d: u64, mut tmp: [u8], e: [i16], o: [i16], at: u64) -> simd<i32, 8> {
+    std.simd.u64x4.store(std.simd.u64x4.from_array([a, b, c, d]), mut tmp, 0)
+    fk_mul_i8(fk_ld(tmp, 0), e, o, at)
+}
+
+// Bit j of `v` as byte j: 0 or 1.
+@inline(always) @overflow(wrap)
+priv fn fk_bits(v: u64) -> u64 {
+    ((((v * 0x0101010101010101) & 0x8040201008040201) + 0x7f7f7f7f7f7f7f7f) >> 7) & 0x0101010101010101
+}
+
+// Q4_0, Q4_1 (t = 2, 3) and Q5_0, Q5_1 (t = 6, 7).
+priv fn fk_q4(t: u64, row: [u8], x: FastX) -> f32 {
+    let (bb, oh, oq): (u64, u64, u64) = match t { 2 => (18, 0, 2), 3 => (20, 0, 4), 6 => (22, 2, 6), _ => (24, 4, 8) }
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    let sumf: f32 = 0.0
+    for i in 0..row.len() / bb {
+        let b = row[bb * i..bb * i + bb]
+        let (v0, v1) = (fk_u64(b, oq), fk_u64(b, oq + 8))
+        let (a0, a2) = fk_two(v0, v0)
+        let (a1, a3) = fk_two(v1, v1)
+        if oh > 0 {
+            let q = fk_u32(b, oh).to_u64()
+            a0 = a0 | (fk_bits(q & 0xff) << 4)
+            a1 = a1 | (fk_bits((q >> 8) & 0xff) << 4)
+            a2 = a2 | (fk_bits((q >> 16) & 0xff) << 4)
+            a3 = a3 | (fk_bits(q >> 24) << 4)
+        }
+        let y = x.d[i / 8]
+        let (e, o) = fk_eo32(x, i)
+        acc = fk_acc(acc, fk_d(b, 0) * y, fk_words(a0, a1, a2, a3, mut tmp, e, o, 0))
+        let min = match t { 3 | 7 => fk_d(b, 2), 2 => -8.0 * fk_d(b, 0), _ => -16.0 * fk_d(b, 0) }
+        sumf = sumf + min * y * x.s32[i].to_f32()
+    }
+    fk_hsum(acc) + sumf
+}
+
+@inline(always)
+priv fn fk_iq4_values() -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    for i in 0..32 { t[i] = (KVALUES_IQ4NL[i % 16].to_i32() & 0xff).to_u8() }
+    std.simd.u8x32.from_array(t)
+}
+
+@overflow(wrap)
+priv fn fk_iq4xs(row: [u8], x: FastX) -> f32 {
+    let (tbl, m) = (fk_iq4_values(), std.simd.u8x32.splat(0xf))
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 136 {
+        let b = row[136 * bi..136 * bi + 136]
+        let (sl, sh) = (fk_u32(b, 4), b[2].to_u32() | (b[3].to_u32() << 8))
+        let (e, o) = (x.xe[128 * bi..128 * bi + 128], x.xo[128 * bi..128 * bi + 128])
+        let (lo, hi) = (fk_zero(), fk_zero())
+        for p in 0..4 {
+            let v = std.simd.u8x32.load(b, 8 + 32 * p)
+            let g = (2 * p).to_u32()
+            let k0 = (((sl >> (4 * g)) & 0xf) | (((sh >> (2 * g)) & 3) << 4)).to_i32() - 32
+            let k1 = (((sl >> (4 * g + 4)) & 0xf) | (((sh >> (2 * g + 2)) & 3) << 4)).to_i32() - 32
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(tbl, v & m), mut tmp, 0)
+            let w = fk_ld(tmp, 0)
+            lo = lo + fk_scale2(fk_mul_i8(w, e, o, 2 * p), k0, k1)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(tbl, (v >> std.simd.u8x32.splat(4)) & m), mut tmp, 0)
+            w = fk_ld(tmp, 0)
+            hi = hi + fk_scale2(fk_mul_i8(w, e, o, 2 * p + 1), k0, k1)
+        }
+        let (a, c) = (std.simd.i32x8.to_array(lo), std.simd.i32x8.to_array(hi))
+        let s = std.simd.i32x8.from_array([a[0] + a[4], a[1] + a[5], a[2] + a[6], a[3] + a[7], c[0] + c[4], c[1] + c[5], c[2] + c[6], c[3] + c[7]])
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+    }
+    fk_hsum(acc)
+}
+
+// Even and odd blocks have running sums of their own.
+priv fn fk_iq4nl(row: [u8], x: FastX) -> f32 {
+    let (tbl, m) = (fk_iq4_values(), std.simd.u8x32.splat(0xf))
+    let tmp: [u8; 32] = [0; 32]
+    let (even, odd) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    for i in 0..row.len() / 18 {
+        let b = row[18 * i..18 * i + 18]
+        let (v0, v1) = (fk_u64(b, 2), fk_u64(b, 10))
+        let v = std.simd.u64x4.from_array([v0, v1, v0 >> 4, v1 >> 4])
+        std.simd.u64x4.store(v, mut tmp, 0)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(tbl, std.simd.u8x32.load(tmp, 0) & m), mut tmp, 0)
+        let (e, o) = fk_eo32(x, i)
+        let s = fk_mul_i8(fk_ld(tmp, 0), e, o, 0)
+        let d = fk_d(b, 0) * x.d[i / 8]
+        if i % 2 == 0 { even = fk_acc(even, d, s) } else { odd = fk_acc(odd, d, s) }
+    }
+    fk_hsum(even + odd)
+}
+
+// 64 weights of 2 bits; each lane adds four weights of both halves.
+@overflow(wrap)
+priv fn fk_q2_0(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    let sumf: f32 = 0.0
+    for i in 0..row.len() / 18 {
+        let b = row[18 * i..18 * i + 18]
+        let s = fk_zero()
+        for h in 0..2 {
+            let w: [u64; 4] = [0; 4]
+            for k in 0..4 {
+                // Two bytes: eight crumbs, one to a byte.
+                let v = b[2 + 8 * h + 2 * k].to_u64() | (b[3 + 8 * h + 2 * k].to_u64() << 32)
+                w[k] = (v | (v << 6) | (v << 12) | (v << 18)) & 0x0303030303030303
+            }
+            let (e, o) = fk_eo32(x, 2 * i + h)
+            s = s + fk_words(w[0], w[1], w[2], w[3], mut tmp, e, o, 0)
+        }
+        let d = fk_d(b, 0) * x.d[i / 4]
+        acc = fk_acc(acc, d, s)
+        sumf = sumf - d * (x.s32[2 * i] + x.s32[2 * i + 1]).to_f32()
+    }
+    fk_hsum(acc) + sumf
+}
+
+// ---------------------------------------------------------------------------
+// Grid types: 8 weights come from a table, and most have separate signs.
+// ---------------------------------------------------------------------------
+
+// Bytes of `g`, negated where the byte of `neg` is 1. No byte of `g` is 0.
+@inline(always) @overflow(wrap)
+priv fn fk_signed(g: u64, neg: u64) -> u64 { (g ^ (neg * 0xff)) + neg }
+
+// Signs of the 7-bit field `f`; the eighth is its parity.
+@inline(always) priv fn fk_neg7(f: u64) -> u64 { fk_bits(KSIGNS_IQ2XS[f & 127].to_u64()) }
+
+@overflow(wrap)
+priv fn fk_iq2xxs(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 66 {
+        let b = row[66 * bi..66 * bi + 66]
+        let (e, o) = fk_eo(x, bi)
+        let s = fk_zero()
+        for ib in 0..8 {
+            let v = fk_u64(b, 2 + 8 * ib)
+            let f = v >> 32
+            let w = fk_words(fk_signed(IQ2XXS_GRID[v & 255], fk_neg7(f)), fk_signed(IQ2XXS_GRID[(v >> 8) & 255], fk_neg7(f >> 7)),
+                fk_signed(IQ2XXS_GRID[(v >> 16) & 255], fk_neg7(f >> 14)), fk_signed(IQ2XXS_GRID[(v >> 24) & 255], fk_neg7(f >> 21)), mut tmp, e, o, ib)
+            s = s + w * std.simd.i32x8.splat(2 * (f >> 28).to_i32() + 1)
+        }
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+    }
+    0.125 * fk_hsum(acc)
+}
+
+@overflow(wrap)
+priv fn fk_iq2xs(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 74 {
+        let b = row[74 * bi..74 * bi + 74]
+        let (e, o) = fk_eo(x, bi)
+        let s = fk_zero()
+        for ib in 0..8 {
+            let v = fk_u64(b, 2 + 8 * ib)
+            let w = fk_words(fk_signed(IQ2XS_GRID[v & 511], fk_neg7(v >> 9)), fk_signed(IQ2XS_GRID[(v >> 16) & 511], fk_neg7(v >> 25)),
+                fk_signed(IQ2XS_GRID[(v >> 32) & 511], fk_neg7(v >> 41)), fk_signed(IQ2XS_GRID[(v >> 48) & 511], fk_neg7(v >> 57)), mut tmp, e, o, ib)
+            let sc = b[66 + ib].to_i32()
+            s = s + fk_scale2(w, 2 * (sc & 15) + 1, 2 * (sc >> 4) + 1)
+        }
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+    }
+    0.125 * fk_hsum(acc)
+}
+
+@overflow(wrap)
+priv fn fk_iq2s(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 82 {
+        let b = row[82 * bi..82 * bi + 82]
+        let (e, o) = fk_eo(x, bi)
+        let s = fk_zero()
+        for ib in 0..8 {
+            let (i, g, h) = (fk_u32(b, 2 + 4 * ib).to_u64(), fk_u32(b, 34 + 4 * ib).to_u64(), b[66 + ib].to_u64())
+            let w = fk_words(fk_signed(IQ2S_GRID[(i & 255) | ((h << 8) & 0x300)], fk_bits(g & 255)),
+                fk_signed(IQ2S_GRID[((i >> 8) & 255) | ((h << 6) & 0x300)], fk_bits((g >> 8) & 255)),
+                fk_signed(IQ2S_GRID[((i >> 16) & 255) | ((h << 4) & 0x300)], fk_bits((g >> 16) & 255)),
+                fk_signed(IQ2S_GRID[(i >> 24) | ((h << 2) & 0x300)], fk_bits(g >> 24)), mut tmp, e, o, ib)
+            let sc = b[74 + ib].to_i32()
+            s = s + fk_scale2(w, 2 * (sc & 15) + 1, 2 * (sc >> 4) + 1)
+        }
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+    }
+    0.125 * fk_hsum(acc)
+}
+
+// Eight weights of IQ3: two grid entries of four.
+@inline(always) priv fn fk_pair(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
+
+@overflow(wrap)
+priv fn fk_iq3xxs(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 98 {
+        let b = row[98 * bi..98 * bi + 98]
+        let (e, o) = fk_eo(x, bi)
+        let s = fk_zero()
+        for ib in 0..8 {
+            let v = fk_u64(b, 2 + 8 * ib)
+            let f = fk_u32(b, 66 + 4 * ib).to_u64()
+            let w = fk_words(fk_signed(fk_pair(IQ3XXS_GRID[v & 255], IQ3XXS_GRID[(v >> 8) & 255]), fk_neg7(f)),
+                fk_signed(fk_pair(IQ3XXS_GRID[(v >> 16) & 255], IQ3XXS_GRID[(v >> 24) & 255]), fk_neg7(f >> 7)),
+                fk_signed(fk_pair(IQ3XXS_GRID[(v >> 32) & 255], IQ3XXS_GRID[(v >> 40) & 255]), fk_neg7(f >> 14)),
+                fk_signed(fk_pair(IQ3XXS_GRID[(v >> 48) & 255], IQ3XXS_GRID[v >> 56]), fk_neg7(f >> 21)), mut tmp, e, o, ib)
+            s = s + w * std.simd.i32x8.splat(2 * (f >> 28).to_i32() + 1)
+        }
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+    }
+    0.25 * fk_hsum(acc)
+}
+
+@overflow(wrap)
+priv fn fk_iq3s(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 110 {
+        let b = row[110 * bi..110 * bi + 110]
+        let (e, o) = fk_eo(x, bi)
+        let s = fk_zero()
+        for ib in 0..8 {
+            let v = fk_u64(b, 2 + 8 * ib)
+            let (f, h) = (fk_u32(b, 74 + 4 * ib).to_u64(), b[66 + ib].to_u64())
+            let w = fk_words(fk_signed(fk_pair(IQ3S_GRID[(v & 255) | ((h << 8) & 256)], IQ3S_GRID[((v >> 8) & 255) | ((h << 7) & 256)]), fk_bits(f & 255)),
+                fk_signed(fk_pair(IQ3S_GRID[((v >> 16) & 255) | ((h << 6) & 256)], IQ3S_GRID[((v >> 24) & 255) | ((h << 5) & 256)]), fk_bits((f >> 8) & 255)),
+                fk_signed(fk_pair(IQ3S_GRID[((v >> 32) & 255) | ((h << 4) & 256)], IQ3S_GRID[((v >> 40) & 255) | ((h << 3) & 256)]), fk_bits((f >> 16) & 255)),
+                fk_signed(fk_pair(IQ3S_GRID[((v >> 48) & 255) | ((h << 2) & 256)], IQ3S_GRID[(v >> 56) | ((h << 1) & 256)]), fk_bits(f >> 24)), mut tmp, e, o, ib)
+            let sc = (b[106 + ib / 2] >> (4 * (ib % 2)).to_u8()) & 15
+            s = s + w * std.simd.i32x8.splat(2 * sc.to_i32() + 1)
+        }
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+    }
+    fk_hsum(acc)
+}
+
+// Grid values -1, 0, 1, then an eighth of the sum of codes, plus or minus.
+@overflow(wrap)
+priv fn fk_iq1s(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    let sumf: f32 = 0.0
+    for bi in 0..row.len() / 50 {
+        let b = row[50 * bi..50 * bi + 50]
+        let (e, o) = fk_eo(x, bi)
+        let s = fk_zero()
+        let t: i32 = 0
+        for ib in 0..8 {
+            let i = fk_u32(b, 2 + 4 * ib).to_u64()
+            let h = b[34 + 2 * ib].to_u64() | (b[35 + 2 * ib].to_u64() << 8)
+            let w = fk_words(IQ1S_GRID[(i & 255) | ((h << 8) & 0x700)], IQ1S_GRID[((i >> 8) & 255) | ((h << 5) & 0x700)],
+                IQ1S_GRID[((i >> 16) & 255) | ((h << 2) & 0x700)], IQ1S_GRID[(i >> 24) | ((h >> 1) & 0x700)], mut tmp, e, o, ib)
+            let k = 2 * ((h >> 12) & 7).to_i32() + 1
+            s = s + w * std.simd.i32x8.splat(k)
+            t = t + (if h & 0x8000 != 0 { -k } else { k }) * x.s32[8 * bi + ib]
+        }
+        acc = fk_acc(acc, fk_d(b, 0) * x.d[bi], s)
+        sumf = sumf + fk_d(b, 0) * x.d[bi] * 0.125 * t.to_f32()
+    }
+    fk_hsum(acc) + sumf
+}
+
+// Eight IQ1_M weights times 8: 8 * grid plus or minus 1. `h` is the nibble
+// with the grid's high bits and the sign.
+@inline(always) @overflow(wrap)
+priv fn fk_iq1m_w(i: u64, h: u64) -> u64 {
+    // One more than the grid value is 0, 1 or 2, so bytes cannot carry.
+    let g = IQ1S_GRID[(i & 255) | ((h & 7) << 8)]
+    let up = ((g & 0x7f7f7f7f7f7f7f7f) + 0x0101010101010101) ^ (g & 0x8080808080808080)
+    // 8 * grid + 8, then plus 2 or 0 minus 9, kept in signed bytes.
+    let a = (up << 3) + (if h & 8 != 0 { 0 } else { 0x0202020202020202 })
+    ((a | 0x8080808080808080) - 0x0909090909090909) ^ 0x8080808080808080
+}
+
+@overflow(wrap)
+priv fn fk_iq1m(row: [u8], x: FastX) -> f32 {
+    let tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.f32x8.splat(0.0)
+    for bi in 0..row.len() / 56 {
+        let b = row[56 * bi..56 * bi + 56]
+        let (e, o) = fk_eo(x, bi)
+        let sc = fk_u64(b, 48)
+        let s = fk_zero()
+        for ib in 0..8 {
+            let i = fk_u32(b, 4 * ib).to_u64()
+            let h = b[32 + 2 * ib].to_u64() | (b[33 + 2 * ib].to_u64() << 8)
+            let w = fk_words(fk_iq1m_w(i, h), fk_iq1m_w(i >> 8, h >> 4), fk_iq1m_w(i >> 16, h >> 8), fk_iq1m_w(i >> 24, h >> 12), mut tmp, e, o, ib)
+            let at = 16 * (ib / 2) + 6 * (ib % 2)
+            s = s + fk_scale2(w, 2 * ((sc >> at) & 7).to_i32() + 1, 2 * ((sc >> (at + 3)) & 7).to_i32() + 1)
+        }
+        let d = ((sc >> 12) & 0xf) | ((sc >> 24) & 0xf0) | ((sc >> 36) & 0xf00) | ((sc >> 48) & 0xf000)
+        acc = fk_acc(acc, std.f16.from_bits(d.to_u16()).to_f32() * x.d[bi], s)
+    }
+    0.125 * fk_hsum(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: against the plain kernels, whose block totals are the same integers.
+// ---------------------------------------------------------------------------
+
+priv fn fk_t_next(s: u64) -> u64 {
+    let a = s ^ ((s & 0x7ffffffffffff) << 13)
+    let b = a ^ (a >> 7)
+    b ^ ((b & 0x7fffffffffff) << 17)
+}
+
+// Bytes for `n` weights of `ty`, with every half-float field set to `d`.
+priv fn fk_t_row(ty: GgmlType, n: u64, seed: u64, d: [u8; 2]) -> Vec<u8> {
+    let s = seed
+    let row: Vec<u8> = Vec.new()
+    for _ in 0..ggml_row_bytes(ty, n) { s = fk_t_next(s); row.push(((s >> 24) & 255).to_u8()) }
+    let bb = ggml_row_bytes(ty, ggml_block_elems(ty))
+    let at: Vec<u64> = match ty { .Q4K | .Q5K | .Q4_1 | .Q5_1 => [0, 2], .Q6K => [208], .Q2K => [80, 82], .Q3K => [108], .IQ1M => Vec.new(), _ => [0] }
+    for i in 0..row.len() / bb { for a in at { row[bb * i + a] = d[0]; row[bb * i + a + 1] = d[1] } }
+    // IQ1_M keeps its scale in the top bits of four words: 0x3800 is 0.5.
+    if ty == .IQ1M { for i in 0..row.len() / bb {
+        // Words 0 to 3 hold bits 0..4, 4..8, 8..12 and 12..16.
+        let top: [u8; 4] = [0, 0, 0x80, 0x30]
+        for k in 0..4 { row[bb * i + 49 + 2 * k] = (row[bb * i + 49 + 2 * k] & 0xf) | top[k] }
+    } }
+    row
+}
+
+priv fn fk_t_input(n: u64, seed: u64) -> Vec<f32> {
+    let s = seed
+    let x: Vec<f32> = Vec.new()
+    for _ in 0..n { s = fk_t_next(s); x.push(((s >> 30) & 0xffff).to_f32() / 16384.0 - 2.0) }
+    x
+}
+
+priv const FK_T_TYPES: [GgmlType; 20] = [.Q8_0, .Q2K, .Q3K, .Q4K, .Q5K, .Q6K, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_0, .IQ4NL, .IQ4XS, .IQ1S, .IQ1M, .IQ2XXS, .IQ2XS, .IQ2S, .IQ3XXS, .IQ3S]
+
+test "fast input blocks are the plain ones" {
+    let x = fk_t_input(600, 77)
+    let (a, b) = (cmoe_quantize_q8k(x), fast_x(x))
+    assert a.len() == 3 && b.d.len() == 3
+    for bi in 0..3 {
+        assert a[bi].d.to_bits() == b.d[bi].to_bits()
+        for i in 0..256 {
+            let at = 128 * bi + 16 * (i / 32) + i % 32 / 2
+            assert a[bi].qs[i].to_i16() == (if i % 2 == 0 { b.e[at] } else { b.o[at] })
+        }
+        for g in 0..16 { assert a[bi].bs[g] == b.s16[16 * bi + g] }
+    }
+    // A block of zeros has scale 0.
+    let zeros: Vec<f32> = Vec.filled(256, 0.0)
+    assert fast_x(zeros).d[0] == 0.0
+}
+
+test "one block of every fast type gives the plain kernel's value" {
+    // With scales of one half everywhere, a one-block row is a short sum of
+    // exact terms times the input's scale, so both roundings agree closely.
+    for ty in FK_T_TYPES {
+        for seed in 1..40 {
+            let row = fk_t_row(ty, 256, 1000 * seed + 9, [0x00, 0x38])
+            let x = fk_t_input(256, 31 * seed + 5)
+            let want = cmoe_int_dot_scalar(ty, row, cmoe_quantize_q8k(x)) ?? std.f32.NAN
+            let got = fast_dot(ty, row, fast_x(x))
+            assert std.f32.abs(got - want) <= 4e-6 * (std.f32.abs(want) + 1000.0)
+        }
+    }
+}
+
+test "types with one total per block match the plain kernels bit for bit" {
+    for ty in [GgmlType.Q8_0, .Q2K, .Q3K, .Q4K, .Q6K] {
+        for seed in 1..10 {
+            let row = fk_t_row(ty, 1024, 77 * seed + 3, [0x9a, 0x2d])
+            let x = fk_t_input(1024, 13 * seed + 1)
+            let want = cmoe_int_dot_scalar(ty, row, cmoe_quantize_q8k(x)) ?? std.f32.NAN
+            assert fast_dot(ty, row, fast_x(x)).to_bits() == want.to_bits()
+        }
+    }
+}
+
+test "the float dot adds sixteen sums and a tail" {
+    let (a, b) = (fk_t_input(37, 3), fk_t_input(37, 4))
+    let acc: Vec<f32> = Vec.filled(16, 0.0)
+    for i in 0..32 { acc[i % 16] = acc[i % 16] + a[i] * b[i] }
+    let (s, t): (f32, f32) = (0.0, 0.0)
+    for v in acc { s = s + v }
+    for i in 32..37 { t = t + a[i] * b[i] }
+    assert fast_float_dot(a, b).to_bits() == (s + t).to_bits()
+}
+
+test "rows together give the single row's bits" {
+    for ty in FK_T_TYPES {
+        // Eleven rows: one group of eight and three left over.
+        let rows: Vec<u8> = Vec.new()
+        for r in 0..11 { rows.push_bytes(fk_t_row(ty, 512, 500 + r, [0x9a, 0x2d])) }
+        let rb = ggml_row_bytes(ty, 512)
+        let x = fast_x(fk_t_input(512, 99))
+        let got: Vec<f32> = Vec.filled(11, 0.0)
+        fast_rows(ty, rows, rb, x, mut got)
+        for r in 0..11 { assert got[r].to_bits() == fast_dot(ty, rows[r * rb..(r + 1) * rb], x).to_bits() }
+    }
+}

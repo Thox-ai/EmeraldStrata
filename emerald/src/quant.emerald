@@ -284,8 +284,20 @@ priv fn dq_q4(b: [u8], mut y: Vec<f32>, yo: u64, high: bool, offset: bool) {
 }
 
 priv fn dq_q8_0(b: [u8], mut y: Vec<f32>, yo: u64) {
-    let d = quant_h(b, 0)
-    for j in 0..32 { y[yo + j] = aff(b[2 + j].to_i8().to_i16(), d, 0.0) }
+    dq_run(b[2..34], quant_h(b, 0), 0.0, mut y[yo..yo + 32])
+}
+
+// A run of signed codes with one scale and offset, as `aff` gives them: an
+// offset of zero must leave -0.0 alone, and adding -0.0 does.
+priv fn dq_run(codes: [u8], scale: f32, offset: f32, mut out: [f32]) {
+    let off = if offset == 0.0 { -0.0 } else { offset }
+    for i in 0..out.len() { out[i] = scale * codes[i].to_i8().to_f32() + off }
+}
+
+// The low nibbles of 32 bytes, then the high ones.
+priv fn dq_nibbles(b: [u8], mut lo: [u8], mut hi: [u8]) {
+    for l in 0..32 { lo[l] = b[l] & 0xf }
+    for l in 0..32 { hi[l] = b[l] >> 4 }
 }
 
 priv fn dq_q8_1(b: [u8], mut y: Vec<f32>, yo: u64) {
@@ -607,62 +619,55 @@ priv fn dq_q3k(b: [u8], mut y: Vec<f32>, yo: u64) {
 priv fn dq_q4k(b: [u8], mut y: Vec<f32>, yo: u64) {
     let d = quant_h(b, 0)
     let minv = quant_h(b, 2)
-    let q: u64 = 16
-    let o: u64 = 0
+    let (lo, hi): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
     for j in 0..4 {
         let (s1, m1) = scale_min_k4(2 * j, b[4..16])
         let (s2, m2) = scale_min_k4(2 * j + 1, b[4..16])
-        let (d1, m1v, d2, m2v) = (d * s1.to_f32(), minv * m1.to_f32(), d * s2.to_f32(), minv * m2.to_f32())
-        for l in 0..32 { y[yo + o + l] = aff((b[q + l] & 0xf).to_i16(), d1, -m1v) }
-        for l in 0..32 { y[yo + o + 32 + l] = aff((b[q + l] >> 4).to_i16(), d2, -m2v) }
-        q = q + 32
-        o = o + 64
+        let o = yo + 64 * j
+        dq_nibbles(b[16 + 32 * j..48 + 32 * j], mut lo, mut hi)
+        dq_run(lo, d * s1.to_f32(), -(minv * m1.to_f32()), mut y[o..o + 32])
+        dq_run(hi, d * s2.to_f32(), -(minv * m2.to_f32()), mut y[o + 32..o + 64])
     }
 }
 
 priv fn dq_q5k(b: [u8], mut y: Vec<f32>, yo: u64) {
     let d = quant_h(b, 0)
     let minv = quant_h(b, 2)
-    let q: u64 = 48
-    let o: u64 = 0
-    let u1: u64 = 1
-    let u2: u64 = 2
+    let (lo, hi): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    let h = b[16..48]
     for j in 0..4 {
         let (s1, m1) = scale_min_k4(2 * j, b[4..16])
         let (s2, m2) = scale_min_k4(2 * j + 1, b[4..16])
-        let (d1, m1v, d2, m2v) = (d * s1.to_f32(), minv * m1.to_f32(), d * s2.to_f32(), minv * m2.to_f32())
-        for l in 0..32 {
-            let lo = (b[q + l] & 0xf) | (if b[16 + l].to_u64() & u1 != 0 { 16 } else { 0 })
-            y[yo + o + l] = aff(lo.to_i16(), d1, -m1v)
-        }
-        for l in 0..32 {
-            let hi = (b[q + l] >> 4) | (if b[16 + l].to_u64() & u2 != 0 { 16 } else { 0 })
-            y[yo + o + 32 + l] = aff(hi.to_i16(), d2, -m2v)
-        }
-        q = q + 32
-        o = o + 64
-        u1 = u1 << 2
-        u2 = u2 << 2
+        let o = yo + 64 * j
+        let sh = (2 * j).to_u8()
+        dq_nibbles(b[48 + 32 * j..80 + 32 * j], mut lo, mut hi)
+        for l in 0..32 { lo[l] = lo[l] | (((h[l] >> sh) & 1) << 4) }
+        for l in 0..32 { hi[l] = hi[l] | (((h[l] >> sh) & 2) << 3) }
+        dq_run(lo, d * s1.to_f32(), -(minv * m1.to_f32()), mut y[o..o + 32])
+        dq_run(hi, d * s2.to_f32(), -(minv * m2.to_f32()), mut y[o + 32..o + 64])
     }
 }
 
+// A code of 0 to 63 minus 32, as the byte of an i8.
+@inline(always) @overflow(wrap)
+priv fn dq_less32(v: u8) -> u8 { v + 224 }
+
 priv fn dq_q6k(b: [u8], mut y: Vec<f32>, yo: u64) {
     let d = quant_h(b, 208)
+    let (lo, hi): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
     for n in 0..2 {
-        let yo2 = yo + 128 * n
-        for l in 0..32 {
-            let is = l / 16
-            let ql0 = b[64 * n + l]
-            let ql1 = b[64 * n + l + 32]
-            let qh = b[128 + 32 * n + l]
-            let q1 = ((ql0 & 0xf) | ((qh & 3) << 4)).to_i16() - 32
-            let q2 = ((ql1 & 0xf) | (((qh >> 2) & 3) << 4)).to_i16() - 32
-            let q3 = ((ql0 >> 4) | (((qh >> 4) & 3) << 4)).to_i16() - 32
-            let q4 = ((ql1 >> 4) | (((qh >> 6) & 3) << 4)).to_i16() - 32
-            y[yo2 + l] = aff(q1, d * b[192 + 8 * n + is].to_i8().to_f32(), 0.0)
-            y[yo2 + l + 32] = aff(q2, d * b[192 + 8 * n + is + 2].to_i8().to_f32(), 0.0)
-            y[yo2 + l + 64] = aff(q3, d * b[192 + 8 * n + is + 4].to_i8().to_f32(), 0.0)
-            y[yo2 + l + 96] = aff(q4, d * b[192 + 8 * n + is + 6].to_i8().to_f32(), 0.0)
+        let qh = b[128 + 32 * n..160 + 32 * n]
+        for k in 0..2 {
+            dq_nibbles(b[64 * n + 32 * k..64 * n + 32 * k + 32], mut lo, mut hi)
+            // Two more bits on top; then 32 less, as a signed byte.
+            let sh = (2 * k).to_u8()
+            for l in 0..32 { lo[l] = dq_less32(lo[l] | (((qh[l] >> sh) & 3) << 4)) }
+            for l in 0..32 { hi[l] = dq_less32(hi[l] | (((qh[l] >> (sh + 4)) & 3) << 4)) }
+            for h in 0..2 {
+                let (o, g) = (yo + 128 * n + 32 * k + 16 * h, 192 + 8 * n + 2 * k + h)
+                dq_run(lo[16 * h..16 * h + 16], d * b[g].to_i8().to_f32(), 0.0, mut y[o..o + 16])
+                dq_run(hi[16 * h..16 * h + 16], d * b[g + 4].to_i8().to_f32(), 0.0, mut y[o + 64..o + 80])
+            }
         }
     }
 }
@@ -796,14 +801,16 @@ priv fn dq_iq3s(b: [u8], mut y: Vec<f32>, yo: u64) {
 priv fn dq_iq4xs(b: [u8], mut y: Vec<f32>, yo: u64) {
     let d = quant_h(b, 0)
     let sh = u16_at(b, 2).to_u64()
+    let c: [u8; 32] = [0; 32]
+    let tbl: [u8; 16] = [0; 16]
+    for i in 0..16 { tbl[i] = (KVALUES_IQ4NL[i].to_i32() & 0xff).to_u8() }
+    let v = std.simd.u8x16.from_array(tbl)
     for ib in 0..8 {
         let ls = ((b[4 + ib / 2].to_u64() >> (4 * (ib % 2))) & 0xf).to_i32() | (((sh >> (2 * ib)) & 3).to_i32() << 4)
-        let dl = d * (ls - 32).to_f32()
-        for j in 0..16 {
-            let q = b[8 + 16 * ib + j]
-            y[yo + 32 * ib + j] = aff(KVALUES_IQ4NL[(q & 0xf)].to_i16(), dl, 0.0)
-            y[yo + 32 * ib + j + 16] = aff(KVALUES_IQ4NL[(q >> 4)].to_i16(), dl, 0.0)
-        }
+        let q = std.simd.u8x16.load(b, 8 + 16 * ib)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, q & std.simd.u8x16.splat(0xf)), mut c, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, (q >> std.simd.u8x16.splat(4)) & std.simd.u8x16.splat(0xf)), mut c, 16)
+        dq_run(c, d * (ls - 32).to_f32(), 0.0, mut y[yo + 32 * ib..yo + 32 * ib + 32])
     }
 }
 

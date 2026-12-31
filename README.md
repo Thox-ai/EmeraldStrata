@@ -7,9 +7,9 @@
 
 [![License: RustingStrata 1.0](https://img.shields.io/badge/license-RustingStrata%201.0-05A451)](LICENSE.md)
 [![Last commit](https://img.shields.io/github/last-commit/Thox-ai/EmeraldStrata/main?color=05A451)](https://github.com/Thox-ai/EmeraldStrata/commits/main)
-[![Release: 0.1.1, CPU preview](https://img.shields.io/badge/release-0.1.1%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.1)
+[![Release: 0.1.2, CPU preview](https://img.shields.io/badge/release-0.1.2%20CPU%20preview-05A451)](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.2)
 [![THOX.ai](https://img.shields.io/badge/THOX.ai-05A451)](https://thox.ai)
-[![Tests: 709 passing](https://img.shields.io/badge/tests-709%20passing-05A451)](docs/VALIDATION.md)
+[![Tests: 716 passing](https://img.shields.io/badge/tests-716%20passing-05A451)](docs/VALIDATION.md)
 [![Parity: bit-identical on CPU](https://img.shields.io/badge/CPU%20parity-bit--identical-05A451)](docs/VALIDATION.md)
 [![Emerald, Blood engine 0.0.26](https://img.shields.io/badge/Emerald-Blood%20engine%200.0.26-3F3F46)](https://github.com/ttracx/emerald)
 [![Upstream: RustingStrata 1.9.1](https://img.shields.io/badge/upstream-RustingStrata%201.9.1-3F3F46)](https://github.com/RustingStudio/RustingStrata)
@@ -36,11 +36,13 @@ On Linux x86-64, or an Apple silicon Mac with `p=macos-arm64`:
 
 ```sh
 p=linux-x86_64
-curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.1/emeraldstrata-0.1.1-$p.tar.gz
-tar xzf emeraldstrata-0.1.1-$p.tar.gz && cd emeraldstrata-0.1.1-$p
+curl -LO https://github.com/Thox-ai/EmeraldStrata/releases/download/v0.1.2/emeraldstrata-0.1.2-$p.tar.gz
+tar xzf emeraldstrata-0.1.2-$p.tar.gz && cd emeraldstrata-0.1.2-$p
 curl -L -o qwen3-0.6b.gguf https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
 ./emeraldstrata generate --model qwen3-0.6b.gguf --chat --no-think --prompt "Why is the sky blue?"
 ```
+
+Add `--fast-cpu` for a much faster reply. The wording can differ a little from the default.
 
 To build it instead, you need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) (Emerald's compiler), Clang 16 or later, and Git. The [quick start guide](docs/QUICKSTART.md) covers installing them.
 
@@ -67,11 +69,11 @@ tools/gate.sh build
 |---|---|
 | Qwen3, Qwen3-MoE, Qwen3-Next, Qwen3.5 (dense and MoE), MiniCPM5-MoE, Flint | **Run on the CPU**, bit-identical to Rust |
 | Tokenizers | Every one the Rust engine reads, for `tokenize`. Six kinds were compared on real vocabularies |
-| Quantized formats | All 38 decode. The parity runs cover 18 |
+| Quantized formats | All 38 decode. The parity runs cover 22 |
 | DeepSeek, Gemma 4, GLM, Hy4, Inkling 2, Kolibri, GigaChat 4, Muse Glimmer, NemoChonk, Raon, Spark, Cascade | Their logic is ported and tested in parts. They do not run |
 | CUDA, Vulkan and HIP | Policy and tables are ported. No GPU code runs |
 | HTTP server, chat page, vision, tools | Request handling is ported and tested in parts. They do not run |
-| Speed | The accurate reference path only. On two cores, the small models above read a prompt at 16 to 22 tokens a second and write 2 to 5. The fast integer kernels are not ported |
+| Speed | With `--fast-cpu`, five small models wrote 14 to 18 tokens a second on two cores, and read a prompt at 24 to 51. The default, accurate mode wrote 3 to 5 |
 
 If you need those today, use the Rust engine. It is kept unchanged on the [`rust-oracle-v1.9.1`](https://github.com/Thox-ai/EmeraldStrata/tree/rust-oracle-v1.9.1) branch. The order of the remaining work is in the [queue](docs/QUEUE.md).
 
@@ -112,7 +114,7 @@ The method, hardware, file hashes and limits are in the [validation report](docs
 
 ## Releases
 
-[0.1.1](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.1), 30 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
+[0.1.2](https://github.com/Thox-ai/EmeraldStrata/releases/tag/v0.1.2), 30 December 2026: a CPU-only preview, for Linux x86-64 and Apple silicon. It is also on [Hugging Face](https://huggingface.co/Thox-ai/EmeraldStrata). Every release is on the [releases page](https://github.com/Thox-ai/EmeraldStrata/releases). The `v1.x` tags in this fork are RustingStrata's own; its releases are [upstream](https://github.com/RustingStudio/RustingStrata/releases).
 
 ## Agent handoff
 

@@ -103,7 +103,7 @@ priv fn tiny_strs(xs: [str]) -> Vec<u8> {
 // The message of a failed load, or "" when it loads.
 priv fn load_error(move bytes: Vec<u8>) -> str {
     try {
-        let _ = rt_load(gguf_parse(move bytes)?)?
+        let _ = rt_load(gguf_parse(move bytes)?, false)?
         ""
     } catch {
         RuntimeError.Msg { msg } => msg,
@@ -120,7 +120,7 @@ test "runtime logits have the oracle's bits, dense and routed layers" {
         0x3e3b1d76, 0x3e287010, 0xbf48944a, 0xc00f4493, 0xbf9d4b73, 0x3f5a9569,
     ]
     provide { std.tasks.PoolTasks } {
-        let m = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+        let m = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?, false)?
         assert rt_vocab(m) == 12
         let st = rt_state_new(m.cfg, .F32)
         let a = rt_prefill(m, mut st, [1, 5, 2])
@@ -135,7 +135,7 @@ test "runtime logits have the oracle's bits, dense and routed layers" {
 
 test "prefill equals stepping, and a fresh state starts over" {
     provide { std.tasks.PoolTasks } {
-        let m = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?)?
+        let m = rt_load(gguf_parse(tiny_gguf("qwen3moe", ""))?, false)?
         let s1 = rt_state_new(m.cfg, .F16)
         let s2 = rt_state_new(m.cfg, .F16)
         let all = rt_prefill(m, mut s1, [3, 1, 4, 1])
@@ -320,4 +320,17 @@ test "info names the file's facts and whether it runs" {
     assert rate(250, 1000000000) == "250.00"
     assert rate(1, 3000000000) == "0.33"
     assert rate(1, 20000000000) == "0.05"
+}
+
+test "eight rows side by side give each row's own sum" {
+    for n in [7u64, 16, 29] {
+        let d: Vec<Vec<f32>> = [[((r * 31 + i * 17) % 89).to_f32() / 7.0 - 6.0 for i in 0..n] for r in 0..8]
+        let x: Vec<f32> = [((i * 53) % 71).to_f32() / 9.0 - 4.0 for i in 0..n]
+        let got = std.simd.f32x8.to_array(rt_dot8(d, x))
+        for r in 0..8 {
+            let s: f32 = 0.0
+            for i in 0..n { s = s + d[r][i] * x[i] }
+            assert got[r].to_bits() == s.to_bits()
+        }
+    }
 }

@@ -9,10 +9,13 @@
 // Port and runtime design: Copyright (c) 2026 THOX.ai LLC, distributed under
 // the same RustingStrata License 1.0 (see NOTICE.md).
 //
-// This is the oracle's reference path (`--gpu` and `--fast-cpu` both off):
-// every matrix row is decoded to f32 and multiplied in index order, so the
-// logits can be compared bit for bit with the Rust engine. The harness is
-// tools/parity.py; results are in docs/VALIDATION.md.
+// Two ways to multiply, each with the bits of the Rust engine's own path:
+// - By default every matrix row is decoded to f32 and multiplied in index
+//   order (the oracle without `--gpu` and `--fast-cpu`).
+// - With `--fast-cpu` the inputs are quantized to 8 bits and the packed rows
+//   are multiplied as integers (cpu_fast.emerald). The logits differ a little
+//   from the default's, as they do in the oracle.
+// The harness is tools/parity.py; results are in docs/VALIDATION.md.
 //
 // Runs: qwen3, qwen3moe, minicpm5_moe, flint, qwen35, qwen35moe and
 // qwen3next, with F32 or F16 KV cache, sliding windows, attention sinks,
@@ -21,8 +24,8 @@
 // Refused at load with a reason, never run wrongly: hyper-connections
 // (qwen4exp, sensenova_loop), per-layer n-gram embeddings, QSA, Hadamard
 // rotation, Mellum's reductions, per-expert NVFP4 scales, split GGUF files.
-// Not in this file: LoRA, control vectors, MTP and draft models, the integer
-// kernels behind --fast-cpu, and every GPU backend.
+// Not in this file: LoRA, control vectors, MTP and draft models, and every
+// GPU backend.
 //
 // A prompt goes through each layer RT_BATCH tokens at a time, and generation
 // is a batch of one. In a batch, element i of token t is at [i * nt + t], so a
@@ -44,8 +47,13 @@ const RT_ROWS: u64 = 16
 // Prompt tokens that go through a layer together.
 const RT_BATCH: u64 = 32
 
+// Positions from which one token's attention heads run in parallel; below
+// that, handing them out costs more than it saves.
+const RT_PAR_HEADS: u64 = 64
+
 // One matrix: `at` is its byte offset in the model file, unless the loader
 // built it, when `own` holds its bytes. `rows == 0` marks an absent one.
+// `fast` selects the products of --fast-cpu.
 pub struct RtMat {
     pub ty: GgmlType,
     pub cols: u64,
@@ -53,6 +61,7 @@ pub struct RtMat {
     pub scale: f32,
     pub at: u64,
     pub own: Vec<u8>,
+    pub fast: bool,
 }
 
 pub struct RtLayer {
@@ -101,8 +110,9 @@ pub struct RtModel {
     pub rope: Option<RopeFreq>,
 }
 
-// One layer's cache: K/V rows for attention; the conv window and one state
-// matrix per value head for DeltaNet.
+// One layer's cache: K/V rows for attention, K in groups of eight rows
+// (kvbuf_group_write); the conv window and one state matrix per value head
+// for DeltaNet.
 pub struct RtCache {
     pub k: KvBuf,
     pub v: KvBuf,
@@ -121,7 +131,7 @@ pub struct RtState {
 // ---------------------------------------------------------------------------
 
 priv fn rt_none() -> RtMat {
-    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, at: 0, own: Vec.new() }
+    RtMat { ty: .F32, cols: 0, rows: 0, scale: 1.0, at: 0, own: Vec.new(), fast: false }
 }
 
 pub fn rt_present(t: RtMat) -> bool { t.rows > 0 }
@@ -204,14 +214,14 @@ priv fn quant_f32_at(b: [u8], o: u64) -> f32 {
 // The tensor `name`, or absent.
 priv fn rt_opt(w: Weights, name: str) -> RtMat fails { RuntimeError } {
     if w.built.lookup(name) is .Some(t) {
-        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, at: 0, own: t.data }
+        return RtMat { ty: t.ty, cols: t.cols, rows: t.rows, scale: t.scale, at: 0, own: t.data, fast: false }
     }
     let t = rt_find(w, name) ?? return rt_none()
     let ty = try { ggml_from_u32(t.ty.to_u64())? } catch { QuantError.Msg { msg } => fail RuntimeError.Msg { msg: "tensor ${t.name}: ${msg}" } }
     if t.dims.len() == 0 || t.dims[0] == 0 { fail .Msg { msg: "tensor ${t.name}: empty shape" } }
     let rows: u64 = 1
     for d in t.dims[1..t.dims.len()] { rows = rows * d }
-    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, at: w.g.data_offset + t.offset, own: Vec.new() }
+    RtMat { ty: ty, cols: t.dims[0], rows: rows, scale: rt_scale(w.g, t.name)?, at: w.g.data_offset + t.offset, own: Vec.new(), fast: false }
 }
 
 priv fn rt_need(w: Weights, name: str) -> RtMat fails { RuntimeError } {
@@ -312,8 +322,43 @@ priv fn rt_load_layer(w: Weights, c: ModelConfig, il: u64) -> RtLayer fails { Ru
     l
 }
 
-// Model::load for the architectures listed in the header.
-pub fn rt_load(move g: Gguf) -> RtModel fails { RuntimeError } {
+// Types that the oracle multiplies as integers with --fast-cpu and that have
+// no such kernel here. Running them another way would change the output.
+priv fn rt_fast_missing(ty: GgmlType) -> bool {
+    match ty {
+        .TQ1_0 | .TQ2_0 | .PTQ1_0 | .PTQ1R | .Q1_0 | .PQ2_0 | .Q8_1 | .Q8K | .MXFP4 | .NVFP4 | .TQ2T | .TQK6 | .TQK7 => true,
+        _ => false,
+    }
+}
+
+priv fn rt_set_fast(mut t: RtMat) fails { RuntimeError } {
+    if rt_fast_missing(t.ty) { fail .Msg { msg: "--fast-cpu has no ${ggml_name(t.ty)} kernel yet; run this model without it" } }
+    t.fast = true
+}
+
+priv fn rt_layer_fast(mut l: RtLayer) fails { RuntimeError } {
+    rt_set_fast(mut l.q)?
+    rt_set_fast(mut l.k)?
+    rt_set_fast(mut l.v)?
+    rt_set_fast(mut l.out)?
+    rt_set_fast(mut l.gate)?
+    rt_set_fast(mut l.qkv)?
+    rt_set_fast(mut l.beta)?
+    rt_set_fast(mut l.alpha)?
+    rt_set_fast(mut l.ssm_out)?
+    rt_set_fast(mut l.ff_gate)?
+    rt_set_fast(mut l.ff_up)?
+    rt_set_fast(mut l.ff_down)?
+    rt_set_fast(mut l.router)?
+    rt_set_fast(mut l.sh_gate)?
+    rt_set_fast(mut l.sh_up)?
+    rt_set_fast(mut l.sh_down)?
+    rt_set_fast(mut l.sh_router)?
+}
+
+// Model::load for the architectures listed in the header; `fast` is the
+// oracle's --fast-cpu.
+pub fn rt_load(move g: Gguf, fast: bool) -> RtModel fails { RuntimeError } {
     if rt_foreign_arch(g) is .Some(why) { fail .Msg { msg: why } }
     let c = try { model_config_from_gguf(g)? } catch {
         ConfigError.Unsupported { msg } | ConfigError.Missing { msg } => fail RuntimeError.Msg { msg: msg },
@@ -325,12 +370,17 @@ pub fn rt_load(move g: Gguf) -> RtModel fails { RuntimeError } {
         w
     } catch { e => fail RuntimeError.Msg { msg: rt_weights_msg(e) } }
     let layers: Vec<RtLayer> = Vec.new()
-    for il in 0..c.n_layer { layers.push(rt_load_layer(w, c, il)?) }
+    for il in 0..c.n_layer {
+        let l = rt_load_layer(w, c, il)?
+        if fast { rt_layer_fast(mut l)? }
+        layers.push(move l)
+    }
     let embd = rt_need(w, "token_embd.weight")?
     if embd.cols != c.n_embd { fail .Msg { msg: "token_embd.weight has ${embd.cols} columns, expected ${c.n_embd}" } }
     let own_head = rt_opt(w, "output.weight")?
     let head = if rt_present(own_head) { own_head } else { rt_need(w, "token_embd.weight")? }
     if head.cols != c.n_embd { fail .Msg { msg: "the output head has ${head.cols} columns, expected ${c.n_embd}" } }
+    if fast { rt_set_fast(mut head)? }
     let out_norm = rt_vec(w, "output_norm.weight", c.n_embd)?
     let rope: Option<RopeFreq> = if c.mrope_sections.is_none() && c.n_rot > 0 { .Some(rope_freq_neox(c.n_rot, c.rope_base)) } else { .None }
     RtModel { cfg: c, w: w, layers: layers, embd: embd, head: head, out_norm: out_norm, rope: rope }
@@ -360,9 +410,12 @@ pub fn rt_state_new(c: ModelConfig, precision: CpuKvPrecision) -> RtState {
 // ---------------------------------------------------------------------------
 
 // The bytes of row `r`: a view into the file, or into the built copy.
-priv fn rt_row_bytes(w: Weights, t: RtMat, r: u64) -> [u8] {
+priv fn rt_row_bytes(w: Weights, t: RtMat, r: u64) -> [u8] { rt_rows_bytes(w, t, r, 1) }
+
+// The bytes of rows [r, r + n).
+priv fn rt_rows_bytes(w: Weights, t: RtMat, r: u64, n: u64) -> [u8] {
     let rb = ggml_row_bytes(t.ty, t.cols)
-    if t.own.len() > 0 { t.own.view_of()[r * rb..r * rb + rb] } else { w.g.data.view_of()[t.at + r * rb..t.at + r * rb + rb] }
+    if t.own.len() > 0 { t.own.view_of()[r * rb..(r + n) * rb] } else { w.g.data.view_of()[t.at + r * rb..t.at + (r + n) * rb] }
 }
 
 pub fn rt_row(w: Weights, t: RtMat, r: u64) -> Vec<f32> {
@@ -371,35 +424,88 @@ pub fn rt_row(w: Weights, t: RtMat, r: u64) -> Vec<f32> {
     y
 }
 
-// Row `r` dot `x`, summed in index order. F32 and Q8_0 are multiplied as they
-// are read, with the same operations in the same order as decoding first.
-priv fn rt_row_dot(w: Weights, t: RtMat, r: u64, x: [f32]) -> f32 {
-    let acc: f32 = 0.0
-    if t.scale == 1.0 && t.ty == .Q8_0 {
-        let b = rt_row_bytes(w, t, r)
-        for blk in 0..(t.cols / 32) {
-            let q = b[34 * blk..34 * blk + 34]
-            let xs = x[32 * blk..32 * blk + 32]
-            let d = quant_h(q, 0)
-            for j in 0..32 { acc = acc + q[2 + j].to_i8().to_f32() * d * xs[j] }
-        }
-        return acc
+// Rows [r, r + ys.len()) dot `x`, summed in index order. Eight rows are added
+// side by side: lane j is row r + j's own sum.
+priv fn rt_rows_dot(w: Weights, t: RtMat, r: u64, x: [f32], mut ys: [f32]) {
+    let at: u64 = 0
+    while at + 8 <= ys.len() {
+        let d: Vec<Vec<f32>> = [rt_row(w, t, r + at + j) for j in 0..8]
+        std.simd.f32x8.store_slice(rt_dot8(d, x), mut ys, at)
+        at = at + 8
     }
-    if t.scale == 1.0 && t.ty == .F32 {
-        let b = rt_row_bytes(w, t, r)
-        for i in 0..t.cols { acc = acc + quant_f32_at(b, 4 * i) * x[i] }
-        return acc
+    while at < ys.len() {
+        let y = rt_row(w, t, r + at)
+        let acc: f32 = 0.0
+        for i in 0..t.cols { acc = acc + y[i] * x[i] }
+        ys[at] = acc
+        at = at + 1
     }
-    let y = rt_row(w, t, r)
-    for i in 0..t.cols { acc = acc + y[i] * x[i] }
+}
+
+// Eight decoded rows dot `x`: 8 x 8 values at a time are turned so that each
+// vector holds one column, and the columns are added in order.
+priv fn rt_dot8(d: Vec<Vec<f32>>, x: [f32]) -> simd<f32, 8> {
+    let n = x.len()
+    let r: [[f32]; 8] = [d[0][0..n], d[1][0..n], d[2][0..n], d[3][0..n], d[4][0..n], d[5][0..n], d[6][0..n], d[7][0..n]]
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let c = x[i..i + 8]
+        let (a0, a1) = rt_zip(std.simd.f32x8.load_slice(r[0], i), std.simd.f32x8.load_slice(r[1], i))
+        let (b0, b1) = rt_zip(std.simd.f32x8.load_slice(r[2], i), std.simd.f32x8.load_slice(r[3], i))
+        let (e0, e1) = rt_zip(std.simd.f32x8.load_slice(r[4], i), std.simd.f32x8.load_slice(r[5], i))
+        let (f0, f1) = rt_zip(std.simd.f32x8.load_slice(r[6], i), std.simd.f32x8.load_slice(r[7], i))
+        let (p0, p1) = rt_zip2(a0, b0)
+        let (p2, p3) = rt_zip2(a1, b1)
+        let (q0, q1) = rt_zip2(e0, f0)
+        let (q2, q3) = rt_zip2(e1, f1)
+        let (c0, c4) = rt_halves(p0, q0)
+        let (c1, c5) = rt_halves(p1, q1)
+        let (c2, c6) = rt_halves(p2, q2)
+        let (c3, c7) = rt_halves(p3, q3)
+        acc = acc + c0 * std.simd.f32x8.splat(c[0])
+        acc = acc + c1 * std.simd.f32x8.splat(c[1])
+        acc = acc + c2 * std.simd.f32x8.splat(c[2])
+        acc = acc + c3 * std.simd.f32x8.splat(c[3])
+        acc = acc + c4 * std.simd.f32x8.splat(c[4])
+        acc = acc + c5 * std.simd.f32x8.splat(c[5])
+        acc = acc + c6 * std.simd.f32x8.splat(c[6])
+        acc = acc + c7 * std.simd.f32x8.splat(c[7])
+        i = i + 8
+    }
+    while i < n {
+        acc = acc + std.simd.f32x8.from_array([r[0][i], r[1][i], r[2][i], r[3][i], r[4][i], r[5][i], r[6][i], r[7][i]]) * std.simd.f32x8.splat(x[i])
+        i = i + 1
+    }
     acc
+}
+
+// The steps of the turn: single values interleaved within each half, then
+// pairs, then the halves themselves.
+@inline(always)
+priv fn rt_zip(a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (p, q) = (std.simd.f32x8.to_array(a), std.simd.f32x8.to_array(b))
+    (std.simd.f32x8.from_array([p[0], q[0], p[1], q[1], p[4], q[4], p[5], q[5]]), std.simd.f32x8.from_array([p[2], q[2], p[3], q[3], p[6], q[6], p[7], q[7]]))
+}
+
+@inline(always)
+priv fn rt_zip2(a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (p, q) = (std.simd.f32x8.to_array(a), std.simd.f32x8.to_array(b))
+    (std.simd.f32x8.from_array([p[0], p[1], q[0], q[1], p[4], p[5], q[4], q[5]]), std.simd.f32x8.from_array([p[2], p[3], q[2], q[3], p[6], p[7], q[6], q[7]]))
+}
+
+@inline(always)
+priv fn rt_halves(a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (p, q) = (std.simd.f32x8.to_array(a), std.simd.f32x8.to_array(b))
+    (std.simd.f32x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]]), std.simd.f32x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]]))
 }
 
 // y = T x over rows [from, from + n), in parallel by groups of RT_ROWS.
 priv fn rt_mv_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t.fast { return rt_fast_rows(w, t, from, n, x, 1) }
     let y: Vec<f32> = Vec.filled(n, 0.0)
     std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS, |ci: u64, mut ys: [f32]| -> () {
-        for j in 0..ys.len() { ys[j] = rt_row_dot(w, t, from + ci * RT_ROWS + j, x) }
+        rt_rows_dot(w, t, from + ci * RT_ROWS, x, mut ys)
     })
     y
 }
@@ -410,11 +516,41 @@ pub fn rt_mv(w: Weights, t: RtMat, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks
 
 // rt_mv_rows for a batch of `nt` tokens.
 priv fn rt_mm_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if t.fast { return rt_fast_rows(w, t, from, n, x, nt) }
     if nt == 1 { return rt_mv_rows(w, t, from, n, x) }
     let y: Vec<f32> = Vec.filled(n * nt, 0.0)
     std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS * nt, |ci: u64, mut ys: [f32]| -> () {
         for j in 0..(ys.len() / nt) {
             rt_sums(mut ys[j * nt..j * nt + nt], rt_row(w, t, from + ci * RT_ROWS + j), x)
+        }
+    })
+    y
+}
+
+// The same products for --fast-cpu. A type without integer kernels, or rows
+// that do not fill whole blocks, use the oracle's float dot.
+priv fn rt_fast_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let whole = fast_has(t.ty) && t.cols % 256 == 0
+    let xs: Vec<Vec<f32>> = [rt_token(x, nt, k) for k in 0..nt]
+    let qs: Vec<FastX> = Vec.new()
+    if whole { for k in 0..nt { qs.push(fast_x(xs[k])) } }
+    let y: Vec<f32> = Vec.filled(n * nt, 0.0)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS * nt, |ci: u64, mut ys: [f32]| -> () {
+        let nr = ys.len() / nt
+        if whole {
+            // All rows of the group for one token, then for the next: the
+            // group stays in cache.
+            let b = rt_rows_bytes(w, t, from + ci * RT_ROWS, nr)
+            let v: Vec<f32> = Vec.filled(nr, 0.0)
+            for k in 0..nt {
+                fast_rows(t.ty, b, b.len() / nr, qs[k], mut v)
+                for j in 0..nr { ys[j * nt + k] = v[j] * t.scale }
+            }
+            return
+        }
+        for j in 0..nr {
+            let row = rt_row(w, t, from + ci * RT_ROWS + j)
+            for k in 0..nt { ys[j * nt + k] = fast_float_dot(row, xs[k]) }
         }
     })
     y
@@ -509,14 +645,22 @@ priv fn rt_write_kv(m: RtModel, il: u64, kraw: [f32], v: [f32], mut cache: RtCac
         for x in kh { k.push(x) }
     }
     let window = cache.window
-    kvbuf_write_row(mut cache.k, pos, k, window)
+    kvbuf_group_write(mut cache.k, ring_slot(pos, window), k)
     kvbuf_write_row(mut cache.v, pos, v, window)
 }
 
 // Every token of a batch, in parallel: each sees only positions up to its own.
+// A single token with enough positions to look at takes its heads in parallel.
 priv fn rt_attend_all(m: RtModel, il: u64, qg: [f32], nt: u64, cache: RtCache, pos: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let width = m.cfg.n_head * m.cfg.head_dim
+    let (hd, width) = (m.cfg.head_dim, m.cfg.n_head * m.cfg.head_dim)
     let out: Vec<f32> = Vec.filled(nt * width, 0.0)
+    if nt == 1 && pos >= RT_PAR_HEADS {
+        std.tasks.par_for_chunks_mut(mut out.view_of_mut(), hd, |i: u64, mut os: [f32]| -> () {
+            let o = rt_attend_head(m, il, qg, cache, pos, i)
+            for j in 0..hd { os[j] = o[j] }
+        })
+        return out
+    }
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), width, |t: u64, mut os: [f32]| -> () {
         let o = rt_attend(m, il, rt_token(qg, nt, t), cache, pos + t)
         for i in 0..width { os[i] = o[i] }
@@ -526,35 +670,37 @@ priv fn rt_attend_all(m: RtModel, il: u64, qg: [f32], nt: u64, cache: RtCache, p
 
 // The heads' outputs for the token at `pos`, whose key and value are written.
 priv fn rt_attend(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.cfg.n_head * m.cfg.head_dim)
+    for i in 0..m.cfg.n_head { for x in rt_attend_head(m, il, qg, cache, pos, i) { out.push(x) } }
+    out
+}
+
+// Head `i` of rt_attend.
+priv fn rt_attend_head(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64, i: u64) -> Vec<f32> {
     let c = m.cfg
     let l = m.layers[il]
-    let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv)
+    let (hd, nkv) = (c.head_dim, c.n_head_kv)
     let qs = if c.q_gate { 2 * hd } else { hd }
-    let cs = rope_cs_slice(m.rope, pos) ?? Vec.new()
     let window = cache.window
     // The visible cells: all rows so far, or a sliding layer's last n_swa.
     let first = if window > 0 && pos + 1 > c.n_swa { pos + 1 - c.n_swa } else { 0 }
     let n = pos + 1 - first
     let scale = 1.0 / std.f32.sqrt(hd.to_f32())
-    let out: Vec<f32> = Vec.with_capacity(nh * hd)
-    for i in 0..nh {
-        let raw = qg[i * qs..i * qs + hd]
-        let q = if l.q_norm.len() > 0 { rt_norm(raw, l.q_norm, c.eps) } else { [x for x in raw] }
-        if rt_uses_rope(c, il) { rt_rope(m, mut q, pos, cs) }
-        let grp = i / (nh / nkv)
-        let sc: Vec<f32> = Vec.filled(n, 0.0)
-        for t in 0..n {
-            sc[t] = kvbuf_dot_slice(cache.k, (ring_slot(first + t, window) * nkv + grp) * hd, q) * scale
-        }
-        softmax_sink(mut sc, if i < l.sinks.len() { .Some(l.sinks[i]) } else { .None })
-        let oh: Vec<f32> = Vec.filled(hd, 0.0)
-        for t in 0..n {
-            kvbuf_axpy_slice(cache.v, (ring_slot(first + t, window) * nkv + grp) * hd, sc[t], mut oh)
-        }
-        if c.q_gate { for j in 0..hd { oh[j] = oh[j] * sigmoid(qg[i * qs + hd + j]) } }
-        for x in oh { out.push(x) }
+    let raw = qg[i * qs..i * qs + hd]
+    let q = if l.q_norm.len() > 0 { rt_norm(raw, l.q_norm, c.eps) } else { [x for x in raw] }
+    if rt_uses_rope(c, il) { rt_rope(m, mut q, pos, rope_cs_slice(m.rope, pos) ?? Vec.new()) }
+    let grp = i / (c.n_head / nkv)
+    // By slot: a sliding layer has only as many slots as it shows cells.
+    let dots = kvbuf_group_dots(cache.k, nkv * hd, grp * hd, q, if window > 0 { std.num.min(pos + 1, window) } else { n })
+    let sc: Vec<f32> = Vec.filled(n, 0.0)
+    for t in 0..n { sc[t] = dots[ring_slot(first + t, window)] * scale }
+    softmax_sink(mut sc, if i < l.sinks.len() { .Some(l.sinks[i]) } else { .None })
+    let oh: Vec<f32> = Vec.filled(hd, 0.0)
+    for t in 0..n {
+        kvbuf_axpy_slice(cache.v, (ring_slot(first + t, window) * nkv + grp) * hd, sc[t], mut oh)
     }
-    out
+    if c.q_gate { for j in 0..hd { oh[j] = oh[j] * sigmoid(qg[i * qs + hd + j]) } }
+    oh
 }
 
 // deltanet + deltanet_mix. The recurrence takes the tokens in order.
@@ -610,22 +756,32 @@ priv fn rt_delta_token(m: RtModel, il: u64, qkv: [f32], z: [f32], beta: [f32], a
     out
 }
 
-// One value head's recurrence, for any state size (delta_update in
-// model_delta.emerald is the 128 x 128 form of the oracle's AVX2 kernel).
+// One value head's recurrence, for any state size. The oracle keeps a row of
+// `dk` numbers per value; here `s` holds column i of all rows at [i * dv], so
+// the rows' sums run side by side, each still in the order of i.
 priv fn rt_delta_head(mut s: Vec<f32>, v: [f32], k: [f32], q: [f32], decay: f32, beta: f32, scale: f32) -> Vec<f32> {
-    let dk = k.len()
-    let o: Vec<f32> = Vec.filled(v.len(), 0.0)
-    for i in 0..s.len() { s[i] = s[i] * decay }
-    for j in 0..v.len() {
-        let sk: f32 = 0.0
-        for i in 0..dk { sk = sk + s[j * dk + i] * k[i] }
-        let d = beta * (v[j] - sk)
-        for i in 0..dk { s[j * dk + i] = s[j * dk + i] + d * k[i] }
-        let y: f32 = 0.0
-        for i in 0..dk { y = y + s[j * dk + i] * q[i] }
-        o[j] = y * scale
-    }
+    let dv = v.len()
+    let d: Vec<f32> = Vec.filled(dv, 0.0)
+    for i in 0..k.len() { rt_delta_read(mut s[i * dv..i * dv + dv], decay, k[i], mut d) }
+    for j in 0..dv { d[j] = beta * (v[j] - d[j]) }
+    let o: Vec<f32> = Vec.filled(dv, 0.0)
+    for i in 0..k.len() { rt_delta_write(mut s[i * dv..i * dv + dv], d, k[i], q[i], mut o) }
+    for j in 0..dv { o[j] = o[j] * scale }
     o
+}
+
+priv fn rt_delta_read(mut c: [f32], decay: f32, k: f32, mut sum: [f32]) {
+    for j in 0..c.len() {
+        c[j] = c[j] * decay
+        sum[j] = sum[j] + c[j] * k
+    }
+}
+
+priv fn rt_delta_write(mut c: [f32], d: [f32], k: f32, q: f32, mut sum: [f32]) {
+    for j in 0..c.len() {
+        c[j] = c[j] + d[j] * k
+        sum[j] = sum[j] + c[j] * q
+    }
 }
 
 // SwiGLU over rows [from, from + nff) of gate and up and [dfrom, ..) of down.

@@ -11,22 +11,23 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.1"
+pub const CLI_VERSION: str = "0.1.2"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.1: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.2: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:
   emeraldstrata info MODEL.gguf
   emeraldstrata tokenize --model MODEL.gguf --input TEXT|- [--parse-special]
   emeraldstrata generate --model MODEL.gguf --prompt TEXT|- [options]
-  emeraldstrata score    --model MODEL.gguf --input FILE.json|- [--full-logits OUT] [--kv f32|f16]
+  emeraldstrata score    --model MODEL.gguf --input FILE.json|- [--full-logits OUT] [--kv f32|f16] [--fast-cpu]
   emeraldstrata version
 
 generate options:
   -n N            tokens to generate, at most (default 128)
   --chat          wrap the prompt as one user turn in the model's chat template
   --no-think      with --chat, ask the template for a reply without reasoning
+  --fast-cpu      faster integer arithmetic; the text can differ a little
   --kv f32|f16    precision of the KV cache (default f32)
   --temp T --top-k K --top-p P --min-p P --seed N
                   sampling; without --temp the file's own settings, else greedy
@@ -143,8 +144,8 @@ priv fn cli_encode(t: BpeTokenizer, text: str, special: bool) -> Vec<u64> fails 
     try { bpe_encode_special(t, text, special)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
 }
 
-priv fn cli_load(move g: Gguf) -> RtModel fails { CliFault } {
-    try { rt_load(move g)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
+priv fn cli_load(move g: Gguf, fast: bool) -> RtModel fails { CliFault } {
+    try { rt_load(move g, fast)? } catch { RuntimeError.Msg { msg } => fail CliFault.Failed { msg: msg } }
 }
 
 priv fn u64_list(xs: [u64]) -> str {
@@ -211,7 +212,7 @@ priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Cl
 // The oracle's score: feed the prompt, then the continuation, and record the
 // logits that predict each continuation token.
 priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
-    let a = cli_split(args, ["--model", "--input", "--full-logits", "--kv"], [])?
+    let a = cli_split(args, ["--model", "--input", "--full-logits", "--kv"], ["--fast-cpu"])?
     cli_no_operands(a)?
     let path = cli_need(a, "--model")?
     let src = cli_need(a, "--input")?
@@ -222,7 +223,7 @@ priv fn cmd_score(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Task
     let input = try { score_parse_input(text)? } catch { ScoreError.Msg { msg } => fail CliFault.Failed { msg: msg } }
     let full = a.options.lookup("--full-logits")
     if full is .Some(p) && std.sys.Fs.exists(p)? { fail .Failed { msg: "--full-logits ${p} already exists" } }
-    let m = cli_load(cli_open(path)?)?
+    let m = cli_load(cli_open(path)?, a.switches.contains("--fast-cpu"))?
     let prompt: Vec<u64> = [id.to_u64() for id in input.prompt]
     let cont: Vec<u64> = [id.to_u64() for id in input.continuation]
     for id in prompt { cli_check_id(m, id)? }
@@ -279,7 +280,7 @@ pub fn utf8_whole(b: [u8]) -> u64 {
 }
 
 priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
-    let a = cli_split(args, ["--model", "--prompt", "-n", "--kv", "--temp", "--top-k", "--top-p", "--min-p", "--seed"], ["--chat", "--no-think"])?
+    let a = cli_split(args, ["--model", "--prompt", "-n", "--kv", "--temp", "--top-k", "--top-p", "--min-p", "--seed"], ["--chat", "--no-think", "--fast-cpu"])?
     cli_no_operands(a)?
     let path = cli_need(a, "--model")?
     let kv = cli_kv(a)?
@@ -292,7 +293,7 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"))? } else { text }
     let ids = cli_encode(t, prompt, false)?
     if ids.len() == 0 { fail .Failed { msg: "empty prompt" } }
-    let m = cli_load(move g)?
+    let m = cli_load(move g, a.switches.contains("--fast-cpu"))?
     let st = rt_state_new(m.cfg, kv)
     let t0 = std.perf.now_ns()
     let logits = rt_prefill(m, mut st, ids)

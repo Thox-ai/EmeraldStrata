@@ -4,17 +4,18 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 
 | Check | Result |
 |---|---|
-| Tests in the language, Linux x86-64 | 709 of 709 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 709 of 709 pass |
+| Tests in the language, Linux x86-64 | 716 of 716 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | @MAC@ of 716 pass |
 | Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
-| Logits against the Rust engine | 10,288,896 compared, all bits equal |
+| Logits against the Rust engine, default mode | 10,334,976 compared, all bits equal |
+| Logits against the Rust engine, both with `--fast-cpu` | 10,334,976 compared, all bits equal |
 | Generated text against the Rust engine | Equal on 2 prompts of 40 tokens each, on two models |
 | Apple silicon against Linux | The `score` output file has the same SHA-256 on both (Qwen3-0.6B Q8_0, 303,872 logits), and a 40-token text is equal |
 
 ## Logits and tokens
 
-`tools/parity.py` gives both engines the same file and token ids, and compares every bit of every logit, once with a 32-bit KV cache and once with a 16-bit one. Rust ran its default CPU path. Each real model saw a prompt of about 80 tokens and six scored positions; each synthetic one saw 75 and 12. For 0.1.0 the prompts were 12 to 18 tokens.
+`tools/parity.py` gives both engines the same file and token ids, and compares every bit of every logit, once with a 32-bit KV cache and once with a 16-bit one. Rust ran its default CPU path. The whole table was then repeated with `--fast-cpu` given to both engines, and no bit differed there either. Each real model saw a prompt of about 80 tokens and six scored positions; each synthetic one saw 75 and 12. For 0.1.0 the prompts were 12 to 18 tokens.
 
 | Model | Formats in the file | Tokens | Logits compared | Bits that differ |
 |---|---|---|---|---|
@@ -30,12 +31,17 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 | Synthetic `qwen35`, M-RoPE | F32, F16 | | 2,304 | 0 |
 | Synthetic `qwen35moe`, shared expert | F32, Q8_0 | | 2,304 | 0 |
 | Synthetic `qwen3next` | F32, Q4_1 | | 2,304 | 0 |
+| 20 synthetic `qwen3`, one per packed type | Q8_0, Q2_K to Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, IQ1 to IQ4 | | 46,080 | 0 |
 
 The synthetic models are small and random. They show that the arithmetic agrees, including expert routing, and say nothing about the quality of a real model of that kind.
 
 The 16 texts cover accents, eight scripts, emoji, code, runs of spaces and line breaks, digits, contractions and chat markers.
 
 Two longer runs with six scored positions each, for 0.1.1: Qwen3-0.6B Q4_K_M after 1,500 tokens (911,616 logits) and Qwen3.5-0.8B Q4_K_M after 400 (1,489,920). No bit differed. They are not in the totals above.
+
+For 0.1.2 the same was done with `--fast-cpu`: Qwen3-0.6B Q4_K_M after 1,500 tokens and Qwen3.5-0.8B Q4_K_M after 700. No bit differed.
+
+The seven small architecture models have rows too short for the integer kernels, so with `--fast-cpu` they test the plain products. The 20 packed models exist to test the kernels.
 
 ### Tokenizers
 
@@ -51,6 +57,10 @@ Two longer runs with six scored positions each, for 0.1.1: Qwen3-0.6B Q4_K_M aft
 | Qwen3 | GPT-2 with a split pattern | 8,908,168 | 0 |
 
 Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
+
+### The 0.1.2 release files
+
+@FILES@
 
 ### The 0.1.1 release files
 
@@ -75,6 +85,8 @@ Built from commit `8b283bf2`, which carries the tag `v0.1.0`.
 They were not run on an older Linux (glibc 2.34 to 2.38), on macOS 15 or 26, or on a second machine of either kind. Those minimums are read from the binaries.
 
 ### What the comparison caught
+
+Writing the fast kernels showed a fault in three older functions (Q2_K, Q4_K and Q5_K in `cpu_moe.emerald`): two terms were added to the sum one after the other, where Rust adds their difference. No command used them.
 
 The check fails when it should. It found two faults before 0.1.0 passed:
 
@@ -105,7 +117,21 @@ Reading a prompt is faster since 0.1.1, because 32 tokens go through each layer 
 | Qwen3-0.6B UD-IQ1_S | 2.19 | 19.93 |
 | Qwen3.5-0.8B Q4_K_M | 2.57 | 16.37 |
 
-This is the accurate path in both. The Rust engine's `--fast-cpu` and `--gpu` modes are what its users run for speed. They were not measured here, and Emerald has no counterpart yet.
+Both tables above are the default, accurate mode, and older than 0.1.2.
+
+For 0.1.2: a 221-token prompt, then 32 tokens, greedy, one run each, on the same kind of machine. Each cell is prompt, then reply, in tokens per second.
+
+| Model | 0.1.1 | 0.1.2 | 0.1.2 `--fast-cpu` | Rust `--fast-cpu` |
+|---|---|---|---|---|
+| Qwen3-0.6B Q8_0 | 23.5, 3.8 | 25.4, 5.1 | 50.7, **14.7** | 52.9, 9.6 |
+| Qwen3-0.6B Q4_K_M | 21.7, 2.2 | 23.6, 3.2 | 43.9, **16.9** | 69.8, 13.1 |
+| Qwen3-0.6B IQ4_XS | 22.4, 2.0 | 27.6, 5.2 | 44.7, **18.1** | 68.2, 13.9 |
+| Qwen3-0.6B UD-IQ1_S | 21.0, 1.8 | 22.9, 2.5 | 24.2, **15.2** | 51.7, 12.7 |
+| Qwen3.5-0.8B Q4_K_M | 15.9, 1.8 | 20.3, 2.7 | 36.0, 13.8 | 89.1, **17.1** |
+
+Rust reads prompts faster in every row. After a 991-token prompt, Qwen3-0.6B Q4_K_M wrote 12.7 tokens a second here and 5.6 in Rust. Only two cores were tried, so this says nothing about a larger processor.
+
+The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
 
 ## Setup
 

@@ -427,7 +427,7 @@ pub fn cmoe_dot_q2k(row: [u8], xq: Vec<Q8K>) -> f32 {
         let s = cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of())
         let m: i32 = 0
         for j in 0..16 { m = m + (b[j] >> 4).to_i32() * y.bs[j].to_i32() }
-        sumf = sumf + y.d * cmoe_d16(b, 80) * s.to_f32() - y.d * cmoe_d16(b, 82) * m.to_f32()
+        sumf = sumf + (y.d * cmoe_d16(b, 80) * s.to_f32() - y.d * cmoe_d16(b, 82) * m.to_f32())
     }
     sumf
 }
@@ -579,7 +579,7 @@ pub fn cmoe_dot_q4k(row: [u8], xq: Vec<Q8K>) -> f32 {
         let s = cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of())
         let m: i32 = 0
         for j in 0..8 { m = m + mins[j] * (y.bs[2 * j].to_i32() + y.bs[2 * j + 1].to_i32()) }
-        sumf = sumf + cmoe_d16(b, 0) * y.d * s.to_f32() - cmoe_d16(b, 2) * y.d * m.to_f32()
+        sumf = sumf + (cmoe_d16(b, 0) * y.d * s.to_f32() - cmoe_d16(b, 2) * y.d * m.to_f32())
     }
     sumf
 }
@@ -612,7 +612,7 @@ pub fn cmoe_dot_q5k(row: [u8], xq: Vec<Q8K>) -> f32 {
         let s = cmoe_grouped(a.view_of(), y.qs.view_of(), scales.view_of())
         let m: i32 = 0
         for j in 0..8 { m = m + mins[j] * (y.bs[2 * j].to_i32() + y.bs[2 * j + 1].to_i32()) }
-        sumf = sumf + cmoe_d16(b, 0) * y.d * s.to_f32() - cmoe_d16(b, 2) * y.d * m.to_f32()
+        sumf = sumf + (cmoe_d16(b, 0) * y.d * s.to_f32() - cmoe_d16(b, 2) * y.d * m.to_f32())
     }
     sumf
 }
