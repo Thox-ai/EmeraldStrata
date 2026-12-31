@@ -36,8 +36,11 @@ const LLAMA = new Set([
   ...'Apertus1p5 BailingMoeV3VL ChatGLM Dots3Note Exaone4_5_ Gemma3 Gemma3n Gemma4 Gemma4Unified Glm4v Glm4vMoe Glm5Next GlmLoop Granite4Vision HunYuanVL Inkling2 Inkling2Loop KimiK25 KimiK31 KimiK3 KimiVL Lfm3Vl Llama4 MageVL MiniCPMV4_6 MiniCPMV4_7 MiniMaxM3Sparse Mistral3 MistralLarge4 MuseGlimmer MuseSpark Qwen2VL Qwen2_5_VL Qwen3VL Qwen3VLMoe Qwen3_5 Qwen3_5Moe Qwen4Exp Qwen4 Qwen4Moe Step3p7 StepVL YoutuVL'.split(' ').map((x) => `${x}ForConditionalGeneration`),
   ...'GPT2 JAIS Mamba QWen'.split(' ').map((x) => `${x}LMHeadModel`),
 ]);
-// Where a converted file runs: this engine, llama.cpp, or nowhere yet.
-export const runsIn = (cls) => (RUNS[CONVERTS[cls]] ? 'emerald' : LLAMA.has(cls) ? 'llama' : '');
+// Where a converted file runs: this engine, llama.cpp, or nowhere yet. `kept` is the 4-bit format that the maker's weights stay in, if any.
+export const runsIn = (cls, kept = '') => {
+  const arch = CONVERTS[cls];
+  return RUNS[arch] && !(OWN.has(arch) && NO_FAST.has(kept)) ? 'emerald' : LLAMA.has(cls) ? 'llama' : '';
+};
 // A family name people can read: "MuseGlimmerForConditionalGeneration" is "Muse Glimmer".
 const NAMES = { NemotronH: 'Nemotron 3', Lfm3: 'LFM3', Lfm2: 'LFM2', Glm: 'GLM', GptOss: 'gpt-oss', DeepseekV4: 'DeepSeek V4', DeepseekV41: 'DeepSeek V4.1', HYV4Flash: 'Hy4', Gemma4Unified: 'Gemma 4', Gemma4: 'Gemma 4', Inkling2: 'Inkling 2' };
 export function familyName(cls) {

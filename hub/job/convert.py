@@ -19,8 +19,8 @@ import sys
 import tarfile
 import urllib.request
 
-ENGINE = "0.1.5"
-ENGINE_SHA = "13649d09c77496796c36f7936243c33218a6a7e7f58df37e13b7bfa77abb5a36"
+ENGINE = "0.1.6"
+ENGINE_SHA = "1e6f3cd0c13fb54bf85dbd6d5bd3dcd6503a0cfc52c448b2cd6007af2f08a3f5"
 LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
 # llama.cpp pins 4.57.6, which cannot read the tokenizers of models published since version 5.
@@ -161,7 +161,7 @@ It is a standard GGUF file, so other GGUF tools can read it too."""
 llama-cli -m {file} --jinja -p "{PROMPT}"
 ```
 
-Apps built on llama.cpp can read it if their version knows this model family. EmeraldStrata does not run the family yet."""
+Apps built on llama.cpp can read it if their version knows this model family. EmeraldStrata does not run this file yet."""
         seen, credit = "", ""
     return f"""---
 {front}
@@ -258,7 +258,7 @@ def main():
     step("4/5 Running it")
     facts, sample = try_emerald(work, out) or (None, "")
     if facts is None:
-        print("NOTE EmeraldStrata does not run this family yet, so llama.cpp tests it", flush=True)
+        print("NOTE EmeraldStrata does not run this file yet, so llama.cpp tests it", flush=True)
         sample = try_llama(app, python, out)
 
     step("5/5 Publishing")

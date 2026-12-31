@@ -28,8 +28,8 @@ const native = (m) => ({ mxfp4: 'MXFP4', modelopt: 'NVFP4' })[String(m.config?.q
 const packed = (m) => (Boolean(m.config?.quantization_config || m.config?.quantization) && !native(m)) || /mlx|gptq|awq|exl\d|bnb|[-_](fp8|int[48]|[2-8]bit)\b/i.test(m.id);
 // The newest families first, then small ones, by their makers or a known converter. Built in, so the page opens ready.
 const START = {
-  gguf: [['unsloth/Qwen4-35B-A3B-GGUF', 'From 22 GB'], ['unsloth/Qwen3.8-27B-GGUF', 'From 6 GB'], ['openbmb/MiniCPM5-15B-A2.5B-GGUF', '9 GB'], ['unsloth/Qwen3.6-35B-A3B-GGUF', 'From 10 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB, quick to try']],
-  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['thinkingmachines/Inkling-2-Mini', '20 GB'], ['nvidia/Nemotron-Labs-Cascade-3-30B-A3B', '63 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['Nanbeige/Nanbeige4.3-3B', '8 GB'], ['LiquidAI/LFM3-1.7B', '3.5 GB, quick to try']],
+  gguf: [['unsloth/Qwen4-35B-A3B-GGUF', 'From 22 GB'], ['unsloth/Qwen3.8-27B-GGUF', 'From 6 GB'], ['openbmb/MiniCPM5-15B-A2.5B-GGUF', '9 GB'], ['unsloth/gemma-4-E2B-it-GGUF', 'From 2.3 GB'], ['unsloth/Qwen3.5-4B-GGUF', '2.7 GB'], ['unsloth/Qwen3.5-0.8B-GGUF', '530 MB, quick to try']],
+  source: [['Qwen/Qwen4-35B-A3B', '114 GB'], ['thinkingmachines/Inkling-2-Mini', '20 GB'], ['nvidia/Nemotron-Labs-Cascade-3-30B-A3B', '63 GB'], ['Qwen/Qwen3.8-27B', '56 GB'], ['google/gemma-4-E2B-it', '10 GB'], ['LiquidAI/LFM3-1.7B', '3.5 GB, quick to try']],
 };
 const SCORES = ['feature-extraction', 'text-ranking', 'sentence-similarity', 'text-classification'];
 // Requests go to the engine's own page on Hugging Face, so the account people have there is enough.
@@ -68,7 +68,8 @@ function row(id, ok, note) {
 // What is popular on Hugging Face now, from makers people know, so the list never goes stale.
 const MAKERS = new Set(['Qwen', 'meta-models', 'nvidia', 'google', 'openai', 'mistralai', 'microsoft', 'zai-org', 'deepseek-ai', 'moonshotai', 'MiniMaxAI', 'tencent', 'inclusionAI', 'openbmb', 'LiquidAI', 'thinkingmachines', 'ibm-granite', 'allenai', 'HuggingFaceTB', 'Nanbeige', 'ByteDance-Seed', 'baidu', 'stepfun-ai', 'XiaomiMiMo', 'LGAI-EXAONE', 'CohereLabs', 'Thox-ai']);
 const TOO_BIG = 950e9 / 2.6;
-const where = (cls) => (runsIn(cls) === 'emerald' ? 'Runs in EmeraldStrata' : 'Runs in llama.cpp');
+const homeOf = (m) => runsIn(classOf(m), native(m));
+const where = (m) => (homeOf(m) === 'emerald' ? 'Runs in EmeraldStrata' : 'Runs in llama.cpp');
 const convertible = (m) => runsIn(classOf(m)) && !m.gated && !packed(m) && !SCORES.includes(m.pipeline_tag);
 async function newest() {
   const want = ['config', 'gated', 'pipeline_tag', 'createdAt', 'safetensors', 'cardData', 'trendingScore'].map((x) => `expand[]=${x}`).join('&');
@@ -77,7 +78,7 @@ async function newest() {
   return lists.flat().filter((m) => MAKERS.has(m.id.split('/')[0]) && convertible(m) && !/ocr/i.test(m.id) && m.cardData?.license && Date.parse(m.createdAt) > recent && bytes(m) > 0 && bytes(m) < TOO_BIG)
     .sort((a, b) => (b.trendingScore ?? 0) - (a.trendingScore ?? 0))
     .filter((m) => { const o = m.id.split('/')[0]; seen[o] = (seen[o] ?? 0) + 1; return seen[o] <= 2; }) // No maker fills the list.
-    .slice(0, 10).map((m) => ({ id: m.id, note: `${where(classOf(m))}. ${gb(bytes(m))}, ${new Date(m.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}` }));
+    .slice(0, 10).map((m) => ({ id: m.id, note: `${where(m)}. ${gb(bytes(m))}, ${new Date(m.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}` }));
 }
 
 const starters = () => START[kind()].map(([id, size]) => row(id, true, (o) => `${size}. By ${o}`));
@@ -103,8 +104,8 @@ async function search(q) {
   const judged = list.map((m) => {
     const c = classOf(m), arch = ready ? m.gguf?.architecture : CONVERTS[c] ?? (c ? undefined : m.gguf?.architecture), a = archVerdict(arch);
     const scores = SCORES.includes(m.pipeline_tag) || /embed|rerank/i.test(m.id);
-    const small = !ready && packed(m), home = ready ? '' : runsIn(c), ok = !scores && !small && (ready ? a.ok : Boolean(home && !m.gated));
-    const why = ok ? (ready ? a.name : where(c)) : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok || home ? 'Asks for permission first' : arch || c ? `${arch ? a.name : familyName(c)} ${ready ? 'does not run' : 'cannot be converted'} yet` : 'Family not listed';
+    const small = !ready && packed(m), home = ready ? '' : homeOf(m), ok = !scores && !small && (ready ? a.ok : Boolean(home && !m.gated));
+    const why = ok ? (ready ? a.name : where(m)) : scores ? 'Scores text, does not write it' : small ? 'Already compressed' : a.ok || home ? 'Asks for permission first' : arch || c ? `${arch ? a.name : familyName(c)} ${ready ? 'does not run' : 'cannot be converted'} yet` : 'Family not listed';
     return { m, ok, why };
   });
   judged.sort((a, b) => b.ok - a.ok);
@@ -218,7 +219,7 @@ const quote = (s) => (/^[\w./:@%+=-]+$/.test(s) && !s.startsWith('-') ? s : `'${
 const SIZES = [['Q4_K_M', 'Smallest, best for most', 0.31], ['Q5_K_M', 'A little more accurate', 0.36], ['Q6_K', 'Close to the original', 0.42], ['Q8_0', 'Closest to the original', 0.54]];
 
 function convertView(show, m) {
-  const c = classOf(m), home = runsIn(c);
+  const c = classOf(m), home = homeOf(m);
   if (!home) return show(...notYet(m.id, `Neither EmeraldStrata nor llama.cpp takes ${familyName(c)} models yet.`, c));
   const bytes = (m.siblings ?? []).filter((f) => f.rfilename.endsWith('.safetensors')).reduce((s, f) => s + (f.size ?? 0), 0);
   const license = m.cardData?.license, big = bytes * 2.6 > 45e9, flavor = big ? 'cpu-xl' : 'cpu-upgrade';
