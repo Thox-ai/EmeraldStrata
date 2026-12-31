@@ -90,6 +90,17 @@ On Hugging Face's own machines, the job then converted Qwen3-0.6B to Q4_K_M, ran
 
 The page was rebuilt the same night, after Tommy Xaypanya opened it on an iPhone and saw it without its styles. A private Space cannot load a second file inside Hugging Face's frame when the browser blocks third-party cookies, so the page is now one file. It was tested in Chrome inside a frame on another address, with every other file refused, in light and dark, at 393 and 1280 px. Search, checking, the move of sign-in to its own tab, and the conversion screens (finished, failed, no credit) were run, the last three with the job service simulated. It was not run in Safari here. On 31 December the page was opened on Hugging Face in Tommy Xaypanya's Chrome, where searching and checking worked. Sign-in moved to the top, and a conversion became one button.
 
+Later on 31 December the page became public and got EmeraldStrata 0.1.5. The converter now takes any text family that llama.cpp b13849 converts, and tests a file in llama.cpp if EmeraldStrata does not run the family. These jobs ran in full on Hugging Face's `cpu-xl` machines, without publishing. Each new file loaded and named the planets in order:
+
+| Model | File | Tested in |
+|---|---|---|
+| Qwen/Qwen4-35B-A3B, 113.6 GB | Q4_K_M, 36.08 GB | EmeraldStrata 0.1.5. 24 min 23 s for the whole job, with `hub/job/convert.py` at `6bc03dcd` |
+| meta-models/Muse-Glimmer-1.5-30B | Q4_K_M | llama.cpp b13849 |
+
+Five more ran the same way before 0.1.5: `docs/verification/emeraldstrata-page-2026-12-31.md` in the website's repository lists them. All of them were started through the Hugging Face API. Nobody has yet signed in and converted a model from the page.
+
+The page is now a short `index.html` that loads its style and script from this repository at a pinned commit, with integrity hashes. That needs no file from the Space itself, so the iPhone fault above cannot come back that way. The public Space was tested in Chrome, signed out, at 430 px against live Hugging Face pages: Qwen4 runs, Llama does not, Qwen4 and Qwen3.5 can be converted, and Inkling 2 can be converted for llama.cpp. Safari was not tested.
+
 ### The 0.1.3 release files
 
 Built from commit `ec230799`, which carries the tag `v0.1.3`.

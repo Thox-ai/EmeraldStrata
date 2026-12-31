@@ -404,4 +404,4 @@ Partial compliance, reported as partial. Present: description, topics, README pe
 
 ## The model check page
 
-`hub/` is the source of the Space `Thox-ai/EmeraldStrata-Model-Check` (private). Edit the sources and push. Then build in two steps, as `hub/build.py` explains: `assets` with the pushed commit, push the result, and `page` with that commit. Upload only `hub/dist/index.html`, as `index.html`; it loads the rest from this repository at the pinned commit.
+`hub/` is the source of the Space `Thox-ai/EmeraldStrata-Model-Check` (public since 31 December 2026). Edit the sources and push. Then build in two steps, as `hub/build.py` explains: `assets` with the pushed commit, push the result, and `page` with that commit. Upload only `hub/dist/index.html`, as `index.html`; it loads the rest from this repository at the pinned commit.
