@@ -162,8 +162,11 @@ def main():
     free = shutil.disk_usage(work).free
     if need * 2.6 > free:
         stop(f"the model needs about {need * 2.6 / 1e9:.0f} GB of disk and this machine has {free / 1e9:.0f} GB")
-    if token and api.repo_exists(target) and set(api.list_repo_files(target)) - {".gitattributes"}:
-        stop(f"{target} already has files; choose another name")
+    if token and api.repo_exists(target):  # An earlier run that stopped can leave it empty.
+        if set(api.list_repo_files(target)) - {".gitattributes"}:
+            stop(f"{target} already has files; choose another name")
+        if api.model_info(target).private != (env.get("PRIVATE", "1") != "0"):
+            stop(f"{target} exists with another visibility; choose another name")
 
     step("2/5 Downloading")
     here = snapshot_download(src, revision=info.sha, local_dir=work / "source", token=token,
