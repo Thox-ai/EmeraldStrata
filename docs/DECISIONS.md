@@ -2,6 +2,17 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2026-12-30: release 0.1.4, faster prompts, and a path for models (Odette Lark)
+
+Tommy Xaypanya said go on prompt speed, and asked how the community can bring its own models.
+
+- **A row is decoded once for a batch, not turned into eight-row tiles as in the original.** One decoder per type and one shared kernel cover all 20 types. Tiles would need a second kernel for the types that keep eight running sums.
+- **Batches of 128 tokens, up from 32.** 128 was fastest for every model we timed. Bits do not depend on the batch size.
+- **macOS builds use Apple silicon's byte dot product.** Blood cannot tell the processor when it compiles, only the system, so the switch is macOS.
+- **No EmeraldStrata file format.** Standard GGUF already works, and a format of our own would split the community's files.
+- **Conversion runs on the user's account.** The page in `hub/` has no server, so THOX.ai holds no sign-ins and pays for no conversions. It asks only to run jobs and to manage repositories it creates.
+- **Nothing is published unless it ran.** The job loads the new file in EmeraldStrata and generates text first.
+
 ## 2026-12-30: release 0.1.3, memory-mapped files (Odette Lark)
 
 Tommy Xaypanya said go on memory-mapped files.

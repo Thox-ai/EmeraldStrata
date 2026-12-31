@@ -4,8 +4,8 @@ What was checked, how, and what was not. Everything here was run on 30 December 
 
 | Check | Result |
 |---|---|
-| Tests in the language, Linux x86-64 | 718 of 718 pass |
-| Tests in the language, macOS 27.4 on Apple silicon | 718 of 718 pass |
+| Tests in the language, Linux x86-64 | 719 of 719 pass |
+| Tests in the language, macOS 27.4 on Apple silicon | 719 of 719 pass |
 | Token ids against the Rust engine | 80 of 80 texts equal, on five model files |
 | Token ids for every Unicode character against the Rust engine | Equal, on six vocabularies |
 | Logits against the Rust engine, default mode | 10,334,976 compared, all bits equal |
@@ -39,7 +39,7 @@ The 16 texts cover accents, eight scripts, emoji, code, runs of spaces and line 
 
 Two longer runs with six scored positions each, for 0.1.1: Qwen3-0.6B Q4_K_M after 1,500 tokens (911,616 logits) and Qwen3.5-0.8B Q4_K_M after 400 (1,489,920). No bit differed. They are not in the totals above.
 
-For 0.1.2 the same was done with `--fast-cpu`: Qwen3-0.6B Q4_K_M after 1,500 tokens and Qwen3.5-0.8B Q4_K_M after 700. No bit differed.
+For 0.1.2, and again for 0.1.4, the same was done with `--fast-cpu`: Qwen3-0.6B Q4_K_M after 1,500 tokens and Qwen3.5-0.8B Q4_K_M after 700. No bit differed.
 
 The seven small architecture models have rows too short for the integer kernels, so with `--fast-cpu` they test the plain products. The 20 packed models exist to test the kernels.
 
@@ -143,9 +143,23 @@ For 0.1.2: a 221-token prompt, then 32 tokens, greedy, one run each, on the same
 | Qwen3-0.6B UD-IQ1_S | 21.0, 1.8 | 22.9, 2.5 | 24.2, **15.2** | 51.7, 12.7 |
 | Qwen3.5-0.8B Q4_K_M | 15.9, 1.8 | 20.3, 2.7 | 36.0, 13.8 | 89.1, **17.1** |
 
-Rust reads prompts faster in every row. After a 991-token prompt, Qwen3-0.6B Q4_K_M wrote 12.7 tokens a second here and 5.6 in Rust. Only two cores were tried, so this says nothing about a larger processor.
+Rust read prompts faster in every row then. After a 991-token prompt, Qwen3-0.6B Q4_K_M wrote 12.7 tokens a second here and 5.6 in Rust. Only two cores were tried, so this says nothing about a larger processor.
 
-On a Mac with an M4 Pro, `--fast-cpu` read an 8-token prompt at 136.2 tokens a second and wrote 200 tokens at 57.6 (Qwen3-0.6B Q8_0). Tommy Xaypanya ran it once from Terminal, with the build from commit `20675176`, whose engine is the released one. The default mode and the Rust engine were not timed there. Earlier runs on that Mac, started by a background service at low priority, wrote only 7.4 to 8.7.
+For 0.1.4: the same test, one run each, all in one sitting on an otherwise idle machine of two cores (Intel Xeon, 2.10 GHz). Both engines used `--fast-cpu`.
+
+| Model | 0.1.3 | 0.1.4 | Rust |
+|---|---|---|---|
+| Qwen3-0.6B Q8_0 | 49.7, 16.4 | 59.0, **16.4** | **64.2**, 11.7 |
+| Qwen3-0.6B Q4_K_M | 43.0, 17.2 | **88.0**, **17.3** | 79.1, 14.3 |
+| Qwen3-0.6B IQ4_XS | 42.4, 16.8 | **89.6**, **18.1** | 78.2, 14.7 |
+| Qwen3-0.6B UD-IQ1_S | 26.2, 16.9 | **93.3**, **17.0** | 57.5, 12.9 |
+| Qwen3.5-0.8B Q4_K_M | 35.9, 12.9 | 74.0, 14.9 | **97.4**, **16.3** |
+
+In the default mode, Qwen3-0.6B Q4_K_M read the prompt at 31.5 instead of 24.4, and Qwen3.5-0.8B at 28.5 instead of 20.7.
+
+On the M4 Pro Mac, with Qwen3-0.6B Q8_0, the same prompt was read at 34.3 and 36.7 tokens a second instead of 17.7 and 20.0, and 64 tokens were written at 16.2 and 15.5 instead of 11.5 and 10.9. Those runs had low priority, so only the comparison between them means something.
+
+On a Mac with an M4 Pro, 0.1.2 with `--fast-cpu` read an 8-token prompt at 136.2 tokens a second and wrote 200 tokens at 57.6 (Qwen3-0.6B Q8_0). Tommy Xaypanya ran it once from Terminal, with the build from commit `20675176`, whose engine is the released one. The default mode and the Rust engine were not timed there. Earlier runs on that Mac, started by a background service at low priority, wrote only 7.4 to 8.7.
 
 The Rust engine's `--gpu` mode was not measured, and Emerald has no counterpart yet.
 

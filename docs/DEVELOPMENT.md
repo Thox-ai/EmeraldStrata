@@ -68,6 +68,8 @@ A change to anything under "Runs today" needs `tools/gate.sh` and `parity.py`, b
 
 ## Add an architecture
 
+The full walk-through is in [Add a model](ADD_A_MODEL.md). In short:
+
 1. Read its part of `src/model.rs`, or its own folder, on the oracle branch.
 2. Add its tensors to `rt_load_layer` with the shape each use needs. A wrong shape must fail at load, not in the forward pass.
 3. Remove its case from `rt_refusal`, or its name from `OWN_ARCHS`, only when it runs.

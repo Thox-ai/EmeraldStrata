@@ -14,7 +14,7 @@ It suits people who want to try the Emerald engine, or need logits they can comp
 | `minicpm5_moe` | MiniCPM5 |
 | `flint` | Recursive Flint |
 
-Any GGUF quantization the Rust engine reads will load, from 1-bit to 32-bit. Ask about a file with `info`:
+Any GGUF quantization the Rust engine reads will load, from 1-bit to 32-bit. No conversion is needed. If a model has no GGUF file, see [Add a model](ADD_A_MODEL.md). Ask about a file with `info`:
 
 ```sh
 emeraldstrata info MODEL.gguf
@@ -100,7 +100,7 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **Can I sell a product that uses it?** Yes, including a paid service that answers with it, if you include the line "Uses RustingStrata by Vasyl Trefilov." in its credits. You may not sell EmeraldStrata itself as an inference engine. The [license](../LICENSE.md) has the exact terms.
 
-**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, this engine wrote replies faster on four of the five models we timed, and the Rust engine read prompts faster on all five. The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
+**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, on the five models we timed, this engine wrote replies faster on four and read prompts faster on three. The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
 
 ## The Rust engine
 

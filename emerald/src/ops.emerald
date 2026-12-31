@@ -93,7 +93,7 @@ pub fn rms_norm(x: [f32], w: [f32], eps: f32, mut out: Vec<f32>) {
     for i in 0..out.len() { out[i] = x[i] * s * w[i] }
 }
 
-pub fn l2_norm(mut x: Vec<f32>, eps: f32) {
+pub fn l2_norm(mut x: [f32], eps: f32) {
     let acc: f32 = 0.0
     for v in x { acc = acc + v * v }
     let s = 1.0 / std.f32.max(std.f32.sqrt(acc), eps)

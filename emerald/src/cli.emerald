@@ -11,9 +11,9 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.3"
+pub const CLI_VERSION: str = "0.1.4"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.3: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.4: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:

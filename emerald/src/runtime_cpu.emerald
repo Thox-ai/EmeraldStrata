@@ -32,8 +32,8 @@
 // weight row is decoded once and added to all nt sums side by side. Each sum
 // still runs in index order, so a batch gives the bits of single steps.
 //
-// The file is read into memory and weights are used in place, so a model
-// needs its file size in RAM plus the KV cache.
+// The model file is mapped and its weights are used in place, so the program
+// itself needs little more than the KV cache.
 
 namespace emeraldstrata
 
@@ -45,7 +45,7 @@ pub enum RuntimeError {
 const RT_ROWS: u64 = 16
 
 // Prompt tokens that go through a layer together.
-const RT_BATCH: u64 = 32
+const RT_BATCH: u64 = 128
 
 // Positions from which one token's attention heads run in parallel; below
 // that, handing them out costs more than it saves.
@@ -118,7 +118,7 @@ pub struct RtCache {
     pub v: KvBuf,
     pub window: u64,
     pub conv: Vec<f32>,
-    pub s: Vec<Vec<f32>>,
+    pub s: Vec<RtDeltaHead>,
 }
 
 pub struct RtState {
@@ -404,8 +404,8 @@ pub fn rt_state_new(c: ModelConfig, precision: CpuKvPrecision) -> RtState {
     let caches: Vec<RtCache> = Vec.new()
     for il in 0..c.n_layer {
         let delta = c.layers[il] == .Delta
-        let s: Vec<Vec<f32>> = Vec.new()
-        if delta { for _ in 0..c.ssm_dt_rank { s.push(Vec.filled(config_ssm_dv(c) * c.ssm_d_state, 0.0)) } }
+        let s: Vec<RtDeltaHead> = Vec.new()
+        if delta { for _ in 0..c.ssm_dt_rank { s.push(RtDeltaHead { s: Vec.filled(config_ssm_dv(c) * c.ssm_d_state, 0.0), o: Vec.new() }) } }
         caches.push(RtCache {
             k: kvbuf_new(precision), v: kvbuf_new(precision),
             window: if il < c.swa.len() && c.swa[il] { c.n_swa } else { 0 },
@@ -542,15 +542,39 @@ priv fn rt_mm_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -
 // that do not fill whole blocks, use the oracle's float dot.
 priv fn rt_fast_rows(w: Weights, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let whole = fast_has(t.ty) && t.cols % 256 == 0
-    let xs: Vec<Vec<f32>> = [rt_token(x, nt, k) for k in 0..nt]
+    let xs: Vec<Vec<f32>> = if whole { Vec.new() } else { [rt_token(x, nt, k) for k in 0..nt] }
     let qs: Vec<FastX> = Vec.new()
-    if whole { for k in 0..nt { qs.push(fast_x(xs[k])) } }
+    if whole {
+        for _ in 0..nt { qs.push(fast_x([])) }
+        std.tasks.par_for_chunks_mut(mut qs.view_of_mut(), 1, |k: u64, mut q: [FastX]| -> () { q[0] = fast_x(rt_token(x, nt, k)) })
+    }
     let y: Vec<f32> = Vec.filled(n * nt, 0.0)
     std.tasks.par_for_chunks_mut(mut y.view_of_mut(), RT_ROWS * nt, |ci: u64, mut ys: [f32]| -> () {
         let nr = ys.len() / nt
+        if whole && nt > 1 {
+            // Four rows at a time are decoded once for the whole batch. A
+            // last group of fewer than four tokens repeats its last one.
+            let b = rt_rows_bytes(w, t, from + ci * RT_ROWS, nr)
+            let rb = b.len() / nr
+            let dec: Vec<FastRow> = [fast_row_new(t.cols) for _ in 0..std.num.min(nr, 4)]
+            let j0: u64 = 0
+            while j0 < nr {
+                let m = std.num.min(nr - j0, 4)
+                for j in 0..m { fast_decode(t.ty, b[(j0 + j) * rb..(j0 + j + 1) * rb], mut dec[j]) }
+                let k: u64 = 0
+                while k < nt {
+                    let e = nt - 1
+                    for j in 0..m {
+                        let v = fast_dot4(t.ty, dec[j], qs[k], qs[std.num.min(k + 1, e)], qs[std.num.min(k + 2, e)], qs[std.num.min(k + 3, e)])
+                        for i in 0..std.num.min(nt - k, 4) { ys[(j0 + j) * nt + k + i] = v[i] * t.scale }
+                    }
+                    k = k + 4
+                }
+                j0 = j0 + m
+            }
+            return
+        }
         if whole {
-            // All rows of the group for one token, then for the next: the
-            // group stays in cache.
             let b = rt_rows_bytes(w, t, from + ci * RT_ROWS, nr)
             let v: Vec<f32> = Vec.filled(nr, 0.0)
             for k in 0..nt {
@@ -714,57 +738,59 @@ priv fn rt_attend_head(m: RtModel, il: u64, qg: [f32], cache: RtCache, pos: u64,
     oh
 }
 
-// deltanet + deltanet_mix. The recurrence takes the tokens in order.
+// deltanet + deltanet_mix. The convolution and the recurrence take the tokens
+// in order; the value heads do not depend on each other and run in parallel.
 priv fn rt_deltanet(m: RtModel, il: u64, h: [f32], nt: u64, mut cache: RtCache) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
     let l = m.layers[il]
     let qkv = rt_mm(m.w, l.qkv, h, nt)
     let z = rt_mm(m.w, l.gate, h, nt)
     let beta = rt_mm(m.w, l.beta, h, nt)
     let alpha = rt_mm(m.w, l.alpha, h, nt)
-    let out: Vec<f32> = Vec.new()
-    for t in 0..nt {
-        for x in rt_delta_token(m, il, rt_token(qkv, nt, t), rt_token(z, nt, t), rt_token(beta, nt, t), rt_token(alpha, nt, t), mut cache) { out.push(x) }
+    let (nv, dv, dk) = (c.ssm_dt_rank, config_ssm_dv(c), c.ssm_d_state)
+    let ys: Vec<Vec<f32>> = [rt_delta_conv(m, il, rt_token(qkv, nt, t), mut cache.conv) for t in 0..nt]
+    let scale = 1.0 / std.f32.sqrt(dk.to_f32())
+    std.tasks.par_for_chunks_mut(mut cache.s.view_of_mut(), 1, |vh: u64, mut hs: [RtDeltaHead]| -> () {
+        let nk = c.ssm_n_group
+        let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk }
+        let o: Vec<f32> = Vec.with_capacity(nt * dv)
+        for t in 0..nt {
+            let y = ys[t].view_of()
+            let decay = expf32(softplus(alpha[vh * nt + t] + l.dt_bias[vh]) * l.ssm_a[vh])
+            let v = y[2 * nk * dk + vh * dv..2 * nk * dk + vh * dv + dv]
+            let on = rt_norm(rt_delta_head(mut hs[0].s, v, y[(nk + kh) * dk..(nk + kh) * dk + dk], y[kh * dk..kh * dk + dk], decay, sigmoid(beta[vh * nt + t]), scale), l.ssm_norm, c.eps)
+            for j in 0..dv { o.push(on[j] * silu(z[(vh * dv + j) * nt + t])) }
+        }
+        hs[0].o = o
+    })
+    let out: Vec<f32> = Vec.filled(nv * dv * nt, 0.0)
+    for vh in 0..nv {
+        for t in 0..nt { for j in 0..dv { out[(vh * dv + j) * nt + t] = cache.s[vh].o[t * dv + j] } }
     }
-    rt_mm(m.w, l.ssm_out, rt_batch(out, nt), nt)
+    rt_mm(m.w, l.ssm_out, out, nt)
 }
 
-priv fn rt_delta_token(m: RtModel, il: u64, qkv: [f32], z: [f32], beta: [f32], alpha: [f32], mut cache: RtCache) -> Vec<f32> {
+// A value head's state, and its outputs for the batch, token by token.
+pub struct RtDeltaHead { s: Vec<f32>, o: Vec<f32> }
+
+// Causal depthwise conv over [state..., current], then SiLU. The queries and
+// keys at the front are scaled to length one.
+priv fn rt_delta_conv(m: RtModel, il: u64, qkv: [f32], mut conv: Vec<f32>) -> Vec<f32> {
     let c = m.cfg
     let l = m.layers[il]
-    let (dk, nk, nv, dv, kw) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank, config_ssm_dv(c), c.ssm_conv)
+    let (dk, nk, kw) = (c.ssm_d_state, c.ssm_n_group, c.ssm_conv)
     let channels = c.ssm_d_inner + 2 * nk * dk
-    // Causal depthwise conv over [state..., current], then SiLU.
     let y: Vec<f32> = Vec.filled(channels, 0.0)
     for ch in 0..channels {
         let acc: f32 = 0.0
-        for k in 0..(kw - 1) { acc = acc + cache.conv[k * channels + ch] * l.conv1d[ch * kw + k] }
+        for k in 0..(kw - 1) { acc = acc + conv[k * channels + ch] * l.conv1d[ch * kw + k] }
         acc = acc + qkv[ch] * l.conv1d[ch * kw + kw - 1]
         y[ch] = silu(acc)
     }
-    for i in 0..((kw - 2) * channels) { cache.conv[i] = cache.conv[i + channels] }
-    for ch in 0..channels { cache.conv[(kw - 2) * channels + ch] = qkv[ch] }
-
-    let q: Vec<Vec<f32>> = Vec.new()
-    let k: Vec<Vec<f32>> = Vec.new()
-    for i in 0..nk {
-        let qh = y.slice(i * dk, i * dk + dk)
-        l2_norm(mut qh, c.eps)
-        q.push(qh)
-        let kh = y.slice((nk + i) * dk, (nk + i) * dk + dk)
-        l2_norm(mut kh, c.eps)
-        k.push(kh)
-    }
-    let scale = 1.0 / std.f32.sqrt(dk.to_f32())
-    let out: Vec<f32> = Vec.new()
-    for vh in 0..nv {
-        let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk }
-        let decay = expf32(softplus(alpha[vh] + l.dt_bias[vh]) * l.ssm_a[vh])
-        let vv = y.view_of()[2 * nk * dk + vh * dv..2 * nk * dk + vh * dv + dv]
-        let o = rt_delta_head(mut cache.s[vh], vv, k[kh], q[kh], decay, sigmoid(beta[vh]), scale)
-        let on = rt_norm(o, l.ssm_norm, c.eps)
-        for j in 0..dv { out.push(on[j] * silu(z[vh * dv + j])) }
-    }
-    out
+    for i in 0..((kw - 2) * channels) { conv[i] = conv[i + channels] }
+    for ch in 0..channels { conv[(kw - 2) * channels + ch] = qkv[ch] }
+    for i in 0..2 * nk { l2_norm(mut y[i * dk..i * dk + dk], c.eps) }
+    y
 }
 
 // One value head's recurrence, for any state size. The oracle keeps a row of

@@ -1,0 +1,29 @@
+name: Model request
+description: Ask for a model that EmeraldStrata does not run yet
+title: "Model request: "
+labels: [model request]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Link to the model
+      placeholder: https://huggingface.co/owner/model
+    validations:
+      required: true
+  - type: input
+    id: architecture
+    attributes:
+      label: Architecture, if you know it
+      description: The value of general.architecture in a GGUF file, or the class name in config.json
+  - type: textarea
+    id: message
+    attributes:
+      label: What the engine or the model check says
+      render: text
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - label: I would like to work on it, following docs/ADD_A_MODEL.md
+        - label: I can test it on my computer

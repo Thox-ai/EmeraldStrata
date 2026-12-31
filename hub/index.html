@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmeraldStrata Model Check</title>
+<meta name="description" content="Find a Hugging Face model, see whether EmeraldStrata runs it, or convert one on your own account.">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://huggingface.co https://cdnjs.cloudflare.com/ajax/libs/iframe-resizer/; style-src 'self'; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="https://www.thox.ai" target="_blank" rel="noopener" aria-label="THOX.ai"><b>THOX</b>.ai</a>
+  <nav>
+    <a href="https://github.com/Thox-ai/EmeraldStrata" target="_blank" rel="noopener">Source</a>
+    <a href="https://github.com/Thox-ai/EmeraldStrata/releases" target="_blank" rel="noopener">Get EmeraldStrata</a>
+    <button id="account" class="quiet" type="button" hidden></button>
+  </nav>
+</header>
+<main>
+  <h1>Will it run in EmeraldStrata?</h1>
+  <p class="lead">EmeraldStrata runs standard GGUF models on your own computer. Find a model to check it. Most need no conversion.</p>
+  <form id="search" role="search">
+    <label for="q">Model name</label>
+    <div class="row"><input id="q" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="qwen3 4b, or owner/model"><button type="submit">Search</button></div>
+    <fieldset>
+      <legend>Show</legend>
+      <label><input type="radio" name="kind" value="gguf" checked> Ready to run (GGUF)</label>
+      <label><input type="radio" name="kind" value="source"> Original weights, to convert</label>
+    </fieldset>
+  </form>
+  <p id="status" role="status"></p>
+  <section id="detail" tabindex="-1" hidden></section>
+  <ul id="results"></ul>
+
+  <section class="help">
+    <h2>Which models run</h2>
+    <p>Qwen3, Qwen3 MoE, Qwen3-Next, Qwen3.5 (text), MiniCPM5 MoE and Recursive Flint, on the CPU. Llama, Mistral and Gemma do not run yet. Converting a file cannot change that: each family needs its own code in the engine.</p>
+    <h2>Help add a model family</h2>
+    <p>The <a href="https://github.com/Thox-ai/EmeraldStrata/blob/main/docs/ADD_A_MODEL.md" target="_blank" rel="noopener">contributor guide</a> walks through it, from the config to the check against a reference. To ask for one, <a href="https://github.com/Thox-ai/EmeraldStrata/issues/new?template=model-request.yml" target="_blank" rel="noopener">open a model request</a>.</p>
+  </section>
+</main>
+<footer>
+  <p>This page has no server. It reads model files straight from Hugging Face, and a sign-in stays in this browser and in the job you start.</p>
+  <p>Uses RustingStrata by Vasyl Trefilov.</p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
