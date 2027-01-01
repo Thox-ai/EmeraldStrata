@@ -3,20 +3,21 @@
 // runtime_cpu.emerald in github.com/Thox-ai/EmeraldStrata.
 // Copyright (c) 2026 THOX.ai LLC. RustingStrata License 1.0.
 
-export const VERSION = '0.1.6';
+export const VERSION = '0.1.7';
 
 // general.architecture values that run on the CPU.
 export const RUNS = {
   qwen4exp: 'Qwen4', qwen35: 'Qwen3.5 to 3.8', qwen35moe: 'Qwen3.5 to 3.8 MoE', qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen3next: 'Qwen3-Next',
   minicpm5_moe: 'MiniCPM5 MoE', flint: 'Recursive Flint', gemma4: 'Gemma 4', deepseek41: 'DeepSeek V4.1',
+  'muse-glimmer': 'Muse Glimmer', 'glm5-next': 'GLM-5.3-Flash',
 };
 // Of those, the ones that need an integer kernel for every large matrix.
-const OWN = new Set(['gemma4', 'deepseek41']);
+const OWN = new Set(['gemma4', 'deepseek41', 'glm5-next', 'muse-glimmer']);
 // Families the Rust original runs and this engine does not yet.
 export const PLANNED = {
-  mellum: 'Mellum 2.1', sensenova_loop: 'SenseNova-Loop', 'glm5-next': 'GLM-5.3-Flash',
+  mellum: 'Mellum 2.1', sensenova_loop: 'SenseNova-Loop',
   hy_v4_flash: 'Hy4', kolibri1: 'Kolibri', gigachat4: 'GigaChat 4', inkling2: 'Inkling 2', inkling2_loop: 'Inkling 2',
-  raon1: 'Raon', nemochonk: 'NemoChonk', 'muse-glimmer': 'Muse Glimmer', nemotron_h_moe: 'Nemotron Cascade', kazet: 'SparkV1', spark11: 'SparkV1.1',
+  raon1: 'Raon', nemochonk: 'NemoChonk', nemotron_h_moe: 'Nemotron Cascade', kazet: 'SparkV1', spark11: 'SparkV1.1',
 };
 // Transformers classes that llama.cpp converts to an architecture above.
 export const CONVERTS = {
@@ -27,7 +28,7 @@ export const CONVERTS = {
   Qwen3_5ForConditionalGeneration: 'qwen35', Qwen3_5ForCausalLM: 'qwen35',
   Qwen3_5MoeForConditionalGeneration: 'qwen35moe', Qwen3_5MoeForCausalLM: 'qwen35moe',
   Gemma4ForConditionalGeneration: 'gemma4', Gemma4ForCausalLM: 'gemma4', Gemma4UnifiedForConditionalGeneration: 'gemma4',
-  DeepseekV41ForCausalLM: 'deepseek41',
+  DeepseekV41ForCausalLM: 'deepseek41', MuseGlimmerForConditionalGeneration: 'muse-glimmer', Glm5NextForConditionalGeneration: 'glm5-next',
 };
 
 // Every text family that llama.cpp b13849 converts: conversion/__init__.py, without its audio, OCR and draft models.

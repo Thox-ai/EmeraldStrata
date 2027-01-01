@@ -82,6 +82,15 @@ Seven of the small architecture models have rows too short for the integer kerne
 
 Most of these files hold only the metadata of the published model, cut out by `tools/gguf_header.py`. That is all a tokenizer reads. A further run used random mixes of characters, marks, digits and spaces, and lines of up to 200,000 characters. Nothing differed.
 
+### The 0.1.7 release files
+
+Built from commit `21b3be99`, which carries the tag `v0.1.7`.
+
+| Archive | SHA-256 | Checked |
+|---|---|---|
+| `emeraldstrata-0.1.7-linux-x86_64.tar.gz` | `328a892d260d4dd4a1b852a6f81872a6e2af04cd9b9fa25ff3068e90539dacaf` | `parity.py` on 55 of the 56 models, the real Qwen4 35B and Muse Glimmer 30B among them, in both modes for the families that have two: no bit differs. DeepSeek V4.1 Flash was not repeated. The published copy was downloaded again: its checksum matches, and it answers a prompt |
+| `emeraldstrata-0.1.7-macos-arm64.tar.gz` | `e580ffe903e807d9e0934e1f5f9b440d6477e3535126fd7b0cbfdc5329ab289c` | 741 tests on that Mac. macOS reports "accepted, Notarized Developer ID". Its `score` output has the same SHA-256 as Linux's for Qwen3-0.6B in both modes, and for Gemma 4 E2B. Muse Glimmer was not run on the Mac |
+
 ### The 0.1.6 release files
 
 Built from commit `7ed797f6`, which carries the tag `v0.1.6`.

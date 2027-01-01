@@ -19,8 +19,8 @@ import sys
 import tarfile
 import urllib.request
 
-ENGINE = "0.1.6"
-ENGINE_SHA = "1e6f3cd0c13fb54bf85dbd6d5bd3dcd6503a0cfc52c448b2cd6007af2f08a3f5"
+ENGINE = "0.1.7"
+ENGINE_SHA = "328a892d260d4dd4a1b852a6f81872a6e2af04cd9b9fa25ff3068e90539dacaf"
 LLAMA_TAG = "b13849"
 LLAMA_COMMIT = "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
 # llama.cpp pins 4.57.6, which cannot read the tokenizers of models published since version 5.
@@ -90,6 +90,11 @@ def build(app, python, tool):
     return app / "build" / "bin" / tool
 
 
+def quick(seen):
+    """The options for a short answer. GLM-5.3 always reasons first, and EmeraldStrata refuses --no-think for it."""
+    return ["--fast-cpu"] if "glm5-next" in seen else ["--no-think", "--fast-cpu"]
+
+
 def try_emerald(work, out):
     """EmeraldStrata's facts and reply, or None if it does not run this file."""
     binary = engine(work)
@@ -97,7 +102,7 @@ def try_emerald(work, out):
     print(seen.stdout, seen.stderr, flush=True)
     if seen.returncode or "runs here     yes" not in seen.stdout:
         return None
-    made = subprocess.run([binary, "generate", "--model", out, "--chat", "--no-think", "--fast-cpu", "-n", "60", "--temp", "0",
+    made = subprocess.run([binary, "generate", "--model", out, "--chat", *quick(seen.stdout), "-n", "60", "--temp", "0",
                            "--prompt", PROMPT], capture_output=True, text=True, errors="replace")
     print(made.stdout, made.stderr, flush=True)
     if made.returncode or len(made.stdout.strip()) < 20:
@@ -147,7 +152,7 @@ def card(src, rev, info, quant, file, size, sha, target, facts, sample):
 
 ```sh
 {get}
-./emeraldstrata generate --model {file} --chat --no-think --fast-cpu -n 400 --prompt "{PROMPT}"
+./emeraldstrata generate --model {file} --chat {" ".join(quick(facts))} -n 400 --prompt "{PROMPT}"
 ```
 
 It is a standard GGUF file, so other GGUF tools can read it too."""
