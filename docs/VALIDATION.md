@@ -143,6 +143,8 @@ The page is now a short `index.html` that loads its style and script from this r
 
 With 0.1.6, `google/gemma-4-E2B-it` was converted to Q4_K_M by the same job, started through the API and without publishing: 4 min 10 s on `cpu-upgrade`, and the new file answered in EmeraldStrata 0.1.6. This conversion needs more than 15 GB of memory: it was stopped for that reason on a machine of that size. The public Space and the page on thox.ai were opened in Chrome, signed out, at 430 px: both say that Gemma 4 E2B runs and offer its 21 files.
 
+With 0.1.7, `meta-models/Muse-Glimmer-1.5-30B` was converted to Q4_K_M by the same job, started through the API and without publishing: 8 min 54 s on `cpu-xl`. The new file is 16.94 GB, and it named the planets in order in EmeraldStrata 0.1.7, at 3.27 tokens a second on that machine. The public Space and the page on thox.ai were opened in Chrome, signed out, at 430 px: both say that Muse Glimmer runs. For GLM-5.3 the job now leaves out `--no-think`, which this engine refuses there. That was checked on the command it builds; no GLM model was converted.
+
 ### The 0.1.3 release files
 
 Built from commit `ec230799`, which carries the tag `v0.1.3`.
