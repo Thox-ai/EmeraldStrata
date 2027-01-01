@@ -8,7 +8,7 @@ There are three cases. Find yours with `emeraldstrata info MODEL.gguf`.
 | The family runs, but there is no GGUF file | [Convert it](#convert-a-model) |
 | `unsupported architecture`, or `does not run ... yet` | [Add the family](#add-a-model-family) to the engine. Converting cannot help |
 
-Families that run: Gemma 4 (text), DeepSeek V4.1 (text), Qwen4, Qwen3.5 to Qwen3.8 (text), Qwen3, Qwen3 MoE, Qwen3-Next, MiniCPM5 MoE and Recursive Flint. A model may come in several files: pass the one that ends in `-00001-of-` and the number of parts.
+Families that run: GLM-5.3-Flash, Muse Glimmer (text), Gemma 4 (text), DeepSeek V4.1 (text), Qwen4, Qwen3.5 to Qwen3.8 (text), Qwen3, Qwen3 MoE, Qwen3-Next, MiniCPM5 MoE and Recursive Flint. A model may come in several files: pass the one that ends in `-00001-of-` and the number of parts.
 
 ## Convert a model
 

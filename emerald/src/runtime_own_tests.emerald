@@ -284,6 +284,122 @@ priv fn family_deepseek() -> Vec<u8> {
     family_bytes(m, tensors)
 }
 
+// A delta layer, latent layers that soon read a choice of rows, and a NextN
+// block that stays unused.
+priv fn family_glm() -> Vec<u8> {
+    let m = family_new("glm5-next")
+    family_u32(mut m, "block_count", 4)
+    family_u32(mut m, "nextn_predict_layers", 1)
+    family_u32(mut m, "embedding_length", 8)
+    family_u32(mut m, "attention.head_count", 64)
+    family_u32(mut m, "feed_forward_length", 10)
+    family_u32(mut m, "leading_dense_block_count", 1)
+    family_u32(mut m, "ssm.conv_kernel", 3)
+    family_u32(mut m, "kda.head_dim", 128)
+    family_u32(mut m, "attention.q_lora_rank", 6)
+    family_u32(mut m, "attention.kv_lora_rank", 4)
+    family_u32(mut m, "attention.key_length_mla", 2)
+    family_u32(mut m, "attention.value_length_mla", 2)
+    family_u32(mut m, "attention.indexer.head_count", 2)
+    family_u32(mut m, "attention.indexer.key_length", 2)
+    family_u32(mut m, "attention.indexer.top_k", 4)
+    family_u32(mut m, "attention.indexer.kpool", 2)
+    family_u32(mut m, "context_length", 64)
+    family_u32(mut m, "hyper_connection.count", 4)
+    family_u32(mut m, "hyper_connection.sinkhorn_iterations", 5)
+    family_u32(mut m, "expert_count", 3)
+    family_u32(mut m, "expert_used_count", 2)
+    family_u32(mut m, "expert_feed_forward_length", 6)
+    family_u32(mut m, "expert_shared_feed_forward_length", 6)
+    family_u32(mut m, "expert_shared_count", 1)
+    family_u32(mut m, "expert_gating_func", 2)
+    family_u32(mut m, "expert_weights_norm", 1)
+    family_f32(mut m, "attention.layer_norm_rms_epsilon", 0.000001)
+    family_f32(mut m, "attention.layer_norm_epsilon", 0.00001)
+    family_f32(mut m, "kda.gate_lower_bound", -4.0)
+    family_f32(mut m, "hyper_connection.epsilon", 0.000001)
+    family_f32(mut m, "expert_weights_scale", 1.5)
+    family_u32s(mut m, "attention.head_count_kv", [0, 1, 1, 1])
+    family_f32s(mut m, "swiglu_clamp_exp", [0.5, 0.5, 0.5, 0.5])
+    family_f32s(mut m, "swiglu_clamp_shexp", [0.5, 0.5, 0.5, 0.5])
+    let tensors: [(str, [u64])] = [
+        ("token_embd.weight", [8, 12]), ("output_norm.weight", [8]), ("output.weight", [8, 12]), ("blk.0.attn_norm.weight", [8]),
+        ("blk.0.ffn_norm.weight", [8]), ("blk.0.hc_attn_fn.weight", [32, 24]), ("blk.0.hc_attn_base.weight", [24]),
+        ("blk.0.hc_attn_scale.weight", [3]), ("blk.0.hc_ffn_fn.weight", [32, 24]), ("blk.0.hc_ffn_base.weight", [24]),
+        ("blk.0.hc_ffn_scale.weight", [3]), ("blk.0.attn_q.weight", [8, 8192]), ("blk.0.attn_k.weight", [8, 8192]),
+        ("blk.0.attn_v.weight", [8, 8192]), ("blk.0.attn_output.weight", [8192, 8]), ("blk.0.ssm_a", [64]), ("blk.0.ssm_beta.weight", [8, 64]),
+        ("blk.0.ssm_conv1d_q.weight", [3, 1, 8192]), ("blk.0.ssm_conv1d_k.weight", [3, 1, 8192]), ("blk.0.ssm_conv1d_v.weight", [3, 1, 8192]),
+        ("blk.0.ssm_dt.bias", [8192]), ("blk.0.ssm_f_a.weight", [8, 128]), ("blk.0.ssm_f_b.weight", [128, 8192]), ("blk.0.ssm_g_a.weight", [8, 128]),
+        ("blk.0.ssm_g_b.weight", [128, 8192]), ("blk.0.ssm_norm.weight", [128]), ("blk.0.ffn_gate.weight", [8, 10]), ("blk.0.ffn_up.weight", [8, 10]),
+        ("blk.0.ffn_down.weight", [10, 8]), ("blk.1.attn_norm.weight", [8]), ("blk.1.ffn_norm.weight", [8]), ("blk.1.hc_attn_fn.weight", [32, 24]),
+        ("blk.1.hc_attn_base.weight", [24]), ("blk.1.hc_attn_scale.weight", [3]), ("blk.1.hc_ffn_fn.weight", [32, 24]),
+        ("blk.1.hc_ffn_base.weight", [24]), ("blk.1.hc_ffn_scale.weight", [3]), ("blk.1.attn_q_a.weight", [8, 6]),
+        ("blk.1.attn_q_a_norm.weight", [6]), ("blk.1.attn_q_b.weight", [6, 128]), ("blk.1.attn_kv_a_mqa.weight", [8, 4]),
+        ("blk.1.attn_kv_a_norm.weight", [4]), ("blk.1.attn_k_b.weight", [2, 4, 64]), ("blk.1.attn_v_b.weight", [4, 2, 64]),
+        ("blk.1.attn_output.weight", [128, 8]), ("blk.1.indexer.attn_k.weight", [8, 2]), ("blk.1.indexer.attn_q_b.weight", [6, 4]),
+        ("blk.1.indexer.k_norm.weight", [2]), ("blk.1.indexer.k_norm.bias", [2]), ("blk.1.indexer.proj.weight", [8, 2]),
+        ("blk.1.indexer_compressor_ape.weight", [2, 2]), ("blk.1.indexer_compressor_gate.weight", [8, 2]), ("blk.1.ffn_gate_inp.weight", [8, 3]),
+        ("blk.1.exp_probs_b.bias", [3]), ("blk.1.ffn_gate_exps.weight", [8, 6, 3]), ("blk.1.ffn_up_exps.weight", [8, 6, 3]),
+        ("blk.1.ffn_down_exps.weight", [6, 8, 3]), ("blk.1.ffn_gate_shexp.weight", [8, 6]), ("blk.1.ffn_up_shexp.weight", [8, 6]),
+        ("blk.1.ffn_down_shexp.weight", [6, 8]), ("blk.2.attn_norm.weight", [8]), ("blk.2.ffn_norm.weight", [8]),
+        ("blk.2.hc_attn_fn.weight", [32, 24]), ("blk.2.hc_attn_base.weight", [24]), ("blk.2.hc_attn_scale.weight", [3]),
+        ("blk.2.hc_ffn_fn.weight", [32, 24]), ("blk.2.hc_ffn_base.weight", [24]), ("blk.2.hc_ffn_scale.weight", [3]),
+        ("blk.2.attn_q_a.weight", [8, 6]), ("blk.2.attn_q_a_norm.weight", [6]), ("blk.2.attn_q_b.weight", [6, 128]),
+        ("blk.2.attn_kv_a_mqa.weight", [8, 4]), ("blk.2.attn_kv_a_norm.weight", [4]), ("blk.2.attn_k_b.weight", [2, 4, 64]),
+        ("blk.2.attn_v_b.weight", [4, 2, 64]), ("blk.2.attn_output.weight", [128, 8]), ("blk.2.indexer.attn_k.weight", [8, 2]),
+        ("blk.2.indexer.attn_q_b.weight", [6, 4]), ("blk.2.indexer.k_norm.weight", [2]), ("blk.2.indexer.k_norm.bias", [2]),
+        ("blk.2.indexer.proj.weight", [8, 2]), ("blk.2.indexer_compressor_ape.weight", [2, 2]), ("blk.2.indexer_compressor_gate.weight", [8, 2]),
+        ("blk.2.ffn_gate_inp.weight", [8, 3]), ("blk.2.exp_probs_b.bias", [3]), ("blk.2.ffn_gate_exps.weight", [8, 6, 3]),
+        ("blk.2.ffn_up_exps.weight", [8, 6, 3]), ("blk.2.ffn_down_exps.weight", [6, 8, 3]), ("blk.2.ffn_gate_shexp.weight", [8, 6]),
+        ("blk.2.ffn_up_shexp.weight", [8, 6]), ("blk.2.ffn_down_shexp.weight", [6, 8]), ("blk.3.attn_norm.weight", [8]),
+        ("blk.3.ffn_norm.weight", [8]), ("blk.3.attn_q_a.weight", [8, 6]), ("blk.3.attn_q_a_norm.weight", [6]), ("blk.3.attn_q_b.weight", [6, 128]),
+        ("blk.3.attn_kv_a_mqa.weight", [8, 4]), ("blk.3.attn_kv_a_norm.weight", [4]), ("blk.3.attn_k_b.weight", [2, 4, 64]),
+        ("blk.3.attn_v_b.weight", [4, 2, 64]), ("blk.3.attn_output.weight", [128, 8]), ("blk.3.indexer.attn_k.weight", [8, 2]),
+        ("blk.3.indexer.attn_q_b.weight", [6, 4]), ("blk.3.indexer.k_norm.weight", [2]), ("blk.3.indexer.k_norm.bias", [2]),
+        ("blk.3.indexer.proj.weight", [8, 2]), ("blk.3.indexer_compressor_ape.weight", [2, 2]), ("blk.3.indexer_compressor_gate.weight", [8, 2]),
+        ("blk.3.ffn_gate_inp.weight", [8, 3]), ("blk.3.exp_probs_b.bias", [3]), ("blk.3.ffn_gate_exps.weight", [8, 6, 3]),
+        ("blk.3.ffn_up_exps.weight", [8, 6, 3]), ("blk.3.ffn_down_exps.weight", [6, 8, 3]), ("blk.3.ffn_gate_shexp.weight", [8, 6]),
+        ("blk.3.ffn_up_shexp.weight", [8, 6]), ("blk.3.ffn_down_shexp.weight", [6, 8]), ("blk.3.nextn.eh_proj.weight", [16, 8]),
+        ("blk.3.nextn.enorm.weight", [8]), ("blk.3.nextn.hnorm.weight", [8]), ("blk.3.nextn.shared_head_norm.weight", [8]),
+    ]
+    family_bytes(m, tensors)
+}
+
+// Gated attention, with and without a window.
+priv fn family_muse() -> Vec<u8> {
+    let m = family_new("muse-glimmer")
+    family_u32(mut m, "block_count", 3)
+    family_u32(mut m, "embedding_length", 8)
+    family_u32(mut m, "feed_forward_length", 10)
+    family_u32(mut m, "attention.head_count", 4)
+    family_u32(mut m, "attention.head_count_kv", 2)
+    family_u32(mut m, "attention.key_length", 4)
+    family_u32(mut m, "attention.value_length", 4)
+    family_u32(mut m, "attention.sliding_window", 3)
+    family_u32(mut m, "context_length", 64)
+    family_bools(mut m, "attention.sliding_window_pattern", [true, false, true])
+    family_f32(mut m, "attention.layer_norm_rms_epsilon", 0.00001)
+    family_f32(mut m, "rope.freq_base", 10000.0)
+    family_f32(mut m, "logit_scale", 0.5)
+    family_f32(mut m, "final_logit_softcapping", 30.0)
+    let tensors: [(str, [u64])] = [
+        ("token_embd.weight", [8, 12]), ("output_norm.weight", [8]), ("output.weight", [8, 12]), ("blk.0.attn_norm.weight", [8]),
+        ("blk.0.post_attention_norm.weight", [8]), ("blk.0.ffn_norm.weight", [8]), ("blk.0.post_ffw_norm.weight", [8]),
+        ("blk.0.attn_q_norm.weight", [4]), ("blk.0.attn_k_norm.weight", [4]), ("blk.0.attn_q.weight", [8, 16]), ("blk.0.attn_k.weight", [8, 8]),
+        ("blk.0.attn_v.weight", [8, 8]), ("blk.0.attn_gate.weight", [8, 16]), ("blk.0.attn_output.weight", [16, 8]),
+        ("blk.0.ffn_gate.weight", [8, 10]), ("blk.0.ffn_up.weight", [8, 10]), ("blk.0.ffn_down.weight", [10, 8]), ("blk.1.attn_norm.weight", [8]),
+        ("blk.1.post_attention_norm.weight", [8]), ("blk.1.ffn_norm.weight", [8]), ("blk.1.post_ffw_norm.weight", [8]),
+        ("blk.1.attn_q_norm.weight", [4]), ("blk.1.attn_k_norm.weight", [4]), ("blk.1.attn_q.weight", [8, 16]), ("blk.1.attn_k.weight", [8, 8]),
+        ("blk.1.attn_v.weight", [8, 8]), ("blk.1.attn_gate.weight", [8, 16]), ("blk.1.attn_output.weight", [16, 8]),
+        ("blk.1.ffn_gate.weight", [8, 10]), ("blk.1.ffn_up.weight", [8, 10]), ("blk.1.ffn_down.weight", [10, 8]), ("blk.2.attn_norm.weight", [8]),
+        ("blk.2.post_attention_norm.weight", [8]), ("blk.2.ffn_norm.weight", [8]), ("blk.2.post_ffw_norm.weight", [8]),
+        ("blk.2.attn_q_norm.weight", [4]), ("blk.2.attn_k_norm.weight", [4]), ("blk.2.attn_q.weight", [8, 16]), ("blk.2.attn_k.weight", [8, 8]),
+        ("blk.2.attn_v.weight", [8, 8]), ("blk.2.attn_gate.weight", [8, 16]), ("blk.2.attn_output.weight", [16, 8]),
+        ("blk.2.ffn_gate.weight", [8, 10]), ("blk.2.ffn_up.weight", [8, 10]), ("blk.2.ffn_down.weight", [10, 8]),
+    ]
+    family_bytes(m, tensors)
+}
+
 // The logits of `file` after a prompt and after two more tokens, longer than
 // its attention window, against the oracle's bits.
 priv fn family_check(move file: Vec<u8>, first: [u32], last: [u32]) needs { std.tasks.Tasks } fails { RuntimeError } {
@@ -335,11 +451,35 @@ test "deepseek41 has the oracle's bits" {
     provide { std.tasks.PoolTasks } { family_check(family_deepseek(), first, last)? }
 }
 
+test "glm5-next has the oracle's bits" {
+    let first: [u32; 12] = [
+        0xbf100505, 0x3eb47314, 0x3ea62904, 0x3ec518c6, 0x3f119bd6, 0x3e751bc8,
+        0x3f2409a5, 0x3cc8fb80, 0x3da18f4d, 0x3e0bb10c, 0xbde7ad75, 0x3f5b892d,
+    ]
+    let last: [u32; 12] = [
+        0x3f52263c, 0x3f6de890, 0x3f4620a8, 0x3f8652d3, 0xbf1126bd, 0x3f8a1966,
+        0xbfd0704d, 0xbdd2f1be, 0xbf87fa8c, 0xbf309506, 0x3ebd0778, 0x3f3477fc,
+    ]
+    provide { std.tasks.PoolTasks } { family_check(family_glm(), first, last)? }
+}
+
+test "muse-glimmer has the oracle's bits" {
+    let first: [u32; 12] = [
+        0xbeb44d44, 0x3eb7aed7, 0xbea86685, 0x3f2137e2, 0x3ee9a859, 0xbd86768a,
+        0x3c8a3557, 0x3e321019, 0x3ebe02a0, 0xbd6d509b, 0x3ec58850, 0xbdbf932d,
+    ]
+    let last: [u32; 12] = [
+        0xbf3eab73, 0xbe88b9fe, 0xbf1300ec, 0x3f342bef, 0x3e991d8c, 0xbf347a4a,
+        0xbee92b54, 0x3e547fbe, 0x3ecb5fe4, 0x3efb6ba9, 0x3f0ac766, 0xbe0c64ca,
+    ]
+    provide { std.tasks.PoolTasks } { family_check(family_muse(), first, last)? }
+}
+
 test "a long run forgets old rows and answers like a fresh one" {
     // Both runs see the same tokens; one takes them a few at a time, so that
     // its sliding windows are cut at other places.
     provide { std.tasks.PoolTasks } {
-        for file in [family_gemma_e(), family_deepseek()] {
+        for file in [family_gemma_e(), family_deepseek(), family_glm(), family_muse()] {
             let m = any_load(gguf_parse(file)?, false)?
             let toks: Vec<u64> = [(i * 5 + 1) % 12 for i in 0u64..300]
             let (s1, s2) = (any_state(m, .F32), any_state(m, .F32))
@@ -389,6 +529,8 @@ priv fn any_error(move bytes: Vec<u8>) -> str {
 test "families of their own: what does not load, and why" {
     assert any_error(tiny_gguf("gemma4", "")).starts_with("gemma4: ")
     assert any_error(tiny_gguf("deepseek41", "")).starts_with("deepseek41: ")
+    assert any_error(tiny_gguf("glm5-next", "")).starts_with("glm5-next: ")
+    assert any_error(tiny_gguf("muse-glimmer", "")).starts_with("muse-glimmer: ")
 }
 
 test "info names the facts of the families of their own" {
@@ -401,11 +543,24 @@ test "info names the facts of the families of their own" {
     s = cli_info_text(gguf_parse(family_deepseek())?)?
     assert s.contains("layers        4 (a window of 3 tokens, 1 with n-gram embeddings)\n")
     assert s.contains("runs here     yes, on the CPU, text only\n")
+    s = cli_info_text(gguf_parse(family_glm())?)?
+    assert s.contains("layers        3 (1 delta attention, 2 latent attention)\n") && s.contains("runs here     yes, on the CPU, text only\n")
+    s = cli_info_text(gguf_parse(family_muse())?)?
+    assert s.contains("layers        3 (2 with a window of 3 tokens)\n") && s.contains("runs here     yes, on the CPU, text only\n")
 }
 
 test "chat: the empty thought of gemma4, and deepseek41 without a template" {
     let g = gguf_parse(family_gemma_moe())?
-    assert cli_chat_prompt(g, "Hi", false)?.ends_with("<|turn>model\n<|channel>thought\n<channel|>")
-    let d = cli_chat_prompt(gguf_parse(family_deepseek())?, "Hi", false)?
+    assert cli_chat_prompt(g, "Hi", false, "2027-01-01")?.ends_with("<|turn>model\n<|channel>thought\n<channel|>")
+    let d = cli_chat_prompt(gguf_parse(family_deepseek())?, "Hi", false, "2027-01-01")?
     assert d.contains("Hi") && d.starts_with("<｜begin▁of▁sentence｜>")
+}
+
+test "chat: glm5-next always thinks, and muse-glimmer is told the date" {
+    let glm = gguf_parse(family_glm())?
+    assert cli_chat_prompt(glm, "Hi", true, "2027-01-01")? == "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>"
+    let refused = try { cli_chat_prompt(glm, "Hi", false, "2027-01-01")? } catch { CliFault.Failed { msg } => msg, CliFault.Usage { msg } => msg }
+    assert refused.contains("always thinks")
+    let m = cli_chat_prompt(gguf_parse(family_muse())?, "Hi", false, "2027-01-01")?
+    assert m.contains("2027-01-01") && m.contains("Hi")
 }

@@ -52,7 +52,7 @@ python3 tools/parity.py --emerald ./emeraldstrata \
     --oracle ../oracle/target/release/rustingstrata --synthetic MODEL.gguf
 ```
 
-The Rust `score` command does not take Gemma 4 and DeepSeek. For those, build the small program that asks the Rust engine directly, and name it. `--synthetic` then covers them too:
+The Rust `score` command does not take Gemma 4, DeepSeek, GLM and Muse Glimmer. For those, build the small program that asks the Rust engine directly, and name it. `--synthetic` then covers them too. Build it in that folder: its `.cargo/config.toml` turns on your processor's vector instructions, and without them the Rust engine rounds some last bits differently.
 
 ```sh
 (cd tools/reference && cargo build --release)

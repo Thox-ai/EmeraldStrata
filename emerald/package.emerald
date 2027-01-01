@@ -21,7 +21,7 @@
 
 Package {
     name: "emeraldstrata"
-    version: "0.1.6"
+    version: "0.1.7"
     entry: "emeraldstrata.main"
     // Blood's own regex package, for the pre-tokenizer patterns.
     deps: [Dep { name: "regex", source: .Blood, caps: [] }]

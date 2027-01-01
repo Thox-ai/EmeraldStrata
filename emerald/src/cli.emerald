@@ -11,9 +11,9 @@
 
 namespace emeraldstrata
 
-pub const CLI_VERSION: str = "0.1.6"
+pub const CLI_VERSION: str = "0.1.7"
 
-pub const CLI_USAGE: str = r#"emeraldstrata 0.1.6: GGUF inference in Emerald, on the CPU
+pub const CLI_USAGE: str = r#"emeraldstrata 0.1.7: GGUF inference in Emerald, on the CPU
 Uses RustingStrata by Vasyl Trefilov.
 
 usage:
@@ -210,6 +210,34 @@ priv fn cli_info_deepseek(g: Gguf) -> str fails { CliFault } {
     s
 }
 
+priv fn cli_info_glm(g: Gguf) -> str fails { CliFault } {
+    let c = try { glm_config_from_gguf(g)? } catch {
+        GlmError.Msg { msg } => fail CliFault.Failed { msg: "glm5-next: ${msg}" },
+        GlmError.NotPorted { what } => fail CliFault.Failed { msg: "glm5-next: ${what}" },
+    }
+    let s: str = "architecture  glm5-next\nlayers        ${c.n_layer} (${glm_n_kda(c)} delta attention, ${glm_n_dsa(c)} latent attention)\n"
+    s.push("embedding     ${c.n_embd}, ${c.hc_n} residual streams\n")
+    s.push("heads         ${c.n_head} query, ${c.kda_head_dim} or ${c.k_mla} wide\n")
+    s.push("experts       ${c.n_expert}, ${c.n_used} per token\n")
+    s.push("vocabulary    ${c.n_vocab}\n")
+    s.push(cli_info_tensors(g))
+    s.push(cli_info_runs(g))
+    s
+}
+
+priv fn cli_info_muse(g: Gguf) -> str fails { CliFault } {
+    let c = try { muse_config_from_gguf(g, 0)? } catch { MuseError.Msg { msg } => fail CliFault.Failed { msg: "${MUSE_ARCH}: ${msg}" } }
+    let slid: u64 = 0
+    for w in c.swa { if w { slid = slid + 1 } }
+    let s: str = "architecture  ${MUSE_ARCH}\nlayers        ${c.n_layer} (${slid} with a window of ${c.window} tokens)\n"
+    s.push("embedding     ${c.n_embd}\n")
+    s.push("heads         ${c.n_head} query, ${c.n_head_kv} key/value, ${c.head_dim} wide\n")
+    s.push("vocabulary    ${c.n_vocab}\n")
+    s.push(cli_info_tensors(g))
+    s.push(cli_info_runs(g))
+    s
+}
+
 // Whether a family with its own runtime loads this file.
 priv fn cli_info_runs(g: Gguf) -> str {
     let why: str = try { let _ = any_load(g, false)?; "" } catch { RuntimeError.Msg { msg } => msg }
@@ -220,6 +248,8 @@ priv fn cli_info_runs(g: Gguf) -> str {
 pub fn cli_info_text(g: Gguf) -> str fails { CliFault } {
     if any_arch(g) == GEMMA4_ARCH { return cli_info_gemma4(g)? }
     if any_arch(g) == "deepseek41" { return cli_info_deepseek(g)? }
+    if any_arch(g) == "glm5-next" { return cli_info_glm(g)? }
+    if any_arch(g) == "muse-glimmer" { return cli_info_muse(g)? }
     if rt_foreign_arch(g) is .Some(why) { fail .Failed { msg: why } }
     let c = try { model_config_from_gguf(g)? } catch {
         ConfigError.Unsupported { msg } | ConfigError.Missing { msg } => fail CliFault.Failed { msg: msg },
@@ -314,8 +344,9 @@ priv fn cli_check_id(m: AnyModel, id: u64) fails { CliFault } {
 }
 
 // One user turn in the model's own chat format. Templates the ported table
-// does not know are refused: a guess would change the reply silently.
-pub fn cli_chat_prompt(g: Gguf, user: str, think: bool) -> str fails { CliFault } {
+// does not know are refused: a guess would change the reply silently. `today`
+// is the date as YYYY-MM-DD, which Muse Glimmer's format names.
+pub fn cli_chat_prompt(g: Gguf, user: str, think: bool, today: str) -> str fails { CliFault } {
     if any_arch(g) == GEMMA4_ARCH {
         // The oracle ends every prompt without thinking with an empty thought.
         // The E models were not trained on that and think aloud after it;
@@ -327,6 +358,11 @@ pub fn cli_chat_prompt(g: Gguf, user: str, think: bool) -> str fails { CliFault 
         return p
     }
     if any_arch(g) == "deepseek41" { return chat_template_prompt(ChatTemplate.Ds, [chat_msg_new("user", user)], Vec.new(), think, false, true) }
+    if any_arch(g) == "glm5-next" {
+        if !think { fail .Failed { msg: "GLM-5.3 always thinks before it answers; run without --no-think" } }
+        return glm_chat_prompt([("user", user.clone())])
+    }
+    if any_arch(g) == "muse-glimmer" { return muse_render([muse_msg_new("user", user)], [], muse_effort_for(.Some(think), .None), today) }
     let src = rt_meta_str(g, "tokenizer.chat_template")
     if src is .None { fail .Failed { msg: "the file has no chat template; run without --chat" } }
     chat_template_prompt(chat_template_detect(src), [chat_msg_new("user", user)], Vec.new(), think, false, true)
@@ -348,7 +384,7 @@ pub fn utf8_whole(b: [u8]) -> u64 {
     n
 }
 
-priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
+priv fn cmd_generate(args: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
     let a = cli_split(args, ["--model", "--prompt", "-n", "--kv", "--temp", "--top-k", "--top-p", "--min-p", "--seed"], ["--chat", "--no-think", "--fast-cpu"])?
     cli_no_operands(a)?
     let path = cli_need(a, "--model")?
@@ -363,7 +399,9 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     let g = cli_open(files, paths)?
     let sampler = cli_sampler(a, g.meta)?
     let t = cli_bpe(g)?
-    let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"))? } else { text }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let today: str = now[0..10].clone()
+    let prompt = if a.switches.contains("--chat") { cli_chat_prompt(g, text, !a.switches.contains("--no-think"), today)? } else { text }
     let ids = cli_encode(t, prompt, false)?
     let stop = t.tok.eos.clone()
     if any_arch(g) == GEMMA4_ARCH {
@@ -372,6 +410,12 @@ priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         for i in ids { with_bos.push(i) }
         ids = move with_bos
         for i in cli_encode(t, "<turn|>", false)? { stop.push(i) }
+    }
+    if any_arch(g) == "glm5-next" {
+        // As the oracle does: the next turn's mark ends the reply too.
+        for k in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+            if g.meta.lookup(k) is .Some(v) { if v.as_u64() is .Some(id) { if !stop.contains(id) { stop.push(id) } } }
+        }
     }
     if ids.len() == 0 { fail .Failed { msg: "empty prompt" } }
     let m = cli_load(g, a.switches.contains("--fast-cpu"))?
@@ -409,7 +453,7 @@ pub fn rate(n: u64, ns: u64) -> str {
     "${c / 100}.${if frac < 10 { "0" } else { "" }}${frac}"
 }
 
-pub fn cli_run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
+pub fn cli_run(args: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliFault, std.sys.IoError } {
     if args.len() == 0 { fail .Usage { msg: "no command given" } }
     let rest = args[1..args.len()]
     match args[0].clone() {

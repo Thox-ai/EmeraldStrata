@@ -2,6 +2,17 @@
 
 Newest first. Each entry says what was decided, by whom, and why.
 
+## 2027-01-01: release 0.1.7, speed, GLM and Muse Glimmer (Odette Lark)
+
+Tommy Xaypanya said go on making Gemma 4 as fast as the original, and on the ten families left, starting with Muse Glimmer and GLM.
+
+- **Release after two families, not after ten.** Each family is useful alone, and the speed helps everyone now.
+- **One kernel for a batch, three forms of a decoded row.** A row is decoded once and kept as words, bytes, or bytes with separate signs, whichever its type needs. Every bit stays as it was.
+- **AVX-512 stays out.** The original picks such code at run time. Blood 0.0.26 cannot compile it for ours, and a build for one processor would not run on most computers. That is most of what the 26B Gemma 4 still lacks.
+- **The reference program is built for the processor it runs on.** Without AVX2 the original takes another path, and some last bits change. Its build settings are now in the repository, so nobody compares with the wrong one.
+- **GLM-5.3-Flash ships without a run of the real model.** Its smallest file is 93 GB. Small made-up models agree bit for bit, and the real file's layout and vocabulary load. The limit is stated wherever GLM is listed.
+- **`--no-think` is an error for GLM.** The model always reasons, and ignoring the option would hide that.
+
 ## 2026-12-31: release 0.1.6, Gemma 4 and DeepSeek V4.1 (Odette Lark)
 
 Tommy Xaypanya said go on more model families.

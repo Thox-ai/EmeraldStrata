@@ -10,6 +10,8 @@ It suits people who want to try the Emerald engine, or need logits they can comp
 |---|---|
 | `gemma4` | Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B, text only |
 | `deepseek41` | DeepSeek V4.1 Flash, text only. Its smallest file is 233 GB |
+| `muse-glimmer` | Muse Glimmer 1.5 30B, text only |
+| `glm5-next` | GLM-5.3-Flash. Its smallest file is 93 GB. The real model has not been run here: see [limits](VALIDATION.md#limits) |
 | `qwen4exp` | Qwen4 and Qwen3.8-Flash-Next, text only |
 | `qwen3`, `qwen3moe` | Qwen3 |
 | `qwen3next` | Qwen3-Next |
@@ -53,14 +55,14 @@ Without `--chat` the model continues your text. With it, your text becomes one u
 |---|---|---|
 | `-n N` | Most tokens to generate | 128 |
 | `--chat` | Treat the prompt as a chat message | off |
-| `--no-think` | With `--chat`, ask for a reply without reasoning | off |
+| `--no-think` | With `--chat`, ask for a reply without reasoning. GLM-5.3-Flash always reasons, so it refuses this | off |
 | `--temp T` | Randomness; 0 always picks the likeliest token | the file's, else 0 |
 | `--top-k K` | Choose among the K likeliest tokens | the file's, else all |
 | `--top-p P` | Choose among tokens making up probability P | the file's, else 1 |
 | `--min-p P` | Drop tokens less likely than P times the best | the file's, else 0 |
 | `--seed N` | Same seed, same text | 0 |
-| `--fast-cpu` | Integer arithmetic: replies come several times faster, and the text can differ a little. Gemma 4 and DeepSeek always work this way | off |
-| `--kv f16` | Store the context in half the memory, slightly less precisely. No effect on Gemma 4 and DeepSeek | `f32` |
+| `--fast-cpu` | Integer arithmetic: replies come several times faster, and the text can differ a little. Gemma 4, DeepSeek, GLM and Muse Glimmer always work this way | off |
+| `--kv f16` | Store the context in half the memory, slightly less precisely. No effect on those four | `f32` |
 
 The answer goes to standard output. The speed line goes to standard error, so `> answer.txt` saves only the answer.
 
@@ -99,11 +101,13 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **"this model is in 2 parts and 1 can be read here"**: some files of the model are missing. See [models in several files](#models-in-several-files).
 
-**"there is no ... kernel yet"**: Gemma 4 and DeepSeek files with one of 13 rarer weight types, such as NVFP4 or MXFP4, do not run. Choose another version of the model, such as `Q4_K_M`.
+**"there is no ... kernel yet"**: Gemma 4, DeepSeek, GLM and Muse Glimmer files with one of 13 rarer weight types, such as NVFP4 or MXFP4, do not run. Choose another version of the model, such as `Q4_K_M`.
 
 **"unsupported tokenizer model" or "unsupported pre-tokenizer"**: neither this engine nor the Rust one reads the file's vocabulary format.
 
 **The reply rambles or ignores the question**: add `--chat`. Without it the model only continues text.
+
+**The reply has tags such as `<|message|>` in it**: Muse Glimmer marks the parts of its answer this way, and the command prints them as they are. With `--no-think` it can still reason for a few lines first.
 
 **The reply repeats itself**: greedy output does this with small models. Try `--temp 0.7 --top-p 0.9`.
 
@@ -113,7 +117,7 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **Can I sell a product that uses it?** Yes, including a paid service that answers with it, if you include the line "Uses RustingStrata by Vasyl Trefilov." in its credits. You may not sell EmeraldStrata itself as an inference engine. The [license](../LICENSE.md) has the exact terms.
 
-**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, on the five models we timed, this engine wrote replies faster on four and read prompts faster on three. Gemma 4 is about a quarter to two fifths slower here for now. The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
+**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, on the five models we timed, this engine wrote replies faster on four and read prompts faster on three. Gemma 4 E2B is as fast here. The 26B is about a fifth slower, because the original also has code for newer processors (AVX-512). The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
 
 ## The Rust engine
 

@@ -1,20 +1,20 @@
 # Agent handoff: EmeraldStrata
 
-Last verified: 2026-12-31 by Odette Lark (runtime slice). Earlier entries below are Sadie Weaving's lane, kept as written.
+Last verified: 2027-01-01 by Odette Lark (runtime slice). Earlier entries below are Sadie Weaving's lane, kept as written.
 Policy: THOX-REPO-001 v1.0
 
 ## Now
 
-- Done: the CPU engine runs ten architectures, Qwen4, Gemma 4 and DeepSeek V4.1 included, from one file or several, bit-identical to the Rust oracle. 733 of 733 tests on Linux x86-64 and Apple silicon. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
+- Done: the CPU engine runs twelve architectures, GLM-5.3-Flash and Muse Glimmer included, from one file or several, bit-identical to the Rust oracle. 741 of 741 tests on Linux x86-64 and Apple silicon. Every tokenizer the oracle reads. README, guides, validation report, decisions, queue and graphics
 - In progress: nothing claimed. Before you start, say which files you take on the bridge or in this file; two lanes pushed to `main` on 2026-12-30
-- Released: v0.1.0 to v0.1.6 on 2026-12-30 and 31, marked as pre-releases. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
-- Next: the speed of `runtime_own.emerald` (Gemma 4 writes 4.0 tokens a second where Rust writes 5.4), then items 7 and 5 of [docs/QUEUE.md](../docs/QUEUE.md)
+- Released: v0.1.0 to v0.1.7 from 2026-12-30 to 2027-01-01, marked as pre-releases. The card at `Thox-ai/EmeraldStrata` on Hugging Face links to the GitHub archives, so update it with each release
+- Next: items 7 (eight families) and 5 of [docs/QUEUE.md](../docs/QUEUE.md)
 
 | Path | Role |
 |---|---|
 | `emerald/src/runtime_cpu.emerald` | Load and forward pass; start here |
-| `emerald/src/runtime_own.emerald` | Matrices, rows and dispatch for the families with a forward pass of their own; `runtime_gemma4` and `runtime_deepseek` use it. Start a new family here |
-| `tools/reference/` | A small Rust program that asks the oracle's library for the logits of those families. `parity.py --reference` runs it |
+| `emerald/src/runtime_own.emerald` | Matrices, rows and dispatch for the families with a forward pass of their own; `runtime_gemma4`, `runtime_deepseek`, `runtime_glm` and `runtime_muse` use it. Start a new family here |
+| `tools/reference/` | A small Rust program that asks the oracle's library for the logits of those families. `parity.py --reference` runs it. Build it from its own folder: without the settings in its `.cargo/config.toml` the oracle rounds differently, and every family seems to fail |
 | `emerald/src/cpu_fast.emerald` | The integer kernels behind `--fast-cpu` |
 | `hub/` | The Hugging Face page and conversion job. After a release, update `VERSION` in `engine.js`, and `ENGINE` and `ENGINE_SHA` in `job/convert.py` |
 | https://www.thox.ai/emeraldstrata | The product page, with the model check and converter. Its source is `src/app/emeraldstrata/` and `src/components/emeraldstrata/` in `ttracx/Thox.ai`; its converter comes from `hub/` through `scripts/emeraldstrata/port_converter.py` there. After a release, or a change to `hub/engine.js` or `hub/job/convert.py`, update it as `docs/verification/emeraldstrata-page-2026-12-31.md` there says. The `gh-pages` branch only redirects to it |
@@ -45,7 +45,7 @@ Policy: THOX-REPO-001 v1.0
 |---|---|
 | Description, topics, README, badges, previews, guides, NOTICE | present |
 | LICENSE | present as `LICENSE.md`; upstream's license is required, so there is no THOX license text |
-| Release | present: v0.1.6, a CPU-only preview (notes in `docs/releases/`) |
+| Release | present: v0.1.7, a CPU-only preview (notes in `docs/releases/`) |
 
 ---
 

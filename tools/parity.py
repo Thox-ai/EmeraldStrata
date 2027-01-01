@@ -14,7 +14,7 @@ bit of every logit over a prompt and a continuation. --synthetic also writes
 small random models (needs the `gguf` and `numpy` packages): architectures that
 have no small public file, and one model for each of 20 packed weight types. --tokens-only compares token ids alone, on the
 text set and on every Unicode character, so a file without weights will do (see
-tools/gguf_header.py). The oracle's `score` does not take gemma4 and deepseek41;
+tools/gguf_header.py). The oracle's `score` does not take the families in OWN;
 --reference names the program that gives its logits for them, built with
 `cargo build --release` in tools/reference. --fast-cpu gives that flag to both engines, whose fast
 paths have bits of their own. Exit status: 0 all equal, 1 a difference.
