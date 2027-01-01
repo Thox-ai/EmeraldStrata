@@ -1,0 +1,3 @@
+# As the original builds: without AVX2 it takes other arithmetic, with other last bits.
+[build]
+rustflags = ["-C", "target-cpu=native"]

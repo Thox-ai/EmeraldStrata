@@ -464,10 +464,28 @@ priv fn rank_cmp(pa: f32, a: u64, pb: f32, b: u64) -> Ordering {
 }
 
 // Indices of the `k` largest values, descending; ties go to the lower
-// index. (Full sort in place of the oracle's select_nth + sort; the
-// result is identical.)
+// index. (The oracle selects, then sorts; the result is identical.)
 pub fn top_k(p: [f32], k: u64) -> Vec<u64> {
     if k == 0 { return Vec.new() }
+    if k <= 64 && k < p.len() / 8 {
+        // Few of many: walk the values once, with the best so far in order.
+        let (ids, keys): (Vec<u64>, Vec<u64>) = (Vec.with_capacity(k), Vec.with_capacity(k))
+        for i in 0..p.len() {
+            let key = total_order_key(p[i])
+            if ids.len() == k && key <= keys[k - 1] { continue }
+            // The last place is new, or its value leaves; the rest move down.
+            if ids.len() < k { ids.push(i); keys.push(key) }
+            let at = ids.len() - 1
+            while at > 0 && key > keys[at - 1] {
+                ids[at] = ids[at - 1]
+                keys[at] = keys[at - 1]
+                at = at - 1
+            }
+            ids[at] = i
+            keys[at] = key
+        }
+        return ids
+    }
     let idx: Vec<u64> = Vec.new()
     for i in 0..p.len() { idx.push(i) }
     idx.sort_by({ (a, b) -> Ordering => rank_cmp(p[a], a, p[b], b) })
@@ -1075,6 +1093,18 @@ test "top k matches full sort at the cutoff" {
             let take = if k < n { k } else { n }
             assert top_k(p, k) == ids.slice(0, take)
         }
+    }
+}
+
+test "a few of many are the full sort's first" {
+    // 4,096 values of which many are equal; 40 of them take the one pass.
+    let v: Vec<f32> = [((i * 2654435761) >> 7 & 0x3ff).to_f32() - 500.0 for i in 0..4096u64]
+    let idx: Vec<u64> = [i for i in 0..4096u64]
+    idx.sort_by({ (a, b) -> Ordering => rank_cmp(v[a], a, v[b], b) })
+    for k in [1u64, 2, 40, 64, 65] {
+        let got = top_k(v, k)
+        assert got.len() == k
+        for i in 0..k { assert got[i] == idx[i] }
     }
 }
 

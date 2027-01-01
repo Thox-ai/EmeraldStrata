@@ -74,9 +74,9 @@
 
 namespace emeraldstrata
 
-pub fn glm_silu(x: f32) -> f32 { x / (1.0 + std.f32.exp(-x)) }
+pub fn glm_silu(x: f32) -> f32 { x / (1.0 + expf32(-x)) }
 
-pub fn glm_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+pub fn glm_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + expf32(-x)) }
 
 // x / max(||x||, eps) (ggml l2_norm), over a supplied row.
 pub fn glm_l2_norm(x: [f32], eps: f32) -> Vec<f32> {
@@ -186,7 +186,7 @@ pub fn glm_kda_step(s: [f32], q: [f32], k: [f32], v: [f32], g: [f32], beta_raw: 
         let kv: Vec<f32> = Vec.new()
         for _ in 0..hd { kv.push(0.0) }
         for i in 0..hd {
-            let e = std.f32.exp(g[h * hd + i])
+            let e = expf32(g[h * hd + i])
             for j in 0..hd {
                 let at = (h * hd + i) * hd + j
                 st[at] = st[at] * e
@@ -236,7 +236,7 @@ pub fn glm_dsa_pooled(ig: [f32], ik: [f32], ape: [f32], kp: u64, hd: u64) -> Vec
         let e: Vec<f32> = Vec.new()
         let z = 0.0f32
         for x in l {
-            let ev = std.f32.exp(x - mx)
+            let ev = expf32(x - mx)
             e.push(ev)
             z = z + ev
         }
@@ -312,7 +312,7 @@ pub fn glm_dsa_attention(qa: [f32], cache: [f32], rows: [u64], kl: u64, scale: f
     for x in sc { if x > mx { mx = x } }
     let z = 0.0f32
     for i in 0..sc.len() {
-        sc[i] = std.f32.exp(sc[i] - mx)
+        sc[i] = expf32(sc[i] - mx)
         z = z + sc[i]
     }
     let acc: Vec<f32> = Vec.new()

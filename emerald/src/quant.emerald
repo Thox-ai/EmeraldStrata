@@ -161,6 +161,13 @@ priv fn bf16_at(b: [u8], o: u64) -> f32 {
     std.f32.from_bits(bits.to_u32() << 16)
 }
 
+// Eight values from bit patterns: a[i], b[i], a[i + 1] and so on.
+@inline(always)
+priv fn bf16_lanes(a: [u32; 8], b: [u32; 8], i: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([std.f32.from_bits(a[i]), std.f32.from_bits(b[i]), std.f32.from_bits(a[i + 1]), std.f32.from_bits(b[i + 1]),
+        std.f32.from_bits(a[i + 2]), std.f32.from_bits(b[i + 2]), std.f32.from_bits(a[i + 3]), std.f32.from_bits(b[i + 3])])
+}
+
 priv fn f32_at(b: [u8], o: u64) -> f32 {
     let bits: u32 = b[o].to_u32() | (b[o + 1].to_u32() << 8) | (b[o + 2].to_u32() << 16) | (b[o + 3].to_u32() << 24)
     std.f32.from_bits(bits)
@@ -829,12 +836,21 @@ pub fn dequant_row(ty: GgmlType, src: [u8], n: u64) -> Vec<f32> {
     // F32 rows (the small Qwen3.5 projections and norms, read on every
     // token) without a match per value.
     if ty == .F32 {
-        for i in 0..n { y[i] = f32_at(src, 4 * i) }
+        for k in 0..n / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load(src, 32 * k), mut y, 8 * k) }
+        for i in n / 8 * 8..n { y[i] = f32_at(src, 4 * i) }
         return y
     }
     // BF16 likewise (Qwen4's PLE key and value, the QSA indexer).
     if ty == .BF16 {
-        for i in 0..n { y[i] = bf16_at(src, 2 * i) }
+        // Each 32 bits hold two values: the even one in the low half.
+        let hi = std.simd.u32x8.splat(0xffff0000)
+        for k in 0..n / 16 {
+            let v = std.simd.u32x8.load(src, 32 * k)
+            let (a, b) = (std.simd.u32x8.to_array(v << std.simd.u32x8.splat(16)), std.simd.u32x8.to_array(v & hi))
+            std.simd.f32x8.store_slice(bf16_lanes(a, b, 0), mut y, 16 * k)
+            std.simd.f32x8.store_slice(bf16_lanes(a, b, 4), mut y, 16 * k + 8)
+        }
+        for i in n / 16 * 16..n { y[i] = bf16_at(src, 2 * i) }
         return y
     }
     let (be, bb) = (ggml_block_elems(ty), ggml_block_bytes(ty))

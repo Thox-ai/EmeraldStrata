@@ -1,0 +1,155 @@
+// EmeraldStrata — emerald/src/runtime_muse.emerald
+//
+// Muse Glimmer 1.5 on the CPU: a dense transformer with gated attention, norms
+// before and after each sublayer, three layers with a sliding window to each
+// one that sees all of the text, and a soft limit on the logits. Text only.
+//
+// Emerald port of the host path of upstream RustingStrata
+// src/muse_glimmer/forward.rs (v1.9.1, upstream HEAD
+// ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port: Copyright (c) 2026 THOX.ai LLC, distributed under the same
+// RustingStrata License 1.0 (see NOTICE.md).
+//
+// The configuration and the small formulas are in muse_glimmer_forward. A
+// batch of vectors lies end to end, token after token.
+
+namespace emeraldstrata
+
+pub struct MuseLayer {
+    pub attn_norm: Vec<f32>,
+    pub q: OwnMat,
+    pub k: OwnMat,
+    pub v: OwnMat,
+    pub open: OwnMat,
+    pub out: OwnMat,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: OwnMat,
+    pub up: OwnMat,
+    pub down: OwnMat,
+    pub post_ffw_norm: Vec<f32>,
+}
+
+pub struct MuseModel {
+    pub cfg: MuseConfig,
+    pub w: RtFiles,
+    pub layers: Vec<MuseLayer>,
+    pub embd: OwnMat,
+    pub out_norm: Vec<f32>,
+    pub head: OwnMat,
+}
+
+pub struct MuseState { pub caches: Vec<G4Cache>, pub pos: u64 }
+
+pub fn muse_load(g: Gguf) -> MuseModel fails { RuntimeError } {
+    let c = try { muse_config_from_gguf(g, 0)? } catch { MuseError.Msg { msg } => fail RuntimeError.Msg { msg: "${MUSE_ARCH}: ${msg}" } }
+    let w = rt_files(g)
+    let n = c.n_embd
+    let layers: Vec<MuseLayer> = Vec.new()
+    for il in 0..c.n_layer {
+        let p = "blk.${il}."
+        let (qw, kw, hd) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim, c.head_dim)
+        layers.push(MuseLayer {
+            attn_norm: own_vec(g, w, "${p}attn_norm.weight", n)?,
+            q: own_mat(g, "${p}attn_q.weight", n, qw)?,
+            k: own_mat(g, "${p}attn_k.weight", n, kw)?,
+            v: own_mat(g, "${p}attn_v.weight", n, kw)?,
+            open: own_mat(g, "${p}attn_gate.weight", n, qw)?,
+            out: own_mat(g, "${p}attn_output.weight", qw, n)?,
+            q_norm: own_vec(g, w, "${p}attn_q_norm.weight", hd)?,
+            k_norm: own_vec(g, w, "${p}attn_k_norm.weight", hd)?,
+            post_attn_norm: own_vec(g, w, "${p}post_attention_norm.weight", n)?,
+            ffn_norm: own_vec(g, w, "${p}ffn_norm.weight", n)?,
+            gate: own_mat(g, "${p}ffn_gate.weight", n, c.n_ff)?,
+            up: own_mat(g, "${p}ffn_up.weight", n, c.n_ff)?,
+            down: own_mat(g, "${p}ffn_down.weight", c.n_ff, n)?,
+            post_ffw_norm: own_vec(g, w, "${p}post_ffw_norm.weight", n)?,
+        })
+    }
+    let embd = own_mat(g, "token_embd.weight", n, c.n_vocab)?
+    let out_norm = own_vec(g, w, "output_norm.weight", n)?
+    let head = own_mat(g, "output.weight", n, c.n_vocab)?
+    MuseModel { cfg: c, w: w, layers: layers, embd: embd, out_norm: out_norm, head: head }
+}
+
+pub fn muse_state(m: MuseModel) -> MuseState {
+    MuseState { caches: [G4Cache { k: Vec.new(), v: Vec.new(), from: 0 } for _ in 0..m.cfg.n_layer], pos: 0 }
+}
+
+// The norm of each head in `x`, `per` values a token, and in the layers with a
+// window its rotation by the token's angles.
+priv fn muse_heads(mut x: Vec<f32>, per: u64, hd: u64, weight: [f32], eps: f32, angles: Vec<(f32, f32)>, roped: bool) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x.view_of_mut(), per, |t: u64, mut o: [f32]| -> () {
+        for h in 0..per / hd {
+            let r = ds_rms_norm_w(o[h * hd..h * hd + hd], weight, eps)
+            if roped { muse_rotate(mut r, angles[t * (hd / 2)..(t + 1) * (hd / 2)]) }
+            for i in 0..hd { o[h * hd + i] = r[i] }
+        }
+    })
+}
+
+priv fn muse_attention(m: MuseModel, mut st: MuseState, il: u64, h: [f32], angles: Vec<(f32, f32)>, nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    let (nkv, hd, p0) = (c.n_head_kv, c.head_dim, st.pos)
+    let (qw, kw, rep) = (c.n_head * hd, nkv * hd, c.n_head / nkv)
+    let q = own_mm(m.w, l.q, h, nt)
+    let k = own_mm(m.w, l.k, h, nt)
+    muse_heads(mut q, qw, hd, l.q_norm, c.eps, angles, c.rope[il])
+    muse_heads(mut k, kw, hd, l.k_norm, c.eps, angles, c.rope[il])
+    for x in k { st.caches[il].k.push(x) }
+    for x in own_mm(m.w, l.v, h, nt) { st.caches[il].v.push(x) }
+    let (ck, cv, from) = (st.caches[il].k.view_of(), st.caches[il].v.view_of(), st.caches[il].from)
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let o: Vec<f32> = Vec.filled(nt * qw, 0.0)
+    // Each task: the query heads of one token that read the same key head.
+    std.tasks.par_for_chunks_mut(mut o.view_of_mut(), rep * hd, |gi: u64, mut og: [f32]| -> () {
+        let (end, kh) = (p0 + gi / nkv + 1, gi % nkv)
+        let lo = if c.swa[il] && end > c.window { std.num.max(end - c.window, from) } else { from }
+        for r in 0..rep { own_attend(q[(gi * rep + r) * hd..(gi * rep + r + 1) * hd], ck, cv, lo - from, end - from, kw, kh * hd, scale, mut og[r * hd..r * hd + hd]) }
+    })
+    let open = own_mm(m.w, l.open, h, nt)
+    for i in 0..o.len() { o[i] = o[i] * sigmoid(open[i]) }
+    own_mm(m.w, l.out, o, nt)
+}
+
+// Run `tokens` as one batch. Returns the last one's vector, before the last norm.
+priv fn muse_hidden(m: MuseModel, mut st: MuseState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let (n, nt) = (c.n_embd, tokens.len())
+    let x: Vec<f32> = Vec.with_capacity(nt * n)
+    for t in tokens { for v in ds_rms_norm(own_row(m.w, m.embd, t), c.eps) { x.push(v) } }
+    let angles = muse_rope_table(st.pos, nt, c.head_dim, c.rope_base)
+    for il in 0..c.n_layer {
+        let l = m.layers[il]
+        let a = muse_attention(m, mut st, il, own_norms(x, l.attn_norm, c.eps), angles, nt)
+        own_add(mut x, own_norms(a, l.post_attn_norm, c.post_eps))
+        let f = own_gated(m.w, l.gate, l.up, l.down, own_norms(x, l.ffn_norm, c.eps), nt, OwnAct.Silu)
+        own_add(mut x, own_norms(f, l.post_ffw_norm, c.post_eps))
+    }
+    st.pos = st.pos + nt
+    for il in 0..c.n_layer {
+        let k = st.caches[il]
+        if !c.swa[il] || st.pos - k.from <= c.window + 256 { continue }
+        let kw = c.n_head_kv * c.head_dim
+        let drop = st.pos - k.from - c.window
+        st.caches[il] = G4Cache { k: k.k.slice(drop * kw, k.k.len()), v: k.v.slice(drop * kw, k.v.len()), from: k.from + drop }
+    }
+    x.slice((nt - 1) * n, nt * n)
+}
+
+// Feed `tokens` and return the logits after the last one.
+pub fn muse_feed(m: MuseModel, mut st: MuseState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y: Vec<f32> = Vec.new()
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(RT_BATCH, tokens.len() - at)
+        y = muse_hidden(m, mut st, tokens[at..at + n])
+        at = at + n
+    }
+    if y.len() == 0 { return y }
+    muse_cap_row(own_mm(m.w, m.head, own_norms(y, m.out_norm, m.cfg.eps), 1), m.cfg.logit_scale, m.cfg.softcap)
+}

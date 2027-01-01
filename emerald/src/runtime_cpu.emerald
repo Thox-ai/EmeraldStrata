@@ -786,6 +786,28 @@ priv fn rt_fast_rows(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32], nt: u64)
     y
 }
 
+// rt_fast_rows for whole blocks, with the `nt` vectors of `x` end to end, and
+// the results too.
+priv fn rt_fast_vectors(w: RtFiles, t: RtMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let qs: Vec<FastX> = [fast_x([]) for _ in 0..nt]
+    std.tasks.par_for_chunks_mut(mut qs.view_of_mut(), 1, |k: u64, mut q: [FastX]| -> () { q[0] = fast_x(x[k * t.cols..(k + 1) * t.cols]) })
+    let y: Vec<f32> = Vec.filled(n * nt, 0.0)
+    let group = rt_group(t.cols * nt)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), group * nt, |ci: u64, mut ys: [f32]| -> () {
+        rt_fast_task(w, t, from + ci * group, Vec.new(), qs, nt, mut ys)
+    })
+    // Each task turns the results of eight tokens.
+    let v: Vec<f32> = Vec.filled(n * nt, 0.0)
+    std.tasks.par_for_chunks_mut(mut v.view_of_mut(), 8 * n, |ci: u64, mut o: [f32]| -> () {
+        let m = o.len() / n
+        for i in 0..n {
+            let r = y[i * nt + 8 * ci..i * nt + 8 * ci + m]
+            for k in 0..m { o[k * n + i] = r[k] }
+        }
+    })
+    v
+}
+
 priv fn rt_whole(t: RtMat) -> bool { fast_has(t.ty) && (t.short || t.cols % 256 == 0) }
 
 // One task of rt_fast_rows: the rows from `row` on that fill `ys`.

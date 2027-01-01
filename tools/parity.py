@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 
-OWN = ("gemma4", "deepseek41")
+OWN = ("gemma4", "deepseek41", "glm5-next", "muse-glimmer")
 TEXTS = [
     "Hello world! It's 2026, and we're testing.",
     "naïve café, Ünïcödé, Ελληνικά, русский текст, עברית, العربية",
@@ -128,7 +128,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--emerald", required=True)
     ap.add_argument("--oracle", required=True)
-    ap.add_argument("--reference", help="the program of tools/reference, for gemma4 and deepseek41")
+    ap.add_argument("--reference", help="the program of tools/reference, for the families with a forward pass of their own")
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--tokens-only", action="store_true")
     ap.add_argument("--fast-cpu", action="store_true")

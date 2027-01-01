@@ -95,7 +95,7 @@ pub fn dsm_load(g: Gguf) -> DsModel fails { RuntimeError } {
     DsModel { cfg: c, w: w, layers: layers, embd: embd, out_norm: out_norm, head: head, engram: engram }
 }
 
-priv fn dsm_hyper(g: Gguf, w: RtFiles, p: str, n: u64) -> DsHyper fails { RuntimeError } {
+pub fn dsm_hyper(g: Gguf, w: RtFiles, p: str, n: u64) -> DsHyper fails { RuntimeError } {
     DsHyper { f: own_mat(g, "${p}_fn.weight", 4 * n, 24)?, scale: own_vec(g, w, "${p}_scale.weight", 3)?, base: own_vec(g, w, "${p}_base.weight", 24)? }
 }
 
@@ -296,58 +296,21 @@ priv fn dsm_attention(m: DsModel, mut st: DsState, il: u64, h: [f32], p0: u64, n
 // ---------------------------------------------------------------------------
 
 // silu(gate) * up, with both limited where the layer has a limit. The oracle
-// has two forms of silu whose last bits differ: gate / (1 + e^-gate), and for
-// the routed experts of a token it runs alone, gate * (1 / (1 + e^-gate)).
-@inline(always)
-priv fn dsm_act1(x: f32, u: f32, limit: f32, alone: bool) -> f32 {
-    if limit > 0.000001 { ds_swiglu_clamp(x, u, limit) } else if alone { x * sigmoid(x) * u } else { x / (1.0 + expf32(-x)) * u }
-}
-
-priv fn dsm_act(gate: [f32], up: [f32], limit: f32) -> Vec<f32> needs { std.tasks.Tasks } {
-    let a: Vec<f32> = Vec.filled(gate.len(), 0.0)
-    std.tasks.par_for_chunks_mut(mut a.view_of_mut(), 1024, |ci: u64, mut o: [f32]| -> () {
-        for i in 0..o.len() {
-            o[i] = dsm_act1(gate[ci * 1024 + i], up[ci * 1024 + i], limit, false)
-        }
-    })
-    a
+// has two forms of silu whose last bits differ: for the routed experts of a
+// token it runs alone, it takes the second (see OwnAct).
+priv fn dsm_act_of(limit: f32, alone: bool) -> OwnAct {
+    if limit > 0.000001 { OwnAct.Clamp { limit: limit } } else if alone { OwnAct.SiluAlone } else { OwnAct.Silu }
 }
 
 // The routed experts and the shared one, for the `nt` normed vectors in `h`.
 priv fn dsm_ffn(m: DsModel, il: u64, h: [f32], nt: u64, alone: bool) -> Vec<f32> needs { std.tasks.Tasks } {
     let c = m.cfg
     let l = m.layers[il]
-    let (n, ff, ne) = (c.n_embd, c.n_ff_exp, c.n_expert)
+    let (ff, ne) = (c.n_ff_exp, c.n_expert)
     let scores = own_mm(m.w, l.router, h, nt)
     let routes: Vec<Vec<(u64, f32)>> = [ds_route(scores[t * ne..t * ne + ne], l.bias, c.n_used, c.weights_norm, c.weights_scale) for t in 0..nt]
-    let parts = own_parts(routes)
-    if nt == 1 {
-        // One expert's products for one token are too small to share out, so
-        // the experts run side by side.
-        let r = routes[0].view_of()
-        let limit = c.clamp_exp[il]
-        std.tasks.par_for_chunks_mut(mut parts[0].view_of_mut(), 1, |j: u64, mut o: [Vec<f32>]| -> () {
-            let g = own_mv_here(m.w, l.gate_exps, ff * r[j].0, ff, h)
-            let u = own_mv_here(m.w, l.up_exps, ff * r[j].0, ff, h)
-            for i in 0..ff { g[i] = dsm_act1(g[i], u[i], limit, alone) }
-            o[0] = own_mv_here(m.w, l.down_exps, n * r[j].0, n, g)
-        })
-    }
-    for e in 0..(if nt == 1 { 0 } else { ne }) {
-        let who = own_choosers(routes, e)
-        if who.len() == 0 { continue }
-        let nw = who.len()
-        let he = own_gather(h, n, who)
-        let a = dsm_act(own_mm_rows(m.w, l.gate_exps, ff * e, ff, he, nw), own_mm_rows(m.w, l.up_exps, ff * e, ff, he, nw), c.clamp_exp[il])
-        let o = own_mm_rows(m.w, l.down_exps, n * e, n, a, nw)
-        for k in 0..nw { parts[who[k].0][who[k].1] = o[k * n..k * n + n].to_vec() }
-    }
-    // Added in each token's own order of preference, as in the oracle.
-    let y: Vec<f32> = Vec.filled(nt * n, 0.0)
-    for t in 0..nt {
-        for j in 0..routes[t].len() { for i in 0..n { y[t * n + i] = y[t * n + i] + routes[t][j].1 * parts[t][j][i] } }
-    }
-    let a = dsm_act(own_mm(m.w, l.gate_sh, h, nt), own_mm(m.w, l.up_sh, h, nt), c.clamp_shexp[il])
+    let y = own_experts(m.w, l.gate_exps, l.up_exps, l.down_exps, ff, routes, h, nt, dsm_act_of(c.clamp_exp[il], nt == 1 && alone))
+    let a = own_act(own_mm(m.w, l.gate_sh, h, nt), own_mm(m.w, l.up_sh, h, nt), dsm_act_of(c.clamp_shexp[il], false))
     own_add(mut y, own_mm(m.w, l.down_sh, a, nt))
     y
 }
@@ -357,20 +320,19 @@ priv fn dsm_ffn(m: DsModel, il: u64, h: [f32], nt: u64, alone: bool) -> Vec<f32>
 // ---------------------------------------------------------------------------
 
 // Each token's coefficients for the sublayer `h`, from its streams.
-priv fn dsm_coeffs(m: DsModel, h: DsHyper, x: [f32], nt: u64) -> Vec<DsHc> needs { std.tasks.Tasks } {
-    let c = m.cfg
-    let w = 4 * c.n_embd
+pub fn dsm_coeffs(files: RtFiles, h: DsHyper, x: [f32], nt: u64, eps: f32, hc_eps: f32, iters: u64) -> Vec<DsHc> needs { std.tasks.Tasks } {
+    let w = x.len() / nt
     let xn: Vec<f32> = Vec.filled(x.len(), 0.0)
     std.tasks.par_for_chunks_mut(mut xn.view_of_mut(), w, |t: u64, mut o: [f32]| -> () {
-        let v = ds_rms_norm(x[t * w..t * w + w], c.eps)
+        let v = ds_rms_norm(x[t * w..t * w + w], eps)
         for i in 0..w { o[i] = v[i] }
     })
-    let mix = own_mm(m.w, h.f, xn, nt)
-    [ds_hc_coeffs(mix[t * 24..t * 24 + 24], h.scale, h.base, c.hc_eps, c.hc_iters) for t in 0..nt]
+    let mix = own_mm(files, h.f, xn, nt)
+    [ds_hc_coeffs(mix[t * 24..t * 24 + 24], h.scale, h.base, hc_eps, iters) for t in 0..nt]
 }
 
 // Each token's streams as one vector, normed.
-priv fn dsm_read(x: [f32], pre: Vec<[f32; 4]>, weight: [f32], eps: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn dsm_read(x: [f32], pre: Vec<[f32; 4]>, weight: [f32], eps: f32) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = weight.len()
     let out: Vec<f32> = Vec.filled(pre.len() * n, 0.0)
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), n, |t: u64, mut o: [f32]| -> () {
@@ -381,7 +343,7 @@ priv fn dsm_read(x: [f32], pre: Vec<[f32; 4]>, weight: [f32], eps: f32) -> Vec<f
 }
 
 // Mix the streams and add the sublayer's outputs `f`.
-priv fn dsm_write(mut x: Vec<f32>, f: [f32], hc: Vec<DsHc>, n: u64) needs { std.tasks.Tasks } {
+pub fn dsm_write(mut x: Vec<f32>, f: [f32], hc: Vec<DsHc>, n: u64) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut x.view_of_mut(), 4 * n, |t: u64, mut o: [f32]| -> () {
         let v = ds_hc_post(f[t * n..t * n + n], o, hc[t])
         for i in 0..4 * n { o[i] = v[i] }
@@ -405,11 +367,11 @@ priv fn dsm_hidden(m: DsModel, mut st: DsState, tokens: [u64], alone: bool) -> V
         let l = m.layers[il]
         if c.engram is .Some(e) && ds_engram_index(c, il) is .Some(slot) { dsm_engram(m, il, e, slot, st.toks, p0, mut x, nt) }
         let h = dsm_read(x, pre, l.attn_norm, c.eps)
-        let a = dsm_coeffs(m, l.hc_attn, x, nt)
+        let a = dsm_coeffs(m.w, l.hc_attn, x, nt, c.eps, c.hc_eps, c.hc_iters)
         dsm_write(mut x, dsm_attention(m, mut st, il, h, p0, nt), a, n)
         let mid: Vec<[f32; 4]> = [k.pre for k in a]
         let hf = dsm_read(x, mid, l.ffn_norm, c.eps)
-        let f = dsm_coeffs(m, l.hc_ffn, x, nt)
+        let f = dsm_coeffs(m.w, l.hc_ffn, x, nt, c.eps, c.hc_eps, c.hc_iters)
         dsm_write(mut x, dsm_ffn(m, il, hf, nt, alone), f, n)
         pre = [k.pre for k in f]
     }

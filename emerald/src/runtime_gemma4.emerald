@@ -188,32 +188,9 @@ priv fn g4_attention(m: G4Model, mut st: G4State, il: u64, h: [f32], nt: u64) ->
     std.tasks.par_for_chunks_mut(mut o.view_of_mut(), rep * hd, |gi: u64, mut og: [f32]| -> () {
         let (pos, kh) = (p0 + gi / nkv, gi % nkv)
         let lo = g4f_attn_lo(pos, swa, c.window)
-        for r in 0..rep { g4_attend(q[(gi * rep + r) * hd..(gi * rep + r + 1) * hd], ck, cv, lo - from, pos + 1 - from, kw, kh * hd, mut og[r * hd..r * hd + hd]) }
+        for r in 0..rep { own_attend(q[(gi * rep + r) * hd..(gi * rep + r + 1) * hd], ck, cv, lo - from, pos + 1 - from, kw, kh * hd, 1.0, mut og[r * hd..r * hd + hd]) }
     })
     own_mm(m.w, l.out, o, nt)
-}
-
-// One query head over rows [lo, hi) of a cache with rows of `kw` values,
-// of which its key head's start at `at`.
-priv fn g4_attend(q: [f32], ck: [f32], cv: [f32], lo: u64, hi: u64, kw: u64, at: u64, mut o: [f32]) {
-    let hd = q.len()
-    let s: Vec<f32> = Vec.with_capacity(hi - lo)
-    let mx = std.f32.NEG_INFINITY
-    for p in lo..hi {
-        let v = fast_float_dot(q, ck[p * kw + at..p * kw + at + hd])
-        if v > mx { mx = v }
-        s.push(v)
-    }
-    let sum: f32 = 0.0
-    for i in 0..s.len() {
-        s[i] = expf32(s[i] - mx)
-        sum = sum + s[i]
-    }
-    for i in 0..s.len() {
-        let v = cv[(lo + i) * kw + at..(lo + i) * kw + at + hd]
-        let a = s[i] / sum
-        for j in 0..hd { o[j] = o[j] + a * v[j] }
-    }
 }
 
 // gelu(gate) * up.

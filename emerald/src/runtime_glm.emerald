@@ -1,0 +1,445 @@
+// EmeraldStrata — emerald/src/runtime_glm.emerald
+//
+// GLM-5.3-Flash on the CPU: four residual streams joined by hyper-connections,
+// layers of Kimi Delta Attention (a running state per head) and layers of
+// latent attention whose index picks blocks of rows, and routed experts.
+// Text only.
+//
+// Emerald port of the host path of upstream RustingStrata src/glm/forward.rs
+// (v1.9.1, upstream HEAD ac53d84a03a0b4cc72eac992d3504fdc473b35a0).
+// Original author: Vasyl Trefilov / RustingStudio. RustingStrata License 1.0.
+// Port: Copyright (c) 2026 THOX.ai LLC, distributed under the same
+// RustingStrata License 1.0 (see NOTICE.md).
+//
+// The configuration is in glm_mod, the small formulas in glm_forward and
+// deepseek_ops. The oracle walks a prompt token by token inside each layer;
+// here a batch shares its matrix products, with the same bits. The trailing
+// NextN block, which only drafts tokens, is not loaded. A batch of vectors
+// lies end to end, token after token.
+
+namespace emeraldstrata
+
+pub struct GlmKda {
+    pub q: OwnMat,
+    pub k: OwnMat,
+    pub v: OwnMat,
+    pub out: OwnMat,
+    // Taps of each stream's convolution: [channel][tap].
+    pub conv: Vec<Vec<f32>>,
+    pub dt_b: Vec<f32>,
+    pub a: Vec<f32>,
+    pub beta: OwnMat,
+    pub f_a: OwnMat,
+    pub f_b: OwnMat,
+    pub g_a: OwnMat,
+    pub g_b: OwnMat,
+    pub norm: Vec<f32>,
+}
+
+pub struct GlmDsa {
+    pub q_a: OwnMat,
+    pub q_a_norm: Vec<f32>,
+    pub q_b: OwnMat,
+    pub kv_a: OwnMat,
+    pub kv_a_norm: Vec<f32>,
+    pub k_b: OwnMat,
+    pub v_b: OwnMat,
+    pub out: OwnMat,
+    // The index over blocks of rows.
+    pub ix_k: OwnMat,
+    pub ix_qb: OwnMat,
+    pub ix_proj: OwnMat,
+    pub ix_gate: OwnMat,
+    pub ix_kn_w: Vec<f32>,
+    pub ix_kn_b: Vec<f32>,
+    pub ix_ape: Vec<f32>,
+}
+
+pub struct GlmLayer {
+    pub attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub hc_attn: DsHyper,
+    pub hc_ffn: DsHyper,
+    // One of the two.
+    pub kda: Option<GlmKda>,
+    pub dsa: Option<GlmDsa>,
+    // The dense layers' matrices, or the shared expert's.
+    pub gate: OwnMat,
+    pub up: OwnMat,
+    pub down: OwnMat,
+    // Absent in the dense layers.
+    pub router: OwnMat,
+    pub bias: Vec<f32>,
+    pub gate_exps: OwnMat,
+    pub up_exps: OwnMat,
+    pub down_exps: OwnMat,
+}
+
+pub struct GlmModel {
+    pub cfg: GlmConfig,
+    pub w: RtFiles,
+    pub layers: Vec<GlmLayer>,
+    pub embd: OwnMat,
+    pub out_norm: Vec<f32>,
+    pub head: OwnMat,
+}
+
+// One head's running state, [key channel][value channel], and room for its
+// outputs over a batch.
+pub struct GlmHead { pub s: Vec<f32>, pub o: Vec<f32> }
+
+// What one layer keeps. Of a delta layer: the last rows of each stream before
+// its convolution, and the heads. Of a latent layer: the rows, and the
+// index's keys, gates and pooled keys.
+pub struct GlmCache {
+    pub hist: Vec<Vec<f32>>,
+    pub heads: Vec<GlmHead>,
+    pub rows: OwnRows,
+    pub ik: Vec<f32>,
+    pub ig: Vec<f32>,
+    pub pooled: Vec<f32>,
+}
+
+pub struct GlmState { pub caches: Vec<GlmCache> }
+
+priv fn glm_fail(e: GlmError) -> RuntimeError {
+    RuntimeError.Msg { msg: match e { .Msg { msg } => "glm5-next: ${msg}", .NotPorted { what } => "glm5-next: ${what}" } }
+}
+
+pub fn glm_load(g: Gguf) -> GlmModel fails { RuntimeError } {
+    let c = try { glm_config_from_gguf(g)? } catch { e => fail glm_fail(e) }
+    if glm_validate(c, g) is .Some(msg) { fail .Msg { msg: "glm5-next: ${msg}" } }
+    if c.n_used == 0 || c.n_used > c.n_expert { fail .Msg { msg: "glm5-next: ${c.n_used} of ${c.n_expert} experts per token" } }
+    if c.conv_k < 2 || c.kpool == 0 { fail .Msg { msg: "glm5-next: a convolution of ${c.conv_k} and blocks of ${c.kpool} rows" } }
+    let w = rt_files(g)
+    let layers: Vec<GlmLayer> = Vec.new()
+    for il in 0..c.n_layer { layers.push(glm_load_layer(g, w, c, il)?) }
+    let embd = own_mat(g, "token_embd.weight", c.n_embd, c.n_vocab)?
+    let out_norm = own_vec(g, w, "output_norm.weight", c.n_embd)?
+    let head = own_mat(g, "output.weight", c.n_embd, c.n_vocab)?
+    GlmModel { cfg: c, w: w, layers: layers, embd: embd, out_norm: out_norm, head: head }
+}
+
+priv fn glm_load_layer(g: Gguf, w: RtFiles, c: GlmConfig, il: u64) -> GlmLayer fails { RuntimeError } {
+    let p = "blk.${il}."
+    let (n, ne, ff) = (c.n_embd, c.n_expert, c.n_ff_exp)
+    let moe = il >= c.n_dense
+    let is_kda = match c.kind[il] { .Kda => true, .Dsa => false }
+    let (s, wide) = if moe { ("_shexp", ff * c.n_shared) } else { ("", c.n_ff) }
+    let none: Vec<f32> = Vec.new()
+    GlmLayer {
+        attn_norm: own_vec(g, w, "${p}attn_norm.weight", n)?,
+        ffn_norm: own_vec(g, w, "${p}ffn_norm.weight", n)?,
+        hc_attn: dsm_hyper(g, w, "${p}hc_attn", n)?,
+        hc_ffn: dsm_hyper(g, w, "${p}hc_ffn", n)?,
+        kda: if is_kda { .Some(glm_load_kda(g, w, c, p)?) } else { .None },
+        dsa: if is_kda { .None } else { .Some(glm_load_dsa(g, w, c, p)?) },
+        gate: own_mat(g, "${p}ffn_gate${s}.weight", n, wide)?,
+        up: own_mat(g, "${p}ffn_up${s}.weight", n, wide)?,
+        down: own_mat(g, "${p}ffn_down${s}.weight", wide, n)?,
+        router: if moe { own_mat(g, "${p}ffn_gate_inp.weight", n, ne)? } else { own_none() },
+        bias: if moe { own_vec(g, w, "${p}exp_probs_b.bias", ne)? } else { none.clone() },
+        gate_exps: if moe { own_mat(g, "${p}ffn_gate_exps.weight", n, ff * ne)? } else { own_none() },
+        up_exps: if moe { own_mat(g, "${p}ffn_up_exps.weight", n, ff * ne)? } else { own_none() },
+        down_exps: if moe { own_mat(g, "${p}ffn_down_exps.weight", ff, n * ne)? } else { own_none() },
+    }
+}
+
+priv fn glm_load_kda(g: Gguf, w: RtFiles, c: GlmConfig, p: str) -> GlmKda fails { RuntimeError } {
+    let (n, nh, hd) = (c.n_embd, c.n_head, c.kda_head_dim)
+    let di = nh * hd
+    GlmKda {
+        q: own_mat(g, "${p}attn_q.weight", n, di)?,
+        k: own_mat(g, "${p}attn_k.weight", n, di)?,
+        v: own_mat(g, "${p}attn_v.weight", n, di)?,
+        out: own_mat(g, "${p}attn_output.weight", di, n)?,
+        conv: [own_vec(g, w, "${p}ssm_conv1d_q.weight", c.conv_k * di)?, own_vec(g, w, "${p}ssm_conv1d_k.weight", c.conv_k * di)?, own_vec(g, w, "${p}ssm_conv1d_v.weight", c.conv_k * di)?],
+        dt_b: own_vec(g, w, "${p}ssm_dt.bias", di)?,
+        a: own_vec(g, w, "${p}ssm_a", nh)?,
+        beta: own_mat(g, "${p}ssm_beta.weight", n, nh)?,
+        f_a: own_mat(g, "${p}ssm_f_a.weight", n, hd)?,
+        f_b: own_mat(g, "${p}ssm_f_b.weight", hd, di)?,
+        g_a: own_mat(g, "${p}ssm_g_a.weight", n, hd)?,
+        g_b: own_mat(g, "${p}ssm_g_b.weight", hd, di)?,
+        norm: own_vec(g, w, "${p}ssm_norm.weight", hd)?,
+    }
+}
+
+priv fn glm_load_dsa(g: Gguf, w: RtFiles, c: GlmConfig, p: str) -> GlmDsa fails { RuntimeError } {
+    let (n, nh, kd, kl, ql, ni) = (c.n_embd, c.n_head, c.k_mla, c.kv_lora, c.q_lora, c.idx_head_dim)
+    GlmDsa {
+        q_a: own_mat(g, "${p}attn_q_a.weight", n, ql)?,
+        q_a_norm: own_vec(g, w, "${p}attn_q_a_norm.weight", ql)?,
+        q_b: own_mat(g, "${p}attn_q_b.weight", ql, nh * kd)?,
+        kv_a: own_mat(g, "${p}attn_kv_a_mqa.weight", n, kl)?,
+        kv_a_norm: own_vec(g, w, "${p}attn_kv_a_norm.weight", kl)?,
+        k_b: own_mat_groups(g, "${p}attn_k_b.weight", kd, kl * nh, nh)?,
+        v_b: own_mat_groups(g, "${p}attn_v_b.weight", kl, c.v_mla * nh, nh)?,
+        out: own_mat(g, "${p}attn_output.weight", nh * c.v_mla, n)?,
+        ix_k: own_mat(g, "${p}indexer.attn_k.weight", n, ni)?,
+        ix_qb: own_mat(g, "${p}indexer.attn_q_b.weight", ql, c.idx_n_head * ni)?,
+        ix_proj: own_mat(g, "${p}indexer.proj.weight", n, c.idx_n_head)?,
+        ix_gate: own_mat(g, "${p}indexer_compressor_gate.weight", n, ni)?,
+        ix_kn_w: own_vec(g, w, "${p}indexer.k_norm.weight", ni)?,
+        ix_kn_b: own_vec(g, w, "${p}indexer.k_norm.bias", ni)?,
+        ix_ape: own_vec(g, w, "${p}indexer_compressor_ape.weight", ni * c.kpool)?,
+    }
+}
+
+pub fn glm_state(m: GlmModel) -> GlmState {
+    let c = m.cfg
+    let caches: Vec<GlmCache> = Vec.new()
+    for il in 0..c.n_layer {
+        let k = GlmCache { hist: Vec.new(), heads: Vec.new(), rows: own_rows(c.kv_lora), ik: Vec.new(), ig: Vec.new(), pooled: Vec.new() }
+        if m.layers[il].kda.is_some() {
+            for _ in 0..3 { k.hist.push(Vec.filled((c.conv_k - 1) * c.n_head * c.kda_head_dim, 0.0)) }
+            for _ in 0..c.n_head { k.heads.push(GlmHead { s: Vec.filled(c.kda_head_dim * c.kda_head_dim, 0.0), o: Vec.new() }) }
+        }
+        caches.push(move k)
+    }
+    GlmState { caches: caches }
+}
+
+// ---------------------------------------------------------------------------
+// Kimi Delta Attention.
+// ---------------------------------------------------------------------------
+
+// One stream's convolution over `raw` and the rows before it, then silu.
+priv fn glm_conv(taps: [f32], mut hist: Vec<f32>, raw: Vec<f32>, ck: u64, di: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let all = hist.clone()
+    for v in raw { all.push(v) }
+    let out: Vec<f32> = Vec.filled(raw.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), di, |t: u64, mut o: [f32]| -> () {
+        let r = all[t * di..(t + ck) * di]
+        for c in 0..di {
+            let acc: f32 = 0.0
+            for k in 0..ck { acc = acc + taps[c * ck + k] * r[k * di + c] }
+            o[c] = glm_silu(acc)
+        }
+    })
+    hist = all.slice(all.len() - (ck - 1) * di, all.len())
+    out
+}
+
+// Each `hd` values divided by their length.
+priv fn glm_unit(mut x: Vec<f32>, hd: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x.view_of_mut(), hd, |_i: u64, mut o: [f32]| -> () {
+        let v = glm_l2_norm(o, 0.000001)
+        for j in 0..hd { o[j] = v[j] }
+    })
+}
+
+// One head over the batch: for each token the state fades, learns the token's
+// value under its key, and answers its query. `q`, `k`, `v` and `g` hold all
+// heads of all tokens; this head's part starts at `at` of each token's `di`.
+@inline(never)
+priv fn glm_head(mut h: GlmHead, q: [f32], k: [f32], v: [f32], g: [f32], beta: [f32], nh: u64, ih: u64, hd: u64, nt: u64) {
+    let di = nh * hd
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    h.o = Vec.filled(nt * hd, 0.0)
+    let kv: Vec<f32> = Vec.filled(hd, 0.0)
+    let d: Vec<f32> = Vec.filled(hd, 0.0)
+    for t in 0..nt {
+        let at = t * di + ih * hd
+        let (qh, kh, vh, gh) = (q[at..at + hd], k[at..at + hd], v[at..at + hd], g[at..at + hd])
+        for j in 0..hd { kv[j] = 0.0 }
+        for i in 0..hd { glm_fade(mut h.s[i * hd..i * hd + hd], expf32(gh[i]), kh[i], mut kv) }
+        for j in 0..hd { d[j] = (vh[j] - kv[j]) * beta[t * nh + ih] }
+        for i in 0..hd { glm_learn(mut h.s[i * hd..i * hd + hd], kh[i], d, qh[i], mut h.o[t * hd..t * hd + hd]) }
+        for j in t * hd..t * hd + hd { h.o[j] = h.o[j] * scale }
+    }
+}
+
+// s = s e, and kv = kv + s k.
+@inline(always)
+priv fn glm_fade(mut s: [f32], e: f32, k: f32, mut kv: [f32]) {
+    let n = s.len()
+    for j in 0..n {
+        let v = s[j] * e
+        s[j] = v
+        kv[j] = kv[j] + v * k
+    }
+}
+
+// s = s + k d, and o = o + s q.
+@inline(always)
+priv fn glm_learn(mut s: [f32], k: f32, d: [f32], q: f32, mut o: [f32]) {
+    for j in 0..s.len() {
+        let v = s[j] + k * d[j]
+        s[j] = v
+        o[j] = o[j] + v * q
+    }
+}
+
+priv fn glm_kda_batch(m: GlmModel, l: GlmKda, mut st: GlmCache, h: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let (nh, hd, ck) = (c.n_head, c.kda_head_dim, c.conv_k)
+    let di = nh * hd
+    let q = glm_conv(l.conv[0], mut st.hist[0], own_mm(m.w, l.q, h, nt), ck, di)
+    let k = glm_conv(l.conv[1], mut st.hist[1], own_mm(m.w, l.k, h, nt), ck, di)
+    let v = glm_conv(l.conv[2], mut st.hist[2], own_mm(m.w, l.v, h, nt), ck, di)
+    glm_unit(mut q, hd)
+    glm_unit(mut k, hd)
+    let g = own_mm(m.w, l.f_b, own_mm(m.w, l.f_a, h, nt), nt)
+    std.tasks.par_for_chunks_mut(mut g.view_of_mut(), di, |_t: u64, mut o: [f32]| -> () {
+        let y = glm_kda_gate(o, l.dt_b, l.a, c.gate_lower_bound, hd)
+        for i in 0..di { o[i] = y[i] }
+    })
+    let beta = own_mm(m.w, l.beta, h, nt)
+    for i in 0..beta.len() { beta[i] = sigmoid(beta[i]) }
+    std.tasks.par_for_chunks_mut(mut st.heads.view_of_mut(), 1, |i: u64, mut o: [GlmHead]| -> () { glm_head(mut o[0], q, k, v, g, beta, nh, i, hd, nt) })
+    let open = own_mm(m.w, l.g_b, own_mm(m.w, l.g_a, h, nt), nt)
+    let y: Vec<f32> = Vec.filled(nt * di, 0.0)
+    let heads = st.heads
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), hd, |i: u64, mut o: [f32]| -> () {
+        let (t, ih) = (i / nh, i % nh)
+        let r = ds_rms_norm_w(heads[ih].o[t * hd..t * hd + hd], l.norm, c.eps)
+        for j in 0..hd { o[j] = r[j] * sigmoid(open[i * hd + j]) }
+    })
+    own_mm(m.w, l.out, y, nt)
+}
+
+// ---------------------------------------------------------------------------
+// Latent attention.
+// ---------------------------------------------------------------------------
+
+// The rows that the token at `pos` reads, as ranges: all of them while there
+// are at most `idx_top_k`, and then the blocks that its index scores best and
+// the rows of the last, unfinished block.
+priv fn glm_ranges(c: GlmConfig, pooled: [f32], iq: [f32], wt: [f32], pos: u64) -> Vec<(u64, u64)> {
+    if pos < c.idx_top_k { return [(0, pos + 1)] }
+    let nv = (pos + 1) / c.kpool
+    let rows = glm_dsa_select_rows(glm_dsa_pool_scores(iq, pooled[0..nv * c.idx_head_dim], wt, c.idx_head_dim, c.idx_n_head), pos, c.kpool, c.idx_top_k)
+    let out: Vec<(u64, u64)> = Vec.new()
+    for r in rows {
+        if out.len() > 0 && out[out.len() - 1].1 == r { out[out.len() - 1] = (out[out.len() - 1].0, r + 1) } else { out.push((r, r + 1)) }
+    }
+    out
+}
+
+priv fn glm_dsa_batch(m: GlmModel, l: GlmDsa, mut st: GlmCache, h: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let (nh, kd, kl, vd) = (c.n_head, c.k_mla, c.kv_lora, c.v_mla)
+    let (hd, kp) = (c.idx_head_dim, c.kpool)
+    let p0 = st.rows.n
+    let qr = own_norms(own_mm(m.w, l.q_a, h, nt), l.q_a_norm, c.eps)
+    let q = own_mm(m.w, l.q_b, qr, nt)
+    let rows = own_norms(own_mm(m.w, l.kv_a, h, nt), l.kv_a_norm, c.eps)
+    let ik = own_mm(m.w, l.ix_k, h, nt)
+    let ig = own_mm(m.w, l.ix_gate, h, nt)
+    for t in 0..nt {
+        own_rows_push(mut st.rows, rows[t * kl..t * kl + kl])
+        for v in glm_dsa_indexer_norm(ik[t * hd..t * hd + hd], l.ix_kn_w, l.ix_kn_b, c.kda_eps) { st.ik.push(v) }
+        for v in ig[t * hd..t * hd + hd] { st.ig.push(v) }
+        let n = p0 + t + 1
+        if n % kp == 0 {
+            let from = (n - kp) * hd
+            for v in glm_dsa_pooled(st.ig[from..n * hd], st.ik[from..n * hd], l.ix_ape, kp, hd) { st.pooled.push(v) }
+        }
+    }
+    let far = p0 + nt > c.idx_top_k
+    let iq: Vec<f32> = if far { own_mm(m.w, l.ix_qb, qr, nt) } else { Vec.new() }
+    let wt: Vec<f32> = if far { own_mm(m.w, l.ix_proj, h, nt) } else { Vec.new() }
+    let (iw, nih) = (c.idx_n_head * hd, c.idx_n_head)
+    let seen: Vec<Vec<(u64, u64)>> = [Vec.new() for _ in 0..nt]
+    let pooled = st.pooled
+    std.tasks.par_for_chunks_mut(mut seen.view_of_mut(), 1, |t: u64, mut o: [Vec<(u64, u64)>]| -> () {
+        o[0] = if far { glm_ranges(c, pooled, iq[t * iw..t * iw + iw], wt[t * nih..t * nih + nih], p0 + t) } else { [(0, p0 + t + 1)] }
+    })
+    // Each head's query in the space of the rows, head after head.
+    let qa: Vec<f32> = Vec.with_capacity(nh * nt * kl)
+    for i in 0..nh { for v in own_mm_rows(m.w, l.k_b, i * kl, kl, glm_head_part(q, i, nh, kd, nt), nt) { qa.push(v) } }
+    let acc: Vec<f32> = Vec.filled(nh * nt * kl, 0.0)
+    let scale = 1.0 / std.f32.sqrt(kd.to_f32())
+    let cache = st.rows
+    std.tasks.par_for_chunks_mut(mut acc.view_of_mut(), kl, |i: u64, mut o: [f32]| -> () {
+        glm_read(cache, seen[i % nt], qa[i * kl..i * kl + kl], scale, mut o)
+    })
+    let out: Vec<f32> = Vec.filled(nt * nh * vd, 0.0)
+    for i in 0..nh {
+        let y = own_mm_rows(m.w, l.v_b, i * vd, vd, acc[i * nt * kl..(i + 1) * nt * kl], nt)
+        for t in 0..nt { for j in 0..vd { out[(t * nh + i) * vd + j] = y[t * vd + j] } }
+    }
+    own_mm(m.w, l.out, out, nt)
+}
+
+// Head `i` of each token's `nh` heads, end to end.
+priv fn glm_head_part(x: [f32], i: u64, nh: u64, d: u64, nt: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(nt * d)
+    for t in 0..nt { for v in x[(t * nh + i) * d..(t * nh + i + 1) * d] { out.push(v) } }
+    out
+}
+
+// The softmax-weighted sum of the rows in `seen` for the query `q`.
+priv fn glm_read(rows: OwnRows, seen: Vec<(u64, u64)>, q: [f32], scale: f32, mut o: [f32]) {
+    let s: Vec<f32> = Vec.new()
+    let mx = std.f32.NEG_INFINITY
+    for (lo, hi) in seen {
+        for v in own_rows_dots(rows, q, lo, hi) {
+            let x = v * scale
+            if x > mx { mx = x }
+            s.push(x)
+        }
+    }
+    let z: f32 = 0.0
+    for i in 0..s.len() {
+        s[i] = expf32(s[i] - mx)
+        z = z + s[i]
+    }
+    let i: u64 = 0
+    for (lo, hi) in seen {
+        for p in lo..hi {
+            own_rows_axpy(rows, p, s[i] / z, mut o)
+            i = i + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The model.
+// ---------------------------------------------------------------------------
+
+priv fn glm_ffn(m: GlmModel, il: u64, h: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let l = m.layers[il]
+    // The dense layers and the shared expert have no limit.
+    if il < c.n_dense { return own_gated(m.w, l.gate, l.up, l.down, h, nt, OwnAct.Silu) }
+    let ne = c.n_expert
+    let scores = own_mm(m.w, l.router, h, nt)
+    let routes: Vec<Vec<(u64, f32)>> = [glm_route_sigmoid(scores[t * ne..t * ne + ne], l.bias, c.n_used, c.weights_norm, c.weights_scale) for t in 0..nt]
+    let y = own_experts(m.w, l.gate_exps, l.up_exps, l.down_exps, c.n_ff_exp, routes, h, nt, OwnAct.Clamp { limit: c.clamp_exp[il] })
+    own_add(mut y, own_gated(m.w, l.gate, l.up, l.down, h, nt, OwnAct.Silu))
+    y
+}
+
+// Run `tokens` as one batch. Returns the last one's vector for the output
+// head, normed.
+priv fn glm_hidden(m: GlmModel, mut st: GlmState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let (n, nt) = (c.n_embd, tokens.len())
+    let x: Vec<f32> = Vec.with_capacity(nt * 4 * n)
+    for t in tokens { for v in glm_hc_expand(own_row(m.w, m.embd, t)) { x.push(v) } }
+    for il in 0..c.n_layer {
+        let l = m.layers[il]
+        let a = dsm_coeffs(m.w, l.hc_attn, x, nt, c.eps, c.hc_eps, c.hc_iters)
+        let h = dsm_read(x, [k.pre for k in a], l.attn_norm, c.eps)
+        let y = if l.kda is .Some(k) { glm_kda_batch(m, k, mut st.caches[il], h, nt) } else if l.dsa is .Some(d) { glm_dsa_batch(m, d, mut st.caches[il], h, nt) } else { Vec.new() }
+        dsm_write(mut x, y, a, n)
+        let f = dsm_coeffs(m.w, l.hc_ffn, x, nt, c.eps, c.hc_eps, c.hc_iters)
+        dsm_write(mut x, glm_ffn(m, il, dsm_read(x, [k.pre for k in f], l.ffn_norm, c.eps), nt), f, n)
+    }
+    let even: [f32; 4] = [0.25, 0.25, 0.25, 0.25]
+    dsm_read(x[(nt - 1) * 4 * n..nt * 4 * n], [even], m.out_norm, c.eps)
+}
+
+// Feed `tokens` and return the logits after the last one.
+pub fn glm_feed(m: GlmModel, mut st: GlmState, tokens: [u64]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y: Vec<f32> = Vec.new()
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(RT_BATCH, tokens.len() - at)
+        y = glm_hidden(m, mut st, tokens[at..at + n])
+        at = at + n
+    }
+    if y.len() == 0 { y } else { own_mm(m.w, m.head, y, 1) }
+}

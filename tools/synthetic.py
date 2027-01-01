@@ -462,6 +462,110 @@ def write_deepseek41(path, *, quant=Q.Q8_0, engram=True, clamp=2.0, shared=1, wi
     return str(path)
 
 
+def write_glm(path, *, quant=Q.Q8_0, top_k=512, seed=400):
+    """A small glm5-next model: delta and latent attention layers, one dense layer, experts, and an unused NextN block."""
+    a, layers, e, heads, hd = "glm5-next", 5, 64, 64, 128
+    ff, ffe, experts, ql, kl, kd, vd, nih, ni, kp, vocab = 96, 64, 12, 32, 64, 32, 32, 2, 16, 4, 600
+    delta, di = [True, False, True, False, False], heads * hd
+    w, rng, add, norm = small_writer(path, a, vocab, seed)
+    for k, v in (("block_count", layers), ("nextn_predict_layers", 1), ("embedding_length", e), ("attention.head_count", heads), ("feed_forward_length", ff),
+                 ("leading_dense_block_count", 1), ("ssm.conv_kernel", 4), ("kda.head_dim", hd), ("attention.q_lora_rank", ql), ("attention.kv_lora_rank", kl),
+                 ("attention.key_length_mla", kd), ("attention.value_length_mla", vd), ("attention.indexer.head_count", nih), ("attention.indexer.key_length", ni),
+                 ("attention.indexer.top_k", top_k), ("attention.indexer.kpool", kp), ("context_length", 4096), ("hyper_connection.count", 4),
+                 ("hyper_connection.sinkhorn_iterations", 20), ("expert_count", experts), ("expert_used_count", 3), ("expert_feed_forward_length", ffe),
+                 ("expert_shared_feed_forward_length", ffe), ("expert_shared_count", 1), ("expert_gating_func", 2), ("expert_weights_norm", 1)):
+        w.add_uint32(f"{a}.{k}", v)
+    for k, v in (("attention.layer_norm_rms_epsilon", 1e-6), ("attention.layer_norm_epsilon", 1e-5), ("kda.gate_lower_bound", -4.0),
+                 ("hyper_connection.epsilon", 1e-6), ("expert_weights_scale", 1.5)):
+        w.add_float32(f"{a}.{k}", v)
+    w.add_array(f"{a}.attention.head_count_kv", [0 if d else 1 for d in delta])
+    w.add_array(f"{a}.swiglu_clamp_exp", [0.4] * layers)
+    w.add_array(f"{a}.swiglu_clamp_shexp", [0.4] * layers)
+    add("token_embd.weight", vocab, e, qt=quant)
+    add("output.weight", vocab, e, qt=quant)
+    norm("output_norm.weight", e)
+    for il in range(layers):
+        p = f"blk.{il}."
+        norm(p + "attn_norm.weight", e)
+        norm(p + "ffn_norm.weight", e)
+        for s in ("attn", "ffn") if il < layers - 1 else ():
+            add(p + f"hc_{s}_fn.weight", 24, 4 * e, qt=quant)
+            add(p + f"hc_{s}_base.weight", 24, std=0.5)
+            add(p + f"hc_{s}_scale.weight", 3, std=0.1, mean=1.0)
+        if delta[il]:
+            for n in "qkv":
+                add(p + f"attn_{n}.weight", di, e, qt=quant)
+                add(p + f"ssm_conv1d_{n}.weight", di, 1, 4, std=0.4)
+            add(p + "attn_output.weight", e, di, qt=quant)
+            add(p + "ssm_a", heads, std=0.2, mean=1.0)
+            add(p + "ssm_beta.weight", heads, e)
+            add(p + "ssm_dt.bias", di, std=1.0)
+            for n in "fg":
+                add(p + f"ssm_{n}_a.weight", hd, e, qt=quant)
+                add(p + f"ssm_{n}_b.weight", di, hd, qt=quant)
+            norm(p + "ssm_norm.weight", hd)
+        else:
+            add(p + "attn_q_a.weight", ql, e, qt=quant)
+            norm(p + "attn_q_a_norm.weight", ql)
+            add(p + "attn_q_b.weight", heads * kd, ql, qt=quant, std=0.3)
+            add(p + "attn_kv_a_mqa.weight", kl, e, qt=quant)
+            norm(p + "attn_kv_a_norm.weight", kl)
+            add(p + "attn_k_b.weight", heads, kl, kd, qt=quant)
+            add(p + "attn_v_b.weight", heads, vd, kl, qt=quant)
+            add(p + "attn_output.weight", e, heads * vd, qt=quant)
+            add(p + "indexer.attn_k.weight", ni, e)
+            add(p + "indexer.attn_q_b.weight", nih * ni, ql)
+            norm(p + "indexer.k_norm.weight", ni)
+            add(p + "indexer.k_norm.bias", ni, std=0.1)
+            add(p + "indexer.proj.weight", nih, e, std=0.5)
+            add(p + "indexer_compressor_ape.weight", kp, ni, std=0.5)
+            add(p + "indexer_compressor_gate.weight", ni, e, std=0.3)
+        if il < 1:
+            for n, r, c in (("gate", ff, e), ("up", ff, e), ("down", e, ff)):
+                add(p + f"ffn_{n}.weight", r, c, qt=quant)
+        else:
+            add(p + "ffn_gate_inp.weight", experts, e, std=0.5)
+            add(p + "exp_probs_b.bias", experts, std=0.1)
+            for n, r, c in (("gate", ffe, e), ("up", ffe, e), ("down", e, ffe)):
+                add(p + f"ffn_{n}_exps.weight", experts, r, c, qt=quant)
+                add(p + f"ffn_{n}_shexp.weight", r, c, qt=quant)
+        if il == layers - 1:
+            add(p + "nextn.eh_proj.weight", e, 2 * e, qt=quant)
+            for n in ("enorm", "hnorm", "shared_head_norm"):
+                norm(p + f"nextn.{n}.weight", e)
+    finish(w)
+    return str(path)
+
+
+def write_muse(path, *, quant=Q.Q8_0, window=16, pattern=None, cap=30.0, seed=500):
+    """A small muse-glimmer model: gated attention, three layers with a window to one without."""
+    a, layers, e, heads, kv, hd, ff, vocab = "muse-glimmer", 5, 96, 8, 2, 32, 544, 600
+    w, rng, add, norm = small_writer(path, a, vocab, seed)
+    for k, v in (("block_count", layers), ("embedding_length", e), ("feed_forward_length", ff), ("attention.head_count", heads), ("attention.head_count_kv", kv),
+                 ("attention.key_length", hd), ("attention.value_length", hd), ("attention.sliding_window", window), ("context_length", 4096)):
+        w.add_uint32(f"{a}.{k}", v)
+    for k, v in (("attention.layer_norm_rms_epsilon", 1e-5), ("rope.freq_base", 1e4), ("logit_scale", 0.4)):
+        w.add_float32(f"{a}.{k}", v)
+    if cap:
+        w.add_float32(f"{a}.final_logit_softcapping", cap)
+    if pattern:
+        w.add_array(f"{a}.attention.sliding_window_pattern", pattern)
+    add("token_embd.weight", vocab, e, qt=quant)
+    add("output.weight", vocab, e, qt=quant, std=0.5)
+    norm("output_norm.weight", e)
+    for il in range(layers):
+        p = f"blk.{il}."
+        for n in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+            norm(p + n + ".weight", e)
+        for n, r, c in (("attn_q", heads * hd, e), ("attn_k", kv * hd, e), ("attn_v", kv * hd, e), ("attn_gate", heads * hd, e),
+                        ("attn_output", e, heads * hd), ("ffn_gate", ff, e), ("ffn_up", ff, e), ("ffn_down", e, ff)):
+            add(p + n + ".weight", r, c, qt=quant)
+        norm(p + "attn_q_norm.weight", hd)
+        norm(p + "attn_k_norm.weight", hd)
+    finish(w)
+    return str(path)
+
+
 # Families with a forward pass of their own.
 OWN = {
     "gemma4 (Q8_0, dense)": (write_gemma4, dict()),
@@ -472,6 +576,12 @@ OWN = {
     "deepseek41 (Q4_1, no n-grams, wide output groups)": (write_deepseek41, dict(quant=Q.Q4_1, engram=False, wide=True)),
     "deepseek41 (BF16, two shared experts, no limits)": (write_deepseek41, dict(quant=Q.BF16, shared=2, clamp=0.0)),
     "deepseek41 (Q5_1)": (write_deepseek41, dict(quant=Q.Q5_1)),
+    "glm5-next (Q8_0)": (write_glm, dict()),
+    "glm5-next (Q4_0, 16 rows read)": (write_glm, dict(quant=Q.Q4_0, top_k=16)),
+    "glm5-next (BF16, 16 rows read)": (write_glm, dict(quant=Q.BF16, top_k=16)),
+    "muse-glimmer (Q8_0)": (write_muse, dict()),
+    "muse-glimmer (Q5_1, another pattern, no limit)": (write_muse, dict(quant=Q.Q5_1, pattern=[False, True, True, False, True], cap=0.0)),
+    "muse-glimmer (BF16)": (write_muse, dict(quant=Q.BF16)),
 }
 
 

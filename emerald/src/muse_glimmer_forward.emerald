@@ -354,7 +354,7 @@ pub fn muse_cap_row(row: [f32], scale: f32, cap: f32) -> Vec<f32> {
     let v: Vec<f32> = Vec.new()
     for x0 in row {
         let x = x0 * scale
-        v.push(if cap > 0.0 { cap * std.f32.tanh(x / cap) } else { x })
+        v.push(if cap > 0.0 { cap * tanhf32(x / cap) } else { x })
     }
     v
 }

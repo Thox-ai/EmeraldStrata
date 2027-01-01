@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
     // Its CPU path, also on a computer with a GPU.
     std::env::set_var("STRATA_DS_GPU", "0");
     std::env::set_var("STRATA_G4_CPU", "1");
+    std::env::set_var("STRATA_GLM_CPU", "1");
     let text = std::fs::read_to_string(&a[2])?;
     let (prompt, cont) = (ids(&text, "prompt")?, ids(&text, "continuation")?);
     anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "prompt and continuation must not be empty");
@@ -47,6 +48,8 @@ fn main() -> anyhow::Result<()> {
     match arch.as_str() {
         "gemma4" => run!(rusting_strata::gemma4::forward::Gemma4Model::new(&g)?, &prompt, &cont, out),
         "deepseek41" => run!(rusting_strata::deepseek::forward::DsModel::new(&g)?, &prompt, &cont, out),
+        "glm5-next" => run!(rusting_strata::glm::forward::GlmModel::new(&g)?, &prompt, &cont, out),
+        "muse-glimmer" => run!(rusting_strata::muse_glimmer::forward::MuseModel::new(&g)?, &prompt, &cont, out),
         other => anyhow::bail!("{other}: the `score` command of rustingstrata takes this family"),
     }
     Ok(())

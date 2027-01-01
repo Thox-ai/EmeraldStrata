@@ -83,7 +83,7 @@ pub fn own_row(w: RtFiles, t: OwnMat, r: u64) -> Vec<f32> {
 // Rows [from, from + n) of `t` times each of the `nt` vectors in `x`, which
 // lie end to end; so do the results.
 pub fn own_mm_rows(w: RtFiles, t: OwnMat, from: u64, n: u64, x: [f32], nt: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let y = if nt == 1 { rt_mm_rows(w, t.m, from, n, own_input(t, x), 1) } else {
+    let y = if nt > 1 && t.m.fast && rt_whole(t.m) { rt_fast_vectors(w, t.m, from, n, x, nt) } else if nt == 1 { rt_mm_rows(w, t.m, from, n, own_input(t, x), 1) } else {
         own_turn(rt_mm_rows(w, t.m, from, n, rt_batch(own_input(t, x), nt), nt), nt)
     }
     if t.scale != 1.0 { for i in 0..y.len() { y[i] = y[i] * t.scale } }
@@ -160,6 +160,68 @@ pub fn own_parts(routes: Vec<Vec<(u64, f32)>>) -> Vec<Vec<Vec<f32>>> {
     parts
 }
 
+// The gated activations of these families, for a gate x and an input u.
+@derive(Copy)
+pub enum OwnAct {
+    // x / (1 + e^-x) * u.
+    Silu,
+    // x * (1 / (1 + e^-x)) * u, whose last bits differ.
+    SiluAlone,
+    // Silu with x at most `limit`, and u within it.
+    Clamp { limit: f32 },
+}
+
+@inline(always)
+pub fn own_act1(a: OwnAct, x: f32, u: f32) -> f32 {
+    match a { .Silu => x / (1.0 + expf32(-x)) * u, .SiluAlone => x * sigmoid(x) * u, .Clamp { limit } => ds_swiglu_clamp(x, u, limit) }
+}
+
+pub fn own_act(gate: [f32], up: [f32], a: OwnAct) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y: Vec<f32> = Vec.filled(gate.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut y.view_of_mut(), 1024, |ci: u64, mut o: [f32]| -> () {
+        for i in 0..o.len() { o[i] = own_act1(a, gate[ci * 1024 + i], up[ci * 1024 + i]) }
+    })
+    y
+}
+
+// down(act(gate h, up h)) for the `nt` vectors in `h`.
+pub fn own_gated(w: RtFiles, gate: OwnMat, up: OwnMat, down: OwnMat, h: [f32], nt: u64, a: OwnAct) -> Vec<f32> needs { std.tasks.Tasks } {
+    own_mm(w, down, own_act(own_mm(w, gate, h, nt), own_mm(w, up, h, nt), a), nt)
+}
+
+// The weighted sum of each token's routed experts, `ff` wide inside.
+pub fn own_experts(w: RtFiles, gate: OwnMat, up: OwnMat, down: OwnMat, ff: u64, routes: Vec<Vec<(u64, f32)>>, h: [f32], nt: u64, a: OwnAct) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ne = gate.m.rows / ff
+    let n = down.m.rows / ne
+    let parts = own_parts(routes)
+    if nt == 1 {
+        // One expert's products for one token are too small to share out, so
+        // the experts run side by side.
+        let r = routes[0].view_of()
+        std.tasks.par_for_chunks_mut(mut parts[0].view_of_mut(), 1, |j: u64, mut o: [Vec<f32>]| -> () {
+            let g = own_mv_here(w, gate, ff * r[j].0, ff, h)
+            let u = own_mv_here(w, up, ff * r[j].0, ff, h)
+            for i in 0..ff { g[i] = own_act1(a, g[i], u[i]) }
+            o[0] = own_mv_here(w, down, n * r[j].0, n, g)
+        })
+    }
+    for e in 0..(if nt == 1 { 0 } else { ne }) {
+        let who = own_choosers(routes, e)
+        if who.len() == 0 { continue }
+        let nw = who.len()
+        let he = own_gather(h, gate.m.cols, who)
+        let v = own_act(own_mm_rows(w, gate, ff * e, ff, he, nw), own_mm_rows(w, up, ff * e, ff, he, nw), a)
+        let o = own_mm_rows(w, down, n * e, n, v, nw)
+        for k in 0..nw { parts[who[k].0][who[k].1] = o[k * n..k * n + n].to_vec() }
+    }
+    // Added in each token's own order of preference, as in the oracle.
+    let y: Vec<f32> = Vec.filled(nt * n, 0.0)
+    for t in 0..nt {
+        for j in 0..routes[t].len() { for i in 0..n { y[t * n + i] = y[t * n + i] + routes[t][j].1 * parts[t][j][i] } }
+    }
+    y
+}
+
 // ---------------------------------------------------------------------------
 // Attention rows.
 // ---------------------------------------------------------------------------
@@ -221,6 +283,30 @@ pub fn own_rows_axpy(c: OwnRows, p: u64, a: f32, mut o: [f32]) {
     for j in 0..o.len() { o[j] = o[j] + a * v[j] }
 }
 
+// One query head over rows [lo, hi) of a cache with rows of `kw` values,
+// of which its key head's start at `at`. The scores are
+// multiplied by `scale`.
+pub fn own_attend(q: [f32], ck: [f32], cv: [f32], lo: u64, hi: u64, kw: u64, at: u64, scale: f32, mut o: [f32]) {
+    let hd = q.len()
+    let s: Vec<f32> = Vec.with_capacity(hi - lo)
+    let mx = std.f32.NEG_INFINITY
+    for p in lo..hi {
+        let v = fast_float_dot(q, ck[p * kw + at..p * kw + at + hd]) * scale
+        if v > mx { mx = v }
+        s.push(v)
+    }
+    let sum: f32 = 0.0
+    for i in 0..s.len() {
+        s[i] = expf32(s[i] - mx)
+        sum = sum + s[i]
+    }
+    for i in 0..s.len() {
+        let v = cv[(lo + i) * kw + at..(lo + i) * kw + at + hd]
+        let a = s[i] / sum
+        for j in 0..hd { o[j] = o[j] + a * v[j] }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A loaded model of any family.
 // ---------------------------------------------------------------------------
@@ -229,6 +315,8 @@ pub enum AnyModel {
     Main { m: RtModel },
     Gemma4 { m: G4Model },
     DeepSeek { m: DsModel },
+    Glm { m: GlmModel },
+    Muse { m: MuseModel },
 }
 
 // The state of a run. Only the member for the model's family is used.
@@ -236,6 +324,8 @@ pub struct AnyState {
     pub main: RtState,
     pub gemma4: G4State,
     pub deepseek: DsState,
+    pub glm: GlmState,
+    pub muse: MuseState,
 }
 
 pub fn any_arch(g: Gguf) -> str { rt_meta_str(g, "general.architecture") ?? "" }
@@ -245,6 +335,8 @@ pub fn any_load(g: Gguf, fast: bool) -> AnyModel fails { RuntimeError } {
     match any_arch(g) {
         "gemma4" => AnyModel.Gemma4 { m: g4_load(g)? },
         "deepseek41" => AnyModel.DeepSeek { m: dsm_load(g)? },
+        "glm5-next" => AnyModel.Glm { m: glm_load(g)? },
+        "muse-glimmer" => AnyModel.Muse { m: muse_load(g)? },
         _ => AnyModel.Main { m: rt_load(g, fast)? },
     }
 }
@@ -254,6 +346,8 @@ pub fn any_vocab(m: AnyModel) -> u64 {
         .Main { m } => rt_vocab(m),
         .Gemma4 { m } => m.cfg.n_vocab,
         .DeepSeek { m } => m.cfg.n_vocab,
+        .Glm { m } => m.cfg.n_vocab,
+        .Muse { m } => m.cfg.n_vocab,
     }
 }
 
@@ -262,11 +356,15 @@ pub fn any_state(m: AnyModel, precision: CpuKvPrecision) -> AnyState {
         main: RtState { caches: Vec.new(), pos: 0, ple_hist: Vec.new(), ple_prev: Vec.new() },
         gemma4: G4State { caches: Vec.new(), pos: 0 },
         deepseek: DsState { caches: Vec.new(), toks: Vec.new() },
+        glm: GlmState { caches: Vec.new() },
+        muse: MuseState { caches: Vec.new(), pos: 0 },
     }
     match m {
         .Main { m } => { st.main = rt_state_new(m.cfg, precision) },
         .Gemma4 { m } => { st.gemma4 = g4_state(m) },
         .DeepSeek { m } => { st.deepseek = dsm_state(m) },
+        .Glm { m } => { st.glm = glm_state(m) },
+        .Muse { m } => { st.muse = muse_state(m) },
     }
     st
 }
@@ -277,5 +375,7 @@ pub fn any_feed(m: AnyModel, mut st: AnyState, tokens: [u64]) -> Vec<f32> needs 
         .Main { m } => rt_prefill(m, mut st.main, tokens),
         .Gemma4 { m } => g4_feed(m, mut st.gemma4, tokens),
         .DeepSeek { m } => dsm_feed(m, mut st.deepseek, tokens),
+        .Glm { m } => glm_feed(m, mut st.glm, tokens),
+        .Muse { m } => muse_feed(m, mut st.muse, tokens),
     }
 }
