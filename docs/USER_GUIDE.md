@@ -117,7 +117,7 @@ It prints the best token and the top five with log-probabilities. `--full-logits
 
 **Can I sell a product that uses it?** Yes, including a paid service that answers with it, if you include the line "Uses RustingStrata by Vasyl Trefilov." in its credits. You may not sell EmeraldStrata itself as an inference engine. The [license](../LICENSE.md) has the exact terms.
 
-**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, on the five models we timed, this engine wrote replies faster on four and read prompts faster on three. Gemma 4 E2B is as fast here. The 26B is about a fifth slower, because the original also has code for newer processors (AVX-512). The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
+**Is it as fast as the Rust engine?** On the CPU, about. With `--fast-cpu` in both, on the five models we timed, this engine wrote replies faster on four and read prompts faster on three. Gemma 4 E2B is as fast here. The 26B is about a quarter slower, because the original also has code for newer processors (AVX-512). The [validation report](VALIDATION.md#speed) has the numbers. There is no equivalent of the Rust engine's `--gpu`.
 
 ## The Rust engine
 
